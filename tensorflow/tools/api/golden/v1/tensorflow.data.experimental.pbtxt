@@ -2,83 +2,95 @@ path: "tensorflow.data.experimental"
 tf_module {
   member {
     name: "AUTOTUNE"
-    mtype: "<type \'int\'>"
+    mtype: "<class \'int\'>"
   }
   member {
     name: "AutoShardPolicy"
-    mtype: "<class \'enum.EnumMeta\'>"
+    mtype: "<class \'enum.EnumType\'>"
   }
   member {
-    name: "CheckpointInputPipelineHook"
-    mtype: "<type \'type\'>"
+    name: "AutotuneAlgorithm"
+    mtype: "<class \'enum.EnumType\'>"
+  }
+  member {
+    name: "AutotuneOptions"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "CsvDataset"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
+  }
+  member {
+    name: "DatasetInitializer"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "DatasetStructure"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "DistributeOptions"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'type\'>"
+  }
+  member {
+    name: "ExternalStatePolicy"
+    mtype: "<class \'enum.EnumType\'>"
   }
   member {
     name: "INFINITE_CARDINALITY"
-    mtype: "<type \'int\'>"
-  }
-  member {
-    name: "MapVectorizationOptions"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'int\'>"
   }
   member {
     name: "OptimizationOptions"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "Optional"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "OptionalStructure"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "RandomDataset"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "Reducer"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'type\'>"
+  }
+  member {
+    name: "SHARD_HINT"
+    mtype: "<class \'int\'>"
+  }
+  member {
+    name: "ServiceOptions"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "SqlDataset"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "StatsAggregator"
-    mtype: "<type \'type\'>"
-  }
-  member {
-    name: "StatsOptions"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "Structure"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'abc.ABCMeta\'>"
   }
   member {
     name: "TFRecordWriter"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "ThreadingOptions"
-    mtype: "<type \'type\'>"
+    mtype: "<class \'type\'>"
   }
   member {
     name: "UNKNOWN_CARDINALITY"
-    mtype: "<type \'int\'>"
+    mtype: "<class \'int\'>"
+  }
+  member {
+    name: "service"
+    mtype: "<class \'module\'>"
   }
   member_method {
     name: "Counter"
@@ -109,16 +121,12 @@ tf_module {
     argspec: "args=[\'element_length_func\', \'bucket_boundaries\', \'bucket_batch_sizes\', \'padded_shapes\', \'padding_values\', \'pad_to_bucket_boundary\', \'no_padding\', \'drop_remainder\'], varargs=None, keywords=None, defaults=[\'None\', \'None\', \'False\', \'False\', \'False\'], "
   }
   member_method {
-    name: "bytes_produced_stats"
-    argspec: "args=[\'tag\'], varargs=None, keywords=None, defaults=None"
-  }
-  member_method {
     name: "cardinality"
     argspec: "args=[\'dataset\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
     name: "choose_from_datasets"
-    argspec: "args=[\'datasets\', \'choice_dataset\'], varargs=None, keywords=None, defaults=None"
+    argspec: "args=[\'datasets\', \'choice_dataset\', \'stop_on_empty_dataset\'], varargs=None, keywords=None, defaults=[\'False\'], "
   }
   member_method {
     name: "copy_to_device"
@@ -133,12 +141,28 @@ tf_module {
     argspec: "args=[\'batch_size\', \'row_shape\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
+    name: "distributed_save"
+    argspec: "args=[\'dataset\', \'path\', \'data_service_address\', \'compression\'], varargs=None, keywords=None, defaults=[\'AUTO\'], "
+  }
+  member_method {
+    name: "enable_debug_mode"
+    argspec: "args=[], varargs=None, keywords=None, defaults=None"
+  }
+  member_method {
     name: "enumerate_dataset"
     argspec: "args=[\'start\'], varargs=None, keywords=None, defaults=[\'0\'], "
   }
   member_method {
+    name: "from_list"
+    argspec: "args=[\'elements\', \'name\'], varargs=None, keywords=None, defaults=[\'None\'], "
+  }
+  member_method {
     name: "from_variant"
     argspec: "args=[\'variant\', \'structure\'], varargs=None, keywords=None, defaults=None"
+  }
+  member_method {
+    name: "get_model_proto"
+    argspec: "args=[\'iterator\'], varargs=None, keywords=None, defaults=None"
   }
   member_method {
     name: "get_next_as_optional"
@@ -162,11 +186,11 @@ tf_module {
   }
   member_method {
     name: "ignore_errors"
-    argspec: "args=[], varargs=None, keywords=None, defaults=None"
+    argspec: "args=[\'log_warning\'], varargs=None, keywords=None, defaults=[\'False\'], "
   }
   member_method {
-    name: "latency_stats"
-    argspec: "args=[\'tag\'], varargs=None, keywords=None, defaults=None"
+    name: "index_table_from_dataset"
+    argspec: "args=[\'dataset\', \'num_oov_buckets\', \'vocab_size\', \'default_value\', \'hasher_spec\', \'key_dtype\', \'name\'], varargs=None, keywords=None, defaults=[\'None\', \'0\', \'None\', \'-1\', \"HasherSpec(hasher=\'fasthash\', key=None)\", \"<dtype: \'string\'>\", \'None\'], "
   }
   member_method {
     name: "make_batched_features_dataset"
@@ -174,11 +198,11 @@ tf_module {
   }
   member_method {
     name: "make_csv_dataset"
-    argspec: "args=[\'file_pattern\', \'batch_size\', \'column_names\', \'column_defaults\', \'label_name\', \'select_columns\', \'field_delim\', \'use_quote_delim\', \'na_value\', \'header\', \'num_epochs\', \'shuffle\', \'shuffle_buffer_size\', \'shuffle_seed\', \'prefetch_buffer_size\', \'num_parallel_reads\', \'sloppy\', \'num_rows_for_inference\', \'compression_type\', \'ignore_errors\'], varargs=None, keywords=None, defaults=[\'None\', \'None\', \'None\', \'None\', \',\', \'True\', \'\', \'True\', \'None\', \'True\', \'10000\', \'None\', \'None\', \'None\', \'False\', \'100\', \'None\', \'False\'], "
+    argspec: "args=[\'file_pattern\', \'batch_size\', \'column_names\', \'column_defaults\', \'label_name\', \'select_columns\', \'field_delim\', \'use_quote_delim\', \'na_value\', \'header\', \'num_epochs\', \'shuffle\', \'shuffle_buffer_size\', \'shuffle_seed\', \'prefetch_buffer_size\', \'num_parallel_reads\', \'sloppy\', \'num_rows_for_inference\', \'compression_type\', \'ignore_errors\', \'encoding\'], varargs=None, keywords=None, defaults=[\'None\', \'None\', \'None\', \'None\', \',\', \'True\', \'\', \'True\', \'None\', \'True\', \'10000\', \'None\', \'None\', \'None\', \'False\', \'100\', \'None\', \'False\', \'utf-8\'], "
   }
   member_method {
     name: "make_saveable_from_iterator"
-    argspec: "args=[\'iterator\', \'external_state_policy\'], varargs=None, keywords=None, defaults=[\'fail\'], "
+    argspec: "args=[\'iterator\', \'external_state_policy\'], varargs=None, keywords=None, defaults=[\'None\'], "
   }
   member_method {
     name: "map_and_batch"
@@ -187,6 +211,10 @@ tf_module {
   member_method {
     name: "map_and_batch_with_legacy_function"
     argspec: "args=[\'map_func\', \'batch_size\', \'num_parallel_batches\', \'drop_remainder\', \'num_parallel_calls\'], varargs=None, keywords=None, defaults=[\'None\', \'False\', \'None\'], "
+  }
+  member_method {
+    name: "pad_to_cardinality"
+    argspec: "args=[\'cardinality\', \'mask_key\'], varargs=None, keywords=None, defaults=[\'valid\'], "
   }
   member_method {
     name: "parallel_interleave"
@@ -206,7 +234,7 @@ tf_module {
   }
   member_method {
     name: "sample_from_datasets"
-    argspec: "args=[\'datasets\', \'weights\', \'seed\'], varargs=None, keywords=None, defaults=[\'None\', \'None\'], "
+    argspec: "args=[\'datasets\', \'weights\', \'seed\', \'stop_on_empty_dataset\'], varargs=None, keywords=None, defaults=[\'None\', \'None\', \'False\'], "
   }
   member_method {
     name: "scan"
@@ -215,6 +243,14 @@ tf_module {
   member_method {
     name: "shuffle_and_repeat"
     argspec: "args=[\'buffer_size\', \'count\', \'seed\'], varargs=None, keywords=None, defaults=[\'None\', \'None\'], "
+  }
+  member_method {
+    name: "snapshot"
+    argspec: "args=[\'path\', \'compression\', \'reader_func\', \'shard_func\'], varargs=None, keywords=None, defaults=[\'AUTO\', \'None\', \'None\'], "
+  }
+  member_method {
+    name: "table_from_dataset"
+    argspec: "args=[\'dataset\', \'num_oov_buckets\', \'vocab_size\', \'default_value\', \'hasher_spec\', \'key_dtype\', \'name\'], varargs=None, keywords=None, defaults=[\'None\', \'0\', \'None\', \'None\', \"HasherSpec(hasher=\'fasthash\', key=None)\", \"<dtype: \'string\'>\", \'None\'], "
   }
   member_method {
     name: "take_while"

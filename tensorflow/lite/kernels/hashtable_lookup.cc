@@ -31,25 +31,20 @@ limitations under the License.
 //   Each item indicates whether the corresponding lookup has a returned value.
 //   0 for missing key, 1 for found key.
 
-#include <cassert>
-#include <cmath>
-#include <cstdio>
+#include <stdint.h>
+
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <limits>
 
-#include "tensorflow/lite/c/builtin_op_data.h"
-#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
-#include "tensorflow/lite/kernels/op_macros.h"
 #include "tensorflow/lite/string_util.h"
-
+#include "tensorflow/lite/util.h"
 namespace tflite {
 namespace ops {
 namespace builtin {
-
-namespace {
+namespace hashtable_lookup {
 
 int greater(const void* a, const void* b) {
   return *static_cast<const int*>(a) - *static_cast<const int*>(b);
@@ -59,15 +54,18 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 3);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 2);
 
-  const TfLiteTensor* lookup = GetInput(context, node, 0);
+  const TfLiteTensor* lookup;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &lookup));
   TF_LITE_ENSURE_EQ(context, NumDimensions(lookup), 1);
   TF_LITE_ENSURE_EQ(context, lookup->type, kTfLiteInt32);
 
-  const TfLiteTensor* key = GetInput(context, node, 1);
+  const TfLiteTensor* key;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 1, &key));
   TF_LITE_ENSURE_EQ(context, NumDimensions(key), 1);
   TF_LITE_ENSURE_EQ(context, key->type, kTfLiteInt32);
 
-  const TfLiteTensor* value = GetInput(context, node, 2);
+  const TfLiteTensor* value;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 2, &value));
   TF_LITE_ENSURE(context, NumDimensions(value) >= 1);
   TF_LITE_ENSURE_EQ(context, SizeOfDimension(key, 0),
                     SizeOfDimension(value, 0));
@@ -75,12 +73,14 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     TF_LITE_ENSURE_EQ(context, NumDimensions(value), 1);
   }
 
-  TfLiteTensor* hits = GetOutput(context, node, 1);
+  TfLiteTensor* hits;
+  TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 1, &hits));
   TF_LITE_ENSURE_EQ(context, hits->type, kTfLiteUInt8);
   TfLiteIntArray* hitSize = TfLiteIntArrayCreate(1);
   hitSize->data[0] = SizeOfDimension(lookup, 0);
 
-  TfLiteTensor* output = GetOutput(context, node, 0);
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
   TF_LITE_ENSURE_EQ(context, value->type, output->type);
 
   TfLiteStatus status = kTfLiteOk;
@@ -92,21 +92,27 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     }
     status = context->ResizeTensor(context, output, outputSize);
   }
-  if (context->ResizeTensor(context, hits, hitSize) == kTfLiteError) {
+  if (context->ResizeTensor(context, hits, hitSize) != kTfLiteOk) {
     status = kTfLiteError;
   }
   return status;
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
-  TfLiteTensor* output = GetOutput(context, node, 0);
-  TfLiteTensor* hits = GetOutput(context, node, 1);
-  const TfLiteTensor* lookup = GetInput(context, node, 0);
-  const TfLiteTensor* key = GetInput(context, node, 1);
-  const TfLiteTensor* value = GetInput(context, node, 2);
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
+  TfLiteTensor* hits;
+  TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 1, &hits));
+  const TfLiteTensor* lookup;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &lookup));
+  const TfLiteTensor* key;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 1, &key));
+  const TfLiteTensor* value;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 2, &value));
 
   const int num_rows = SizeOfDimension(value, 0);
-  const int row_bytes = value->bytes / num_rows;
+  TF_LITE_ENSURE(context, num_rows != 0);
+  const size_t row_bytes = value->bytes / num_rows;
   void* pointer = nullptr;
   DynamicBuffer buf;
 
@@ -123,15 +129,26 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
       if (output->type == kTfLiteString) {
         buf.AddString(nullptr, 0);
       } else {
-        memset(output->data.raw + i * row_bytes, 0, row_bytes);
+        CheckedInt<size_t> offset = CheckedInt<size_t>(i) * row_bytes;
+        if (offset.Overflow()) {
+          TF_LITE_KERNEL_LOG(context, "Hashtable Lookup: offset overflow.");
+          return kTfLiteError;
+        }
+        memset(output->data.raw + offset.Value(), 0, row_bytes);
       }
       hits->data.uint8[i] = 0;
     } else {
       if (output->type == kTfLiteString) {
         buf.AddString(GetString(value, idx));
       } else {
-        memcpy(output->data.raw + i * row_bytes,
-               value->data.raw + idx * row_bytes, row_bytes);
+        CheckedInt<size_t> offset_output = CheckedInt<size_t>(i) * row_bytes;
+        CheckedInt<size_t> offset_value = CheckedInt<size_t>(idx) * row_bytes;
+        if (offset_output.Overflow() || offset_value.Overflow()) {
+          TF_LITE_KERNEL_LOG(context, "Hashtable Lookup: offset overflow.");
+          return kTfLiteError;
+        }
+        memcpy(output->data.raw + offset_output.Value(),
+               value->data.raw + offset_value.Value(), row_bytes);
       }
       hits->data.uint8[i] = 1;
     }
@@ -142,13 +159,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 
   return kTfLiteOk;
 }
-}  // namespace
+
+}  // namespace hashtable_lookup
 
 TfLiteRegistration* Register_HASHTABLE_LOOKUP() {
-  static TfLiteRegistration r = {nullptr, nullptr, Prepare, Eval};
+  static TfLiteRegistration r = {nullptr, nullptr, hashtable_lookup::Prepare,
+                                 hashtable_lookup::Eval};
   return &r;
 }
-
 }  // namespace builtin
 }  // namespace ops
 }  // namespace tflite

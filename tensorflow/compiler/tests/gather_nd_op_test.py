@@ -14,26 +14,24 @@
 # ==============================================================================
 """Tests for tensorflow.ops.tf.gather_nd."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import numpy as np
 
 from tensorflow.compiler.tests import xla_test
-from tensorflow.python.framework import errors
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.platform import test
 
 
 class GatherNdTest(xla_test.XLATestCase):
 
-  def _runGather(self, params, indices):
+  def _runGather(self, params, indices, bad_indices_policy=""):
     with self.session():
       paramsp = array_ops.placeholder(params.dtype)
       indicesp = array_ops.placeholder(indices.dtype)
       with self.test_scope():
-        gather_nd_t = array_ops.gather_nd(paramsp, indicesp)
+        gather_nd_t = array_ops.gather_nd(
+            paramsp, indicesp, bad_indices_policy=bad_indices_policy
+        )
       feed_dict = {paramsp: params, indicesp: indices}
       return gather_nd_t.eval(feed_dict=feed_dict)
 
@@ -45,7 +43,8 @@ class GatherNdTest(xla_test.XLATestCase):
               np.array([8, 1, 2, 3, 7, 5], dtype=dtype),
               np.array([[4], [4], [0]], np.int32)))
 
-  def testEmptyIndicesAndParamsOKButJustEmptyParamsFails(self):
+  @test_util.disable_mlir_bridge("Error handling")
+  def testEmptyIndicesAndParamstAndEmptyParamsOk(self):
     with self.session():
       params = np.ones((3, 3), dtype=np.float32)
 
@@ -62,11 +61,11 @@ class GatherNdTest(xla_test.XLATestCase):
       gather_nd_ok_val = self._runGather(params_empty, indices_empty)
       self.assertAllClose(np.empty((0,), dtype=np.float32), gather_nd_ok_val)
 
+      # Zero sized indices results in a constant of 0
       params_empty = np.empty((0, 3), dtype=np.float32)
       indices_nonempty = np.zeros((1, 2), dtype=np.int32)
-      with self.assertRaisesWithPredicateMatch(
-          errors.InvalidArgumentError, r"Gather dimension 0 is of size zero"):
-        self._runGather(params_empty, indices_nonempty)
+      gather_nd_ok_val = self._runGather(params_empty, indices_nonempty)
+      self.assertAllEqual(gather_nd_ok_val, np.zeros([3]))
 
   def testIndexScalar(self):
     params = np.array(
@@ -141,6 +140,35 @@ class GatherNdTest(xla_test.XLATestCase):
     gather_nd_val = self._runGather(params, indices_reshaped)
     expected = params[tuple(indices.T)]
     self.assertAllEqual(expected.reshape([10, 10, 20]), gather_nd_val)
+
+  def testIgnoreBadIndices(self):
+    shape = (3, 4, 5)
+    params = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
+    indices = np.array([[[0, 0], [-1, 3]], [[2, 4], [2, 3]]], dtype=np.int32)
+    gather_nd_val = self._runGather(
+        params, indices, bad_indices_policy="IGNORE"
+    )
+    expected = np.array(
+        [
+            [[0, 1, 2, 3, 4], [0, 0, 0, 0, 0]],
+            [[0, 0, 0, 0, 0], [55, 56, 57, 58, 59]],
+        ],
+        dtype=np.int32,
+    )
+    self.assertAllEqual(expected, gather_nd_val)
+
+  def testIgnoreBadIndicesNoFeatureDim(self):
+    shape = (3, 4)
+    params = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
+    indices = np.array([[[0, 0], [-1, 3]], [[2, 4], [2, 3]]], dtype=np.int32)
+    gather_nd_val = self._runGather(
+        params, indices, bad_indices_policy="IGNORE"
+    )
+    expected = np.array(
+        [[0, 0], [0, 11]],
+        dtype=np.int32,
+    )
+    self.assertAllEqual(expected, gather_nd_val)
 
 
 if __name__ == "__main__":

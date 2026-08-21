@@ -32,8 +32,9 @@ limitations under the License.
 #include "tensorflow/compiler/jit/xla_cluster_util.h"
 #include "tensorflow/compiler/tf2xla/cc/ops/xla_jit_ops.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "tensorflow/compiler/xla/status_macros.h"
+#include "xla/status_macros.h"
 #include "tensorflow/core/common_runtime/function.h"
+#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/optimization_registry.h"
 #include "tensorflow/core/framework/graph_def_util.h"
 #include "tensorflow/core/framework/memory_types.h"
@@ -41,7 +42,6 @@ limitations under the License.
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/graph/algorithm.h"
 #include "tensorflow/core/graph/graph.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/hash/hash.h"
 #include "tensorflow/core/public/version.h"
@@ -132,7 +132,7 @@ void MergeOutgoingDataEdges(const Scope& s, Node* old_node, Node* new_node,
     if (merged_output.node() == nullptr) {
       Output new_output(new_node, oidx);
       if (debugging_opts.print_outputs) {
-        string cpu_device = "/job:localhost/replica:0/task:0/device:CPU:0";
+        std::string cpu_device = "/job:localhost/replica:0/task:0/device:CPU:0";
         ops::Print print_op(s.WithOpName("print_", oidx)
                                 .WithDevice(cpu_device)
                                 .WithAssignedDevice(cpu_device),
@@ -225,7 +225,7 @@ Output IncomingEdgeAsOutput(const Edge* e) {
   return Output(e->src(), e->src_output());
 }
 
-Status GetXlaClusterInfo(Node* n, XlaClusterInfo* result) {
+absl::Status GetXlaClusterInfo(Node* n, XlaClusterInfo* result) {
   int num_constant_inputs, num_resource_inputs;
   TF_RETURN_IF_ERROR(
       GetNodeAttr(n->attrs(), kXlaNumConstantArgsAttr, &num_constant_inputs));
@@ -234,7 +234,7 @@ Status GetXlaClusterInfo(Node* n, XlaClusterInfo* result) {
 
   if (num_constant_inputs < 0 || num_resource_inputs < 0 ||
       num_constant_inputs + num_resource_inputs > n->num_inputs()) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(
         "Invalid number of constant/resource arguments to XLA kernel.");
   }
 
@@ -260,17 +260,17 @@ Status GetXlaClusterInfo(Node* n, XlaClusterInfo* result) {
 
   result->function.set_name(n->type_string());
   *result->function.mutable_attr() = n->def().attr();
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status CopyIncomingControlEdges(Graph* g, Node* from, Node* to) {
+absl::Status CopyIncomingControlEdges(Graph* g, Node* from, Node* to) {
   for (const Edge* e : from->in_edges()) {
     if (e->IsControlEdge()) {
       g->AddControlEdge(e->src(), to);
     }
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 void RemoveAllIncomingControlEdges(Graph* g, Node* n) {
@@ -283,21 +283,23 @@ void RemoveAllIncomingControlEdges(Graph* g, Node* n) {
 }
 
 // Returns true (into `result`) if a node placed on `device` must be compiled.
-Status DeviceRequiresCompilation(const jit::DeviceInfoCache& device_info_cache,
-                                 jit::DeviceId device, bool* result) {
+absl::Status DeviceRequiresCompilation(
+    const jit::DeviceInfoCache& device_info_cache, jit::DeviceId device,
+    bool* result) {
   const XlaOpRegistry::DeviceRegistration* registration =
       device_info_cache.GetCompilationDevice(device);
   *result = registration->autoclustering_policy ==
             XlaOpRegistry::AutoclusteringPolicy::kAlways;
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 // Replaces `n` with a `PartitionedCall` op that calls the same function.
-xla::StatusOr<Node*> ReplaceFunctionCallWithPartitionedCall(
+absl::StatusOr<Node*> ReplaceFunctionCallWithPartitionedCall(
     const GraphOptimizationPassOptions& options,
     const FunctionLibraryDefinition& flib_def, Node* n, Graph* g,
     const NameAttrList& func, const Scope& root) {
-  string config_string = options.session_options->config.SerializeAsString();
+  std::string config_string =
+      options.session_options->config.SerializeAsString();
 
   int input_count = absl::c_count_if(
       n->in_edges(), [](const Edge* e) { return !e->IsControlEdge(); });
@@ -309,9 +311,13 @@ xla::StatusOr<Node*> ReplaceFunctionCallWithPartitionedCall(
     }
   }
 
-  ops::PartitionedCall call(
-      root.WithOpName("partitioned_call"), args, n->output_types(), func,
-      ops::PartitionedCall::Attrs{}.ConfigProto(config_string));
+  // In theory we can use PartitionedCall if the XLA cluster does not have any
+  // stateful operations.  However, for now we choose to be conservative since
+  // we don't have any evidence that choosing a stateless partitioned call helps
+  // for performance.
+  ops::StatefulPartitionedCall call(
+      root.WithOpName("stateful_partitioned_call"), args, n->output_types(),
+      func, ops::StatefulPartitionedCall::Attrs{}.ConfigProto(config_string));
 
   for (const Edge* e : n->in_edges()) {
     if (e->IsControlEdge()) {
@@ -339,9 +345,10 @@ xla::StatusOr<Node*> ReplaceFunctionCallWithPartitionedCall(
   return call.operation.node();
 }
 
-xla::StatusOr<jit::DeviceId> InferDeviceForCluster(
+absl::StatusOr<jit::DeviceId> InferDeviceForCluster(
     jit::DeviceInfoCache* device_info_cache, Node* n,
-    const string& function_name, const FunctionLibraryDefinition& flib_def) {
+    const std::string& function_name,
+    const FunctionLibraryDefinition& flib_def) {
   const FunctionDef* func_def = flib_def.Find(function_name);
   TF_RET_CHECK(func_def) << "Could not find " << function_name;
 
@@ -397,8 +404,8 @@ std::vector<Output> GetXlaRunArgs(const Scope& s,
   return xla_run_args;
 }
 
-xla::StatusOr<MemoryTypeVector> GetOutputMemoryTypes(const Scope& root,
-                                                     Node* n) {
+absl::StatusOr<MemoryTypeVector> GetOutputMemoryTypes(const Scope& root,
+                                                      Node* n) {
   MemoryTypeVector input_mtypes, output_mtypes;
   DeviceType device_type("");
   TF_RETURN_IF_ERROR(
@@ -419,8 +426,8 @@ xla::StatusOr<MemoryTypeVector> GetOutputMemoryTypes(const Scope& root,
 // To prevent this, we add control dependencies to make the int32 input edges
 // into the PartitionedCall dead.  With this change the D2H copy only happens if
 // the PartitionedCall is actually executed.
-Status PredicateInt32Inputs(const Scope& root, Node* n,
-                            Operation predicate_as_control) {
+absl::Status PredicateInt32Inputs(const Scope& root, Node* n,
+                                  Operation predicate_as_control) {
   std::vector<Output> int32_inputs;
   std::vector<int> int32_inputs_input_idxs;
   for (const Edge* e : n->in_edges()) {
@@ -439,7 +446,7 @@ Status PredicateInt32Inputs(const Scope& root, Node* n,
   }
 
   if (int32_inputs.empty()) {
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   // Create a single IdentityN that is dead if and only if
@@ -452,15 +459,15 @@ Status PredicateInt32Inputs(const Scope& root, Node* n,
   root.graph()->AddControlEdge(predicate_as_control.node(),
                                identity_n.operation.node());
 
-  for (int i = 0; i < int32_inputs.size(); i++) {
+  for (int i = 0, end = int32_inputs.size(); i < end; i++) {
     TF_RETURN_IF_ERROR(root.graph()->UpdateEdge(identity_n[i].node(), i, n,
                                                 int32_inputs_input_idxs[i]));
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status ReplaceNodeWithXlaCompileAndXlaRun(
+absl::Status ReplaceNodeWithXlaCompileAndXlaRun(
     jit::DeviceInfoCache* device_info_cache,
     const GraphOptimizationPassOptions& options,
     const FunctionLibraryDefinition& flib_def, bool lazy_compilation_enabled,
@@ -480,9 +487,10 @@ Status ReplaceNodeWithXlaCompileAndXlaRun(
     requires_compilation = true;
   }
 
-  string device_name_str = string(device_info_cache->GetNameFor(device));
+  std::string device_name_str =
+      std::string(device_info_cache->GetNameFor(device));
 
-  Status status;
+  absl::Status status;
   Scope root = NewInternalScope(g, &status, /*refiner=*/nullptr)
                    .NewSubScope(n->name())
                    .WithDevice(n->requested_device())
@@ -561,11 +569,11 @@ Status ReplaceNodeWithXlaCompileAndXlaRun(
         PredicateInt32Inputs(root, pco, inverse_predicate_as_control));
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 }  // namespace
 
-Status BuildXlaOpsPass::Run(const GraphOptimizationPassOptions& options) {
+absl::Status BuildXlaOpsPass::Run(const GraphOptimizationPassOptions& options) {
   Graph* graph = options.graph->get();
 
   // Copy out the nodes we want to rewrite to avoid modifying the graph while we
@@ -611,6 +619,6 @@ Status BuildXlaOpsPass::Run(const GraphOptimizationPassOptions& options) {
     DumpGraphToFile("build_xla_ops", *graph, options.flib_def);
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 }  // namespace tensorflow

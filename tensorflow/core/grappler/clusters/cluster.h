@@ -21,11 +21,15 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/common_runtime/device_set.h"
+#include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/grappler/grappler_item.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/strings/strcat.h"
+#include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/protobuf/device_properties.pb.h"
 #include "tensorflow/core/public/session_options.h"
 
@@ -41,7 +45,7 @@ class Cluster {
   virtual ~Cluster();
 
   // Returns a string that represent the type of cluster that was instantiated.
-  virtual string type() const = 0;
+  virtual std::string type() const = 0;
 
   // Provision the hardware resources needed to run TensorFlow and start a
   // TensorFlow session that can take advantage of these resources.
@@ -51,13 +55,13 @@ class Cluster {
   // TensorFlow session successfully created. Returns an error otherwise.
   // There is no graceful degradation to handle the case where only a subset
   // of the requested resources are available.
-  virtual Status Provision() = 0;
+  virtual absl::Status Provision() = 0;
 
   // Attempts to shutdown the cluster.
   // Returns OK iff there are no pending calls to the Run() method and all the
   // resources used by the cluster could be released. Returns an error
   // otherwise.
-  virtual Status Shutdown() { return Status::OK(); }
+  virtual absl::Status Shutdown() { return absl::OkStatus(); }
 
   // Whether soft placement is allowed. If allow_soft_placement is true,
   // an op will be placed on CPU if there's no GPU implementation for the OP
@@ -73,7 +77,7 @@ class Cluster {
   void SetNumWarmupSteps(int num_steps);
 
   // Set executor type to instantiate
-  void SetExecutorType(const string* executor_type);
+  void SetExecutorType(const std::string* executor_type);
 
   // Returns the number of warmup steps.
   int NumWarmupSteps() const;
@@ -91,50 +95,50 @@ class Cluster {
 
   // Return the list of TensorFlow devices that are available to execute a
   // graph. This is empty until provision() is called.
-  const std::unordered_map<string, DeviceProperties>& GetDevices() const {
+  const std::unordered_map<std::string, DeviceProperties>& GetDevices() const {
     return devices_;
   }
 
   // Convenience method that returns the set of device names. These names are
   // sorted alphabetically.
-  const std::vector<string> GetDeviceNames() const;
+  const std::vector<std::string> GetDeviceNames() const;
 
   // The DeviceSet is not always available, but when it is it contains a
   // superset of the devices listed in GetDevices/GetDeviceNames().
   virtual const DeviceSet* GetDeviceSet() const { return nullptr; }
 
-  // Enables collecting the allocator stats. Call with enable=true must be made
-  // before Provision().
-  virtual Status EnablePeakMemoryStats(bool enable) {
-    return errors::Unimplemented(strings ::StrCat(
+  // Enables collecting the allocator stats. If called, must be called before
+  // Provision().
+  virtual absl::Status EnablePeakMemoryStats() {
+    return absl::UnimplementedError(absl::StrCat(
         "Peak Memory Stats are not supported on ", type(), " clusters"));
   }
 
   // Returns peak memory of all devices during the session creation and session
   // runs.
-  virtual Status GetPeakMemoryUsage(
-      std::unordered_map<string, uint64>* device_peak_memory) const {
-    return errors::Unimplemented(
+  virtual absl::Status GetPeakMemoryUsage(
+      std::unordered_map<std::string, uint64_t>* device_peak_memory) const {
+    return absl::UnimplementedError(
         "GetPeakMemoryUsage is not implemented for this type of cluster.");
   }
 
   // Prepare the session to run the specified grappler item. This include
   // initializing all the model variables.
-  virtual Status Initialize(const GrapplerItem& item) = 0;
+  virtual absl::Status Initialize(const GrapplerItem& item) = 0;
 
   // Run the specified graph_def and return the corresponding metadata.
-  virtual Status Run(const GraphDef& graph_def,
-                     const std::vector<std::pair<string, Tensor>>& feed,
-                     const std::vector<string>& fetch,
-                     RunMetadata* metadata) = 0;
+  virtual absl::Status Run(
+      const GraphDef& graph_def,
+      const std::vector<std::pair<std::string, Tensor>>& feed,
+      const std::vector<std::string>& fetch, RunMetadata* metadata) = 0;
 
   // Run the specified GrapplerItem and return the corresponding metadata.
-  virtual Status Run(const GrapplerItem& item, RunMetadata* metadata) {
+  virtual absl::Status Run(const GrapplerItem& item, RunMetadata* metadata) {
     return Run(item.graph, item.feed, item.fetch, metadata);
   }
 
  protected:
-  std::unordered_map<string, DeviceProperties> devices_;
+  std::unordered_map<std::string, DeviceProperties> devices_;
   const int timeout_s_;
   SessionOptions options_;
   RunOptions run_options_;

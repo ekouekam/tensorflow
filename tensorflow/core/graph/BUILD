@@ -1,13 +1,36 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+load(
+    "@xla//xla/tsl/mkl:build_defs.bzl",
+    "if_mkl",
+)
 load(
     "//tensorflow:tensorflow.bzl",
     "tf_cc_test",
+    "tf_cc_tests",
 )
+load("//tensorflow:tensorflow.default.bzl", "filegroup")
+load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
 
 package(
+    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = [
         "//tensorflow/core:__subpackages__",
     ],
-    licenses = ["notice"],  # Apache 2.0
+    licenses = ["notice"],
 )
 
 # TODO(bmzhao): This target a holdover from tensorflow/core/BUILD. We
@@ -16,30 +39,17 @@ package(
 cc_library(
     name = "mkl_graph_util",
     hdrs = ["mkl_graph_util.h"],
+    deps = [
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
 )
 
-# TODO(bmzhao): Refactor this target to use granular dependencies
-# after stage 4 of the TF build refactor is complete:
-# https://github.com/tensorflow/community/pull/179
-tf_cc_test(
-    name = "quantize_training_test",
-    srcs = ["quantize_training_test.cc"],
+cc_library(
+    name = "zen_graph_util",
+    hdrs = ["zen_graph_util.h"],
     deps = [
-        "//tensorflow/core",
-        "//tensorflow/core:all_kernels",
-        "//tensorflow/core:core_cpu",
-        "//tensorflow/core:core_cpu_internal",
-        "//tensorflow/core:direct_session_internal",
-        "//tensorflow/core:framework",
-        "//tensorflow/core:framework_internal",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core:ops",
-        "//tensorflow/core:protos_all_cc",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-        "//tensorflow/core:testlib",
-        "//tensorflow/core/util:protos_test_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
     ],
 )
 
@@ -60,6 +70,8 @@ tf_cc_test(
         "//tensorflow/core:ops",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:test",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -69,11 +81,9 @@ filegroup(
     srcs = [
         "algorithm.h",
         "default_device.h",
-        "gradients.h",
         "graph.h",
-        "graph_constructor.h",
+        "graph_debug_info_builder.h",
         "graph_def_builder.h",
-        "graph_def_builder_util.h",
         "graph_node_util.h",
         "node_builder.h",
         "validate.h",
@@ -86,10 +96,12 @@ filegroup(
     srcs = [
         "edgeset.h",
         "graph.h",
+        "graph_debug_info_builder.h",
         "graph_def_builder.h",
         "graph_node_util.h",
         "node_builder.h",
         "tensor_id.h",
+        "types.h",
     ],
 )
 
@@ -98,6 +110,7 @@ filegroup(
     srcs = [
         "edgeset.cc",
         "graph.cc",
+        "graph_debug_info_builder.cc",
         "graph_def_builder.cc",
         "graph_node_util.cc",
         "node_builder.cc",
@@ -110,7 +123,7 @@ filegroup(
 # Note(bmzhao): This target is a holdover from the GRAPH_HDRS array
 # in tensorflow/core/BUILD. This target contains all '.h' files under
 # tensorflow/core/graph, except for the following:
-# 'benchmark_testlib.h', 'mkl_graph_util.h', 'gradients.h', 'quantize_training.h'.
+# 'benchmark_testlib.h'.
 filegroup(
     name = "graph_headers",
     srcs = [
@@ -122,13 +135,10 @@ filegroup(
         "default_device.h",
         "edgeset.h",
         "graph.h",
-        "graph_constructor.h",  # NOTE(mrry): Don't include the .cc since it depends on common_runtime.
+        "graph_debug_info_builder.h",
         "graph_def_builder.h",
-        "graph_def_builder_util.h",
         "graph_node_util.h",
         "graph_partition.h",
-        "mkl_layout_pass.h",
-        "mkl_tfconversion_pass.h",
         "node_builder.h",
         "optimizer_cse.h",
         "subgraph.h",
@@ -156,45 +166,18 @@ filegroup(
 )
 
 filegroup(
-    name = "core_cpu_lib_headers",
-    srcs = [
-        "gradients.h",
-        "quantize_training.h",
-    ],
-)
-
-# Both of these files depend on common_runtime.
-filegroup(
-    name = "core_cpu_base_no_ops_srcs",
-    srcs = [
-        "graph_constructor.cc",
-        "graph_def_builder_util.cc",
-    ],
-)
-
-filegroup(
-    name = "core_cpu_impl_srcs",
-    srcs = [
-        "gradients.cc",
-        "mkl_layout_pass.cc",
-        "mkl_tfconversion_pass.cc",
-        "quantize_training.cc",
-    ],
-)
-
-filegroup(
     name = "testlib_headers",
     srcs = [
         "benchmark_testlib.h",
         "testlib.h",
-    ],
+    ] + if_mkl(["mkl_testlib.h"]),
 )
 
 filegroup(
     name = "testlib_srcs",
     srcs = [
         "testlib.cc",
-    ],
+    ] + if_mkl(["mkl_testlib.cc"]),
 )
 
 filegroup(
@@ -205,81 +188,52 @@ filegroup(
 )
 
 filegroup(
-    name = "higher_level_tests_needing_kernels",
-    srcs = [
-        "graph_constructor_test.cc",
-    ],
-)
-
-filegroup(
-    name = "mkl_related_tests",
-    srcs = [
-        "mkl_layout_pass_test.cc",
-        "mkl_tfconversion_pass_test.cc",
-    ],
-)
-
-filegroup(
-    name = "quantize_training_hdrs",
-    srcs = [
-        "quantize_training.h",
-    ],
-    visibility = [
-        "//tensorflow/python:__pkg__",
-    ],
-)
-
-filegroup(
     name = "mobile_srcs_only_runtime",
     srcs = [
         "algorithm.cc",
+        "collective_order.cc",
+        "colors.cc",
+        "control_flow.cc",
+        "costmodel.cc",
+        "edgeset.cc",
+        "graph.cc",
+        "graph_debug_info_builder.cc",
+        "graph_def_builder.cc",
+        "graph_node_util.cc",
+        "graph_partition.cc",
+        "node_builder.cc",
+        "optimizer_cse.cc",
+        "subgraph.cc",
+        "tensor_id.cc",
+        "validate.cc",
+        "while_context.cc",
+    ],
+)
+
+filegroup(
+    name = "mobile_hdrs_only_runtime",
+    srcs = [
         "algorithm.h",
         "benchmark_testlib.h",
-        "collective_order.cc",
         "collective_order.h",
-        "colors.cc",
         "colors.h",
-        "control_flow.cc",
         "control_flow.h",
-        "costmodel.cc",
         "costmodel.h",
         "default_device.h",
-        "edgeset.cc",
         "edgeset.h",
-        "gradients.cc",
-        "gradients.h",
-        "graph.cc",
         "graph.h",
-        "graph_constructor.cc",
-        "graph_constructor.h",
-        "graph_def_builder.cc",
+        "graph_debug_info_builder.h",
         "graph_def_builder.h",
-        "graph_def_builder_util.cc",
-        "graph_def_builder_util.h",
-        "graph_node_util.cc",
         "graph_node_util.h",
-        "graph_partition.cc",
         "graph_partition.h",
         "mkl_graph_util.h",
-        "mkl_layout_pass.cc",
-        "mkl_layout_pass.h",
-        "mkl_tfconversion_pass.cc",
-        "mkl_tfconversion_pass.h",
-        "node_builder.cc",
         "node_builder.h",
-        "optimizer_cse.cc",
         "optimizer_cse.h",
-        "quantize_training.cc",
-        "quantize_training.h",
-        "subgraph.cc",
         "subgraph.h",
-        "tensor_id.cc",
         "tensor_id.h",
         "testlib.h",
         "types.h",
-        "validate.cc",
         "validate.h",
-        "while_context.cc",
         "while_context.h",
     ],
 )
@@ -294,7 +248,9 @@ exports_files(
     srcs = [
         "algorithm_test.cc",
         "control_flow_test.cc",
+        "costmodel_test.cc",
         "edgeset_test.cc",
+        "graph_debug_info_builder_test.cc",
         "graph_def_builder_test.cc",
         "graph_partition_test.cc",
         "graph_test.cc",
@@ -305,4 +261,59 @@ exports_files(
         "validate_test.cc",
     ],
     visibility = ["//tensorflow/core:__pkg__"],
+)
+
+tf_cc_tests(
+    name = "higher_level_tests",
+    size = "small",
+    srcs = [
+        "algorithm_test.cc",
+        "control_flow_test.cc",
+        "costmodel_test.cc",
+        "edgeset_test.cc",
+        "graph_debug_info_builder_test.cc",
+        "graph_def_builder_test.cc",
+        "graph_partition_test.cc",
+        "graph_test.cc",
+        "node_builder_test.cc",
+        "optimizer_cse_test.cc",
+        "subgraph_test.cc",
+        "tensor_id_test.cc",
+        "validate_test.cc",
+    ],
+    linkopts = select({
+        "//tensorflow:macos": ["-headerpad_max_install_names"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//tensorflow/cc:cc_ops",
+        "//tensorflow/cc:cc_ops_internal",
+        "//tensorflow/cc:function_ops",
+        "//tensorflow/cc:ops",
+        "//tensorflow/cc:scope",
+        "//tensorflow/cc:sendrecv_ops",
+        "//tensorflow/cc:while_loop",
+        "//tensorflow/core",
+        "//tensorflow/core:core_cpu",
+        "//tensorflow/core:core_cpu_internal",
+        "//tensorflow/core:direct_session_internal",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:framework_internal",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:lib_internal",
+        "//tensorflow/core:ops",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/kernels:ops_util",
+        "//tensorflow/core/platform:regexp",
+        "//tensorflow/core/platform:status_matchers",
+        "//tensorflow/core/util:protos_test_cc",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
+    ],
 )

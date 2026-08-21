@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "tensorflow/core/common_runtime/dma_helper.h"
+#include "tensorflow/core/framework/device_factory.h"
 #include "tensorflow/core/framework/variant_op_registry.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/refcount.h"
@@ -31,13 +32,16 @@ namespace tensorflow {
 namespace {
 
 struct RegistrationInfo {
-  RegistrationInfo(DeviceType s, DeviceType r, CopyTensor::CopyFunction cf)
+  RegistrationInfo(DeviceType s, DeviceType r, CopyTensor::CopyFunction cf,
+                   bool is_pluggable_device)
       : sender_device_type(std::move(s)),
         receiver_device_type(std::move(r)),
-        copy_function(cf) {}
+        copy_function(cf),
+        is_pluggable_device(is_pluggable_device) {}
   DeviceType sender_device_type;
   DeviceType receiver_device_type;
   CopyTensor::CopyFunction copy_function;
+  bool is_pluggable_device;
 };
 
 // We use a vector instead of a map since we expect there to be very
@@ -49,7 +53,7 @@ std::vector<RegistrationInfo>* MutableRegistry() {
 }
 
 void CopyHostToDevice(const Tensor* input, Allocator* cpu_allocator,
-                      Allocator* out_allocator, StringPiece edge_name,
+                      Allocator* out_allocator, absl::string_view edge_name,
                       Device* dst, Tensor* output,
                       DeviceContext* recv_dev_context, StatusCallback done,
                       bool sync_dst_compute) {
@@ -58,45 +62,44 @@ void CopyHostToDevice(const Tensor* input, Allocator* cpu_allocator,
     auto* status_cb = new ReffedStatusCallback(std::move(done));
     core::ScopedUnref status_cb_unref(status_cb);
 
-    auto wrapped_done = [status_cb](const Status& s) {
+    auto wrapped_done = [status_cb](const absl::Status& s) {
       status_cb->UpdateStatus(s);
       status_cb->Unref();
     };
-    auto copier =
-        [dst, recv_dev_context, out_allocator, status_cb, cpu_allocator,
-         edge_name, sync_dst_compute, wrapped_done = std::move(wrapped_done)](
-            const Tensor& from, Tensor* to) {
-          if (from.dtype() == DT_VARIANT) {
-            status_cb->Ref();
-            CopyHostToDevice(&from, cpu_allocator, out_allocator, edge_name,
-                             dst, to, recv_dev_context, wrapped_done,
-                             sync_dst_compute);
-            return Status::OK();
-          } else {
-            if (!DMAHelper::CanUseDMA(&from)) {
-              Status err = errors::InvalidArgument(
-                  "During Variant Host->Device Copy: "
-                  "non-DMA-copy attempted of tensor type: ",
-                  DataTypeString(from.dtype()));
-              status_cb->UpdateStatus(err);
-              return err;
-            }
-            if (status_cb->ok()) {
-              status_cb->Ref();
-              *to = Tensor(out_allocator, from.dtype(), from.shape());
-              recv_dev_context->CopyCPUTensorToDevice(
-                  &from, dst, to, wrapped_done, sync_dst_compute);
-              return Status::OK();
-            } else {
-              return status_cb->status();
-            }
-          }
-        };
+    auto copier = [dst, recv_dev_context, out_allocator, status_cb,
+                   cpu_allocator, edge_name, sync_dst_compute,
+                   wrapped_done = std::move(wrapped_done)](const Tensor& from,
+                                                           Tensor* to) {
+      if (from.dtype() == DT_VARIANT) {
+        status_cb->Ref();
+        CopyHostToDevice(&from, cpu_allocator, out_allocator, edge_name, dst,
+                         to, recv_dev_context, wrapped_done, sync_dst_compute);
+        return absl::OkStatus();
+      } else {
+        if (!DMAHelper::CanUseDMA(&from)) {
+          absl::Status err = absl::InvalidArgumentError(
+              absl::StrCat("During Variant Host->Device Copy: "
+                           "non-DMA-copy attempted of tensor type: ",
+                           DataTypeString(from.dtype())));
+          status_cb->UpdateStatus(err);
+          return err;
+        }
+        if (status_cb->ok()) {
+          status_cb->Ref();
+          *to = Tensor(out_allocator, from.dtype(), from.shape());
+          recv_dev_context->CopyCPUTensorToDevice(&from, dst, to, wrapped_done,
+                                                  sync_dst_compute);
+          return absl::OkStatus();
+        } else {
+          return status_cb->status();
+        }
+      }
+    };
 
     const Variant* v = input->flat<Variant>().data();
     Variant* v_out = copy.flat<Variant>().data();
-    Status s_copy_init;
-    for (int64 i = 0; i < input->NumElements(); ++i) {
+    absl::Status s_copy_init;
+    for (int64_t i = 0; i < input->NumElements(); ++i) {
       s_copy_init = VariantDeviceCopy(
           VariantDeviceCopyDirection::HOST_TO_DEVICE, v[i], &v_out[i], copier);
       if (!s_copy_init.ok()) {
@@ -109,13 +112,12 @@ void CopyHostToDevice(const Tensor* input, Allocator* cpu_allocator,
     }
   } else if (input->dtype() == DT_RESOURCE) {
     *output = *input;
-    done(Status::OK());
+    done(absl::OkStatus());
   } else {
     recv_dev_context->CopyCPUTensorToDevice(input, dst, output, std::move(done),
                                             sync_dst_compute);
   }
 }
-
 
 void CopyDeviceToDevice(CopyTensor::CopyFunction copy_function,
                         Allocator* cpu_allocator, Allocator* out_allocator,
@@ -130,49 +132,49 @@ void CopyDeviceToDevice(CopyTensor::CopyFunction copy_function,
     auto* status_cb = new ReffedStatusCallback(std::move(done));
     core::ScopedUnref status_cb_unref(status_cb);
 
-    auto wrapped_done = [status_cb](const Status& s) {
+    auto wrapped_done = [status_cb](const absl::Status& s) {
       status_cb->UpdateStatus(s);
       status_cb->Unref();
     };
-    auto copier =
-        [copy_function, cpu_allocator, src, dst, src_alloc_attr, dst_alloc_attr,
-         recv_dev_context, send_dev_context, out_allocator, status_cb,
-         dev_to_dev_stream_index, wrapped_done = std::move(wrapped_done)](
-            // Begin unbound arguments
-            const Tensor& from, Tensor* to) {
-          if (from.dtype() == DT_VARIANT) {
-            status_cb->Ref();
-            CopyDeviceToDevice(copy_function, cpu_allocator, out_allocator,
-                               send_dev_context, recv_dev_context, src, dst,
-                               src_alloc_attr, dst_alloc_attr, &from, to,
-                               dev_to_dev_stream_index, wrapped_done);
-            return Status::OK();
-          } else {
-            if (!DMAHelper::CanUseDMA(&from)) {
-              Status err = errors::InvalidArgument(
-                  "During Variant Device->Device Copy: ", src->name(), " to ",
-                  dst->name(), " non-DMA-copy attempted of tensor type: ",
-                  DataTypeString(from.dtype()));
-              status_cb->UpdateStatus(err);
-              return err;
-            }
-            if (status_cb->ok()) {
-              status_cb->Ref();
-              *to = Tensor(out_allocator, from.dtype(), from.shape());
-              copy_function(send_dev_context, recv_dev_context, src, dst,
-                            src_alloc_attr, dst_alloc_attr, &from, to,
-                            dev_to_dev_stream_index, wrapped_done);
-              return Status::OK();
-            } else {
-              return status_cb->status();
-            }
-          }
-        };
+    auto copier = [copy_function, cpu_allocator, src, dst, src_alloc_attr,
+                   dst_alloc_attr, recv_dev_context, send_dev_context,
+                   out_allocator, status_cb, dev_to_dev_stream_index,
+                   wrapped_done = std::move(wrapped_done)](
+                      // Begin unbound arguments
+                      const Tensor& from, Tensor* to) {
+      if (from.dtype() == DT_VARIANT) {
+        status_cb->Ref();
+        CopyDeviceToDevice(copy_function, cpu_allocator, out_allocator,
+                           send_dev_context, recv_dev_context, src, dst,
+                           src_alloc_attr, dst_alloc_attr, &from, to,
+                           dev_to_dev_stream_index, wrapped_done);
+        return absl::OkStatus();
+      } else {
+        if (!DMAHelper::CanUseDMA(&from)) {
+          absl::Status err = absl::InvalidArgumentError(absl::StrCat(
+              "During Variant Device->Device Copy: ", src->name(), " to ",
+              dst->name(), " non-DMA-copy attempted of tensor type: ",
+              DataTypeString(from.dtype())));
+          status_cb->UpdateStatus(err);
+          return err;
+        }
+        if (status_cb->ok()) {
+          status_cb->Ref();
+          *to = Tensor(out_allocator, from.dtype(), from.shape());
+          copy_function(send_dev_context, recv_dev_context, src, dst,
+                        src_alloc_attr, dst_alloc_attr, &from, to,
+                        dev_to_dev_stream_index, wrapped_done);
+          return absl::OkStatus();
+        } else {
+          return status_cb->status();
+        }
+      }
+    };
 
     const Variant* v = input->flat<Variant>().data();
     Variant* v_out = copy.flat<Variant>().data();
-    Status s_copy_init;
-    for (int64 i = 0; i < input->NumElements(); ++i) {
+    absl::Status s_copy_init;
+    for (int64_t i = 0; i < input->NumElements(); ++i) {
       s_copy_init =
           VariantDeviceCopy(VariantDeviceCopyDirection::DEVICE_TO_DEVICE, v[i],
                             &v_out[i], copier);
@@ -186,7 +188,7 @@ void CopyDeviceToDevice(CopyTensor::CopyFunction copy_function,
     }
   } else if (input->dtype() == DT_RESOURCE) {
     *output = *input;
-    done(Status::OK());
+    done(absl::OkStatus());
   } else {
     copy_function(send_dev_context, recv_dev_context, src, dst, src_alloc_attr,
                   dst_alloc_attr, input, output, dev_to_dev_stream_index,
@@ -197,15 +199,17 @@ void CopyDeviceToDevice(CopyTensor::CopyFunction copy_function,
 }  // namespace
 
 // static
-void CopyTensor::ViaDMA(StringPiece edge_name, DeviceContext* send_dev_context,
+void CopyTensor::ViaDMA(absl::string_view edge_name,
+                        DeviceContext* send_dev_context,
                         DeviceContext* recv_dev_context, Device* src,
                         Device* dst, const AllocatorAttributes src_alloc_attr,
                         const AllocatorAttributes dst_alloc_attr,
                         const Tensor* input, Tensor* output,
                         int dev_to_dev_stream_index, StatusCallback done,
                         bool sync_dst_compute) {
-  profiler::ScopedAnnotation annotation(edge_name);
-  VLOG(1) << "Copy " << edge_name;
+  tsl::profiler::ScopedAnnotation annotation(
+      [&] { return absl::StrCat("#edge_name=", edge_name, "#"); });
+  VLOG(4) << "Copy " << edge_name;
 
   const DeviceType src_device_type(
       src_alloc_attr.on_host() ? DEVICE_CPU : src->attributes().device_type());
@@ -227,9 +231,14 @@ void CopyTensor::ViaDMA(StringPiece edge_name, DeviceContext* send_dev_context,
     // Device to device copy.  Look through registry for an appropriate
     // CopyFunction.
     std::vector<RegistrationInfo>* registry = MutableRegistry();
+    // TODO(penpornk): Revisit the lookup mechanism after PR #43611 (device
+    // alias) is resolved.
+    const bool src_device_is_pluggable =
+        DeviceFactory::IsPluggableDevice(src_device_type.type_string());
     for (const RegistrationInfo& ri : *registry) {
       if (ri.sender_device_type == src_device_type &&
           ri.receiver_device_type == dst_device_type) {
+        if (src_device_is_pluggable && !ri.is_pluggable_device) continue;
         CopyDeviceToDevice(ri.copy_function, cpu_allocator, out_allocator,
                            send_dev_context, recv_dev_context, src, dst,
                            src_alloc_attr, dst_alloc_attr, input, output,
@@ -246,15 +255,15 @@ void CopyTensor::ViaDMA(StringPiece edge_name, DeviceContext* send_dev_context,
 
     Tensor* cpu_tensor =
         new Tensor(cpu_allocator, input->dtype(), input->shape());
-    auto delete_and_done = [cpu_tensor,
-                            done = std::move(done)](const Status& status) {
-      delete cpu_tensor;
-      done(status);
-    };
+    auto delete_and_done =
+        [cpu_tensor, done = std::move(done)](const absl::Status& status) {
+          delete cpu_tensor;
+          done(status);
+        };
     auto then_copy_to_other_device =
         [delete_and_done = std::move(delete_and_done), recv_dev_context,
          cpu_tensor, cpu_allocator, out_allocator, edge_name, dst, output,
-         sync_dst_compute](Status status) {
+         sync_dst_compute](absl::Status status) {
           if (!status.ok()) {
             delete_and_done(status);
             return;
@@ -289,24 +298,25 @@ void CopyTensor::ViaDMA(StringPiece edge_name, DeviceContext* send_dev_context,
   // cpu -> cpu
   CHECK(!non_cpu_src && !non_cpu_dst);
   *output = *input;
-  done(Status::OK());
+  done(absl::OkStatus());
 }
 
 // static
-Status CopyTensor::Register(DeviceType sender_device_type,
-                            DeviceType receiver_device_type,
-                            CopyFunction copy_function) {
+absl::Status CopyTensor::Register(DeviceType sender_device_type,
+                                  DeviceType receiver_device_type,
+                                  CopyFunction copy_function,
+                                  bool is_pluggable_device) {
   std::vector<RegistrationInfo>* registry = MutableRegistry();
   registry->emplace_back(sender_device_type, receiver_device_type,
-                         copy_function);
-  return Status::OK();
+                         copy_function, is_pluggable_device);
+  return absl::OkStatus();
 }
 
 namespace {
 
 // The following registrations enable a DT_VARIANT tensor element that contains
 // a wrapped `tensorflow::Tensor` to be copied between devices.
-static Status WrappedTensorDeviceCopy(
+static absl::Status WrappedTensorDeviceCopy(
     const Tensor& from, Tensor* to,
     const UnaryVariantOpRegistry::AsyncTensorDeviceCopyFn& copy) {
   if (DMAHelper::CanUseDMA(&from)) {
@@ -315,7 +325,7 @@ static Status WrappedTensorDeviceCopy(
     *to = from;
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 #define REGISTER_WRAPPED_TENSOR_COPY(DIRECTION)         \
@@ -329,7 +339,7 @@ REGISTER_WRAPPED_TENSOR_COPY(VariantDeviceCopyDirection::DEVICE_TO_DEVICE);
 }  // namespace
 
 void CopyDeviceToHost(const Tensor* input, Allocator* cpu_allocator,
-                      Allocator* out_allocator, StringPiece edge_name,
+                      Allocator* out_allocator, absl::string_view edge_name,
                       Device* src, Tensor* output,
                       DeviceContext* send_dev_context, StatusCallback done) {
   if (input->dtype() == DT_VARIANT) {
@@ -337,44 +347,43 @@ void CopyDeviceToHost(const Tensor* input, Allocator* cpu_allocator,
     auto* status_cb = new ReffedStatusCallback(std::move(done));
     core::ScopedUnref status_cb_unref(status_cb);
 
-    auto wrapped_done = [status_cb](const Status& s) {
+    auto wrapped_done = [status_cb](const absl::Status& s) {
       status_cb->UpdateStatus(s);
       status_cb->Unref();
     };
-    auto copier =
-        [edge_name, src, send_dev_context, out_allocator, status_cb,
-         cpu_allocator, wrapped_done = std::move(wrapped_done)](
-            const Tensor& from, Tensor* to) {
-          if (from.dtype() == DT_VARIANT) {
-            status_cb->Ref();
-            CopyDeviceToHost(&from, cpu_allocator, out_allocator, edge_name,
-                             src, to, send_dev_context, wrapped_done);
-            return Status::OK();
-          } else {
-            if (!DMAHelper::CanUseDMA(&from)) {
-              Status err = errors::InvalidArgument(
-                  "During Variant Device->Host Copy: "
-                  "non-DMA-copy attempted of tensor type: ",
-                  DataTypeString(from.dtype()));
-              status_cb->UpdateStatus(err);
-              return err;
-            }
-            if (status_cb->ok()) {
-              status_cb->Ref();
-              *to = Tensor(out_allocator, from.dtype(), from.shape());
-              send_dev_context->CopyDeviceTensorToCPU(&from, edge_name, src, to,
-                                                      wrapped_done);
-              return Status::OK();
-            } else {
-              return status_cb->status();
-            }
-          }
-        };
+    auto copier = [edge_name, src, send_dev_context, out_allocator, status_cb,
+                   cpu_allocator, wrapped_done = std::move(wrapped_done)](
+                      const Tensor& from, Tensor* to) {
+      if (from.dtype() == DT_VARIANT) {
+        status_cb->Ref();
+        CopyDeviceToHost(&from, cpu_allocator, out_allocator, edge_name, src,
+                         to, send_dev_context, wrapped_done);
+        return absl::OkStatus();
+      } else {
+        if (!DMAHelper::CanUseDMA(&from)) {
+          absl::Status err = absl::InvalidArgumentError(
+              absl::StrCat("During Variant Device->Host Copy: "
+                           "non-DMA-copy attempted of tensor type: ",
+                           DataTypeString(from.dtype())));
+          status_cb->UpdateStatus(err);
+          return err;
+        }
+        if (status_cb->ok()) {
+          status_cb->Ref();
+          *to = Tensor(out_allocator, from.dtype(), from.shape());
+          send_dev_context->CopyDeviceTensorToCPU(&from, edge_name, src, to,
+                                                  wrapped_done);
+          return absl::OkStatus();
+        } else {
+          return status_cb->status();
+        }
+      }
+    };
 
     const Variant* v = input->flat<Variant>().data();
     Variant* v_out = copy.flat<Variant>().data();
-    Status s_copy_init;
-    for (int64 i = 0; i < input->NumElements(); ++i) {
+    absl::Status s_copy_init;
+    for (int64_t i = 0; i < input->NumElements(); ++i) {
       s_copy_init = VariantDeviceCopy(
           VariantDeviceCopyDirection::DEVICE_TO_HOST, v[i], &v_out[i], copier);
       if (!s_copy_init.ok()) {
@@ -387,7 +396,7 @@ void CopyDeviceToHost(const Tensor* input, Allocator* cpu_allocator,
     }
   } else if (input->dtype() == DT_RESOURCE) {
     *output = *input;
-    done(Status::OK());
+    done(absl::OkStatus());
   } else {
     send_dev_context->CopyDeviceTensorToCPU(input, edge_name, src, output,
                                             std::move(done));

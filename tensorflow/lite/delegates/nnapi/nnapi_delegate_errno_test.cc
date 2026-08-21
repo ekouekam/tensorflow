@@ -14,39 +14,44 @@ limitations under the License.
 ==============================================================================*/
 #include <sys/mman.h>
 
+#include <memory>
+#include <vector>
+
 #include <gtest/gtest.h>
-#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/delegates/nnapi/nnapi_delegate.h"
 #include "tensorflow/lite/delegates/nnapi/nnapi_delegate_mock_test.h"
 #include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/model.h"
-#include "tensorflow/lite/nnapi/NeuralNetworksTypes.h"
 #include "tensorflow/lite/nnapi/nnapi_implementation.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
 namespace {
 
+void StatefulNnApiDelegateDelete(TfLiteDelegate* delegate) {
+  delete static_cast<StatefulNnApiDelegate*>(delegate);
+}
+
 class SingleOpModelWithNNAPI : public SingleOpModel {
  public:
   explicit SingleOpModelWithNNAPI(const NnApi* nnapi) {
-    stateful_delegate_.reset(new StatefulNnApiDelegate(nnapi));
-    auto* delegate = stateful_delegate_.get();
-    this->SetApplyDelegate([delegate](Interpreter* interpreter) {
-      interpreter->ModifyGraphWithDelegate(delegate);
-    });
+    options_.disallow_nnapi_cpu = false;
+    this->SetDelegate({new StatefulNnApiDelegate(nnapi, options_),
+                       StatefulNnApiDelegateDelete});
   }
 
-  StatefulNnApiDelegate* GetDelegate() { return stateful_delegate_.get(); }
+  StatefulNnApiDelegate* GetDelegate() {
+    return static_cast<StatefulNnApiDelegate*>(delegate_.get());
+  }
 
   void SetBufferHandle(int index, TfLiteBufferHandle handle) {
-    interpreter_->SetBufferHandle(index, handle, stateful_delegate_.get());
+    interpreter_->SetBufferHandle(index, handle, delegate_.get());
   }
 
-  TfLiteStatus InvokeWithoutAssert() { return interpreter_->Invoke(); }
-
  private:
-  std::unique_ptr<StatefulNnApiDelegate> stateful_delegate_;
+  StatefulNnApiDelegate::Options options_;
 };
 
 class FloatAddOpModel : public SingleOpModelWithNNAPI {
@@ -79,8 +84,8 @@ class FloatAddOpModel : public SingleOpModelWithNNAPI {
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_ADD, BuiltinOptions_AddOptions,
                  CreateAddOptions(builder_, activation_type).Union());
-    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
-                     allow_fp32_relax_to_fp16);
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)}, /*num_threads=*/-1,
+                     allow_fp32_relax_to_fp16, /*apply_delegate=*/true);
   }
 };
 
@@ -92,7 +97,7 @@ TEST_F(NnApiErrnoTest, IsZeroWhenNoErrorOccurs) {
                     {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
 
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), 0);
 }
@@ -107,7 +112,7 @@ TEST_F(NnApiErrnoTest, HasTheStatusOfTheNnApiCallFailedCallingInit) {
   m.PopulateTensor<float>(m.input1(), {-2.0, 0.2, 0.7, 0.8});
   m.PopulateTensor<float>(m.input2(), {0.1, 0.2, 0.3, 0.5});
 
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteError);
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), 8);
 }
 
@@ -123,7 +128,7 @@ TEST_F(NnApiErrnoTest, HasTheStatusOfTheNnApiCallFailedCallingInvoke) {
 
   // Failure is detected and the delegate is disabled.
   // Execution runs without it and succeeds
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
   // The delegate should store the value of the failure
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), -4);
 }
@@ -140,7 +145,7 @@ TEST_F(NnApiErrnoTest, ErrnoIsResetWhenRestoringDelegateForModel) {
 
   // Failure is detected and the delegate is disabled.
   // Execution runs without it and succeeds
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
   // The delegate should store the value of the failure
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), -4);
 
@@ -149,7 +154,7 @@ TEST_F(NnApiErrnoTest, ErrnoIsResetWhenRestoringDelegateForModel) {
   // Need to restore the delegate since it was disabled because of the
   // previous failure.
   m.ApplyDelegate();
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 
   // The error is still the last one recorded
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), 0);
@@ -167,7 +172,7 @@ TEST_F(NnApiErrnoTest, ErrnoIsUpdatedInCaseOfAnotherFailure) {
 
   // Failure is detected and the delegate is disabled.
   // Execution runs without it and succeeds
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
   // The delegate should store the value of the failure
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), -4);
 
@@ -176,7 +181,7 @@ TEST_F(NnApiErrnoTest, ErrnoIsUpdatedInCaseOfAnotherFailure) {
   // Need to restore the delegate since it was disabled because of the
   // previous failure.
   m.ApplyDelegate();
-  EXPECT_EQ(m.InvokeWithoutAssert(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 
   // The error is still the last one recorded
   EXPECT_EQ(m.GetDelegate()->GetNnApiErrno(), -5);
@@ -184,9 +189,3 @@ TEST_F(NnApiErrnoTest, ErrnoIsUpdatedInCaseOfAnotherFailure) {
 
 }  // namespace
 }  // namespace tflite
-
-int main(int argc, char** argv) {
-  ::tflite::LogToStderr();
-  ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
-}

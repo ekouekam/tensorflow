@@ -15,14 +15,17 @@ limitations under the License.
 
 // Functions to write audio in WAV format.
 
+#include "tensorflow/core/lib/wav/wav_io.h"
+
 #include <math.h>
 #include <string.h>
+
 #include <algorithm>
+#include <cstdint>
 
 #include "absl/base/casts.h"
 #include "tensorflow/core/lib/core/coding.h"
 #include "tensorflow/core/lib/core/errors.h"
-#include "tensorflow/core/lib/wav/wav_io.h"
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/macros.h"
@@ -70,13 +73,14 @@ constexpr char kRiffType[] = "WAVE";
 constexpr char kFormatChunkId[] = "fmt ";
 constexpr char kDataChunkId[] = "data";
 
-inline int16 FloatToInt16Sample(float data) {
+inline int16_t FloatToInt16Sample(float data) {
   constexpr float kMultiplier = 1.0f * (1 << 15);
-  return std::min<float>(std::max<float>(roundf(data * kMultiplier), kint16min),
-                         kint16max);
+  return std::min<float>(std::max<float>(roundf(data * kMultiplier),
+                                         std::numeric_limits<int16_t>::min()),
+                         std::numeric_limits<int16_t>::max());
 }
 
-inline float Int16SampleToFloat(int16 data) {
+inline float Int16SampleToFloat(int16_t data) {
   constexpr float kMultiplier = 1.0f / (1 << 15);
   return data * kMultiplier;
 }
@@ -85,79 +89,86 @@ inline float Int16SampleToFloat(int16 data) {
 
 // Handles moving the data index forward, validating the arguments, and avoiding
 // overflow or underflow.
-Status IncrementOffset(int old_offset, size_t increment, size_t max_size,
-                       int* new_offset) {
+absl::Status IncrementOffset(int old_offset, int64_t increment, size_t max_size,
+                             int* new_offset) {
   if (old_offset < 0) {
-    return errors::InvalidArgument("Negative offsets are not allowed: ",
-                                   old_offset);
+    return absl::InvalidArgumentError(
+        absl::StrCat("Negative offsets are not allowed: ", old_offset));
+  }
+  if (increment < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Negative increment is not allowed: ", increment));
   }
   if (old_offset > max_size) {
-    return errors::InvalidArgument("Initial offset is outside data range: ",
-                                   old_offset);
+    return absl::InvalidArgumentError(
+        absl::StrCat("Initial offset is outside data range: ", old_offset));
   }
-  *new_offset = old_offset + increment;
-  if (*new_offset > max_size) {
-    return errors::InvalidArgument("Data too short when trying to read string");
+  int64_t sum = old_offset + increment;
+  if (sum > max_size) {
+    return absl::InvalidArgumentError(
+        "Data too short when trying to read string");
   }
   // See above for the check that the input offset is positive. If it's negative
   // here then it means that there's been an overflow in the arithmetic.
-  if (*new_offset < 0) {
-    return errors::InvalidArgument("Offset too large, overflowed: ",
-                                   *new_offset);
+  if (sum < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Offset too large, overflowed: ", sum));
   }
-  return Status::OK();
+  *new_offset = sum;
+  return absl::OkStatus();
 }
 
-Status ExpectText(const string& data, const string& expected_text,
-                  int* offset) {
+absl::Status ExpectText(const std::string& data,
+                        const std::string& expected_text, int* offset) {
   int new_offset;
   TF_RETURN_IF_ERROR(
       IncrementOffset(*offset, expected_text.size(), data.size(), &new_offset));
-  const string found_text(data.begin() + *offset, data.begin() + new_offset);
+  const std::string found_text(data.begin() + *offset,
+                               data.begin() + new_offset);
   if (found_text != expected_text) {
-    return errors::InvalidArgument("Header mismatch: Expected ", expected_text,
-                                   " but found ", found_text);
+    return absl::InvalidArgumentError(absl::StrCat("Header mismatch: Expected ",
+                                                   expected_text, " but found ",
+                                                   found_text));
   }
   *offset = new_offset;
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status ReadString(const string& data, int expected_length, string* value,
-                  int* offset) {
+absl::Status ReadString(const std::string& data, int expected_length,
+                        std::string* value, int* offset) {
   int new_offset;
   TF_RETURN_IF_ERROR(
       IncrementOffset(*offset, expected_length, data.size(), &new_offset));
-  *value = string(data.begin() + *offset, data.begin() + new_offset);
+  *value = std::string(data.begin() + *offset, data.begin() + new_offset);
   *offset = new_offset;
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename T>
-Status EncodeAudioAsS16LEWav(const float* audio, size_t sample_rate,
-                             size_t num_channels, size_t num_frames,
-                             T* wav_string) {
+absl::Status EncodeAudioAsS16LEWav(const float* audio, size_t sample_rate,
+                                   size_t num_channels, size_t num_frames,
+                                   T* wav_string) {
   constexpr size_t kFormatChunkSize = 16;
   constexpr size_t kCompressionCodePcm = 1;
   constexpr size_t kBitsPerSample = 16;
   constexpr size_t kBytesPerSample = kBitsPerSample / 8;
   constexpr size_t kHeaderSize = sizeof(WavHeader);
 
-  if (audio == nullptr) {
-    return errors::InvalidArgument("audio is null");
+  // If num_frames is zero, audio can be nullptr.
+  if (audio == nullptr && num_frames > 0) {
+    return absl::InvalidArgumentError("audio is null");
   }
   if (wav_string == nullptr) {
-    return errors::InvalidArgument("wav_string is null");
+    return absl::InvalidArgumentError("wav_string is null");
   }
-  if (sample_rate == 0 || sample_rate > kuint32max) {
-    return errors::InvalidArgument("sample_rate must be in (0, 2^32), got: ",
-                                   sample_rate);
+  if (sample_rate == 0 || sample_rate > std::numeric_limits<uint32_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("sample_rate must be in (0, 2^32), got: ", sample_rate));
   }
-  if (num_channels == 0 || num_channels > kuint16max) {
-    return errors::InvalidArgument("num_channels must be in (0, 2^16), got: ",
-                                   num_channels);
-  }
-  if (num_frames == 0) {
-    return errors::InvalidArgument("num_frames must be positive.");
+  if (num_channels == 0 ||
+      num_channels > std::numeric_limits<uint16_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("num_channels must be in (0, 2^16), got: ", num_channels));
   }
 
   const size_t bytes_per_second = sample_rate * kBytesPerSample * num_channels;
@@ -167,9 +178,9 @@ Status EncodeAudioAsS16LEWav(const float* audio, size_t sample_rate,
   const size_t bytes_per_frame = kBytesPerSample * num_channels;
 
   // WAV represents the length of the file as a uint32 so file_size cannot
-  // exceed kuint32max.
-  if (file_size > kuint32max) {
-    return errors::InvalidArgument(
+  // exceed std::numeric_limits<uint32_t>::max().
+  if (file_size > std::numeric_limits<uint32_t>::max()) {
+    return absl::InvalidArgumentError(
         "Provided channels and frames cannot be encoded as a WAV.");
   }
 
@@ -202,82 +213,108 @@ Status EncodeAudioAsS16LEWav(const float* audio, size_t sample_rate,
   // Write the audio.
   data += kHeaderSize;
   for (size_t i = 0; i < num_samples; ++i) {
-    int16 sample = FloatToInt16Sample(audio[i]);
+    int16_t sample = FloatToInt16Sample(audio[i]);
     core::EncodeFixed16(&data[i * kBytesPerSample],
-                        static_cast<uint16>(sample));
+                        static_cast<uint16_t>(sample));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-template Status EncodeAudioAsS16LEWav<string>(const float* audio,
-                                              size_t sample_rate,
-                                              size_t num_channels,
-                                              size_t num_frames,
-                                              string* wav_string);
-template Status EncodeAudioAsS16LEWav<tstring>(const float* audio,
-                                               size_t sample_rate,
-                                               size_t num_channels,
-                                               size_t num_frames,
-                                               tstring* wav_string);
+template absl::Status EncodeAudioAsS16LEWav<std::string>(
+    const float* audio, size_t sample_rate, size_t num_channels,
+    size_t num_frames, std::string* wav_string);
+template absl::Status EncodeAudioAsS16LEWav<tstring>(const float* audio,
+                                                     size_t sample_rate,
+                                                     size_t num_channels,
+                                                     size_t num_frames,
+                                                     tstring* wav_string);
 
-Status DecodeLin16WaveAsFloatVector(const string& wav_string,
-                                    std::vector<float>* float_values,
-                                    uint32* sample_count, uint16* channel_count,
-                                    uint32* sample_rate) {
+absl::Status DecodeLin16WaveAsFloatVector(const std::string& wav_string,
+                                          std::vector<float>* float_values,
+                                          uint32_t* sample_count,
+                                          uint16_t* channel_count,
+                                          uint32_t* sample_rate) {
   int offset = 0;
   TF_RETURN_IF_ERROR(ExpectText(wav_string, kRiffChunkId, &offset));
-  uint32 total_file_size;
-  TF_RETURN_IF_ERROR(ReadValue<uint32>(wav_string, &total_file_size, &offset));
-  TF_RETURN_IF_ERROR(ExpectText(wav_string, kRiffType, &offset));
-  TF_RETURN_IF_ERROR(ExpectText(wav_string, kFormatChunkId, &offset));
-  uint32 format_chunk_size;
+  uint32_t total_file_size;
   TF_RETURN_IF_ERROR(
-      ReadValue<uint32>(wav_string, &format_chunk_size, &offset));
+      ReadValue<uint32_t>(wav_string, &total_file_size, &offset));
+  TF_RETURN_IF_ERROR(ExpectText(wav_string, kRiffType, &offset));
+  std::string found_text;
+  TF_RETURN_IF_ERROR(ReadString(wav_string, 4, &found_text, &offset));
+  while (found_text != kFormatChunkId) {
+    // Padding chunk may occur between "WAVE" and "fmt ".
+    // Skip JUNK/bext/etc field to support for WAV file with either JUNK Chunk,
+    // or broadcast WAV where additional tags might appear.
+    // Reference: the implementation of tfio in audio_video_wav_kernels.cc,
+    //            https://www.daubnet.com/en/file-format-riff,
+    //            https://en.wikipedia.org/wiki/Broadcast_Wave_Format
+    if (found_text != "JUNK" && found_text != "bext" && found_text != "iXML" &&
+        found_text != "qlty" && found_text != "mext" && found_text != "levl" &&
+        found_text != "link" && found_text != "axml") {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unexpected field ", found_text));
+    }
+    uint32_t size_of_chunk;
+    TF_RETURN_IF_ERROR(
+        ReadValue<uint32_t>(wav_string, &size_of_chunk, &offset));
+    TF_RETURN_IF_ERROR(
+        IncrementOffset(offset, size_of_chunk, wav_string.size(), &offset));
+    TF_RETURN_IF_ERROR(ReadString(wav_string, 4, &found_text, &offset));
+  }
+  uint32_t format_chunk_size;
+  TF_RETURN_IF_ERROR(
+      ReadValue<uint32_t>(wav_string, &format_chunk_size, &offset));
   if ((format_chunk_size != 16) && (format_chunk_size != 18)) {
-    return errors::InvalidArgument(
-        "Bad file size for WAV: Expected 16 or 18, but got", format_chunk_size);
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Bad format chunk size for WAV: Expected 16 or 18, but got",
+        format_chunk_size));
   }
-  uint16 audio_format;
-  TF_RETURN_IF_ERROR(ReadValue<uint16>(wav_string, &audio_format, &offset));
+  uint16_t audio_format;
+  TF_RETURN_IF_ERROR(ReadValue<uint16_t>(wav_string, &audio_format, &offset));
   if (audio_format != 1) {
-    return errors::InvalidArgument(
-        "Bad audio format for WAV: Expected 1 (PCM), but got", audio_format);
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Bad audio format for WAV: Expected 1 (PCM), but got", audio_format));
   }
-  TF_RETURN_IF_ERROR(ReadValue<uint16>(wav_string, channel_count, &offset));
+  TF_RETURN_IF_ERROR(ReadValue<uint16_t>(wav_string, channel_count, &offset));
   if (*channel_count < 1) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(absl::StrCat(
         "Bad number of channels for WAV: Expected at least 1, but got ",
-        *channel_count);
+        *channel_count));
   }
-  TF_RETURN_IF_ERROR(ReadValue<uint32>(wav_string, sample_rate, &offset));
-  uint32 bytes_per_second;
-  TF_RETURN_IF_ERROR(ReadValue<uint32>(wav_string, &bytes_per_second, &offset));
-  uint16 bytes_per_sample;
-  TF_RETURN_IF_ERROR(ReadValue<uint16>(wav_string, &bytes_per_sample, &offset));
+  TF_RETURN_IF_ERROR(ReadValue<uint32_t>(wav_string, sample_rate, &offset));
+  uint32_t bytes_per_second;
+  TF_RETURN_IF_ERROR(
+      ReadValue<uint32_t>(wav_string, &bytes_per_second, &offset));
+  uint16_t bytes_per_sample;
+  TF_RETURN_IF_ERROR(
+      ReadValue<uint16_t>(wav_string, &bytes_per_sample, &offset));
   // Confusingly, bits per sample is defined as holding the number of bits for
   // one channel, unlike the definition of sample used elsewhere in the WAV
   // spec. For example, bytes per sample is the memory needed for all channels
   // for one point in time.
-  uint16 bits_per_sample;
-  TF_RETURN_IF_ERROR(ReadValue<uint16>(wav_string, &bits_per_sample, &offset));
+  uint16_t bits_per_sample;
+  TF_RETURN_IF_ERROR(
+      ReadValue<uint16_t>(wav_string, &bits_per_sample, &offset));
   if (bits_per_sample != 16) {
-    return errors::InvalidArgument(
-        "Can only read 16-bit WAV files, but received ", bits_per_sample);
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Can only read 16-bit WAV files, but received ", bits_per_sample));
   }
-  const uint32 expected_bytes_per_sample =
+  const uint32_t expected_bytes_per_sample =
       ((bits_per_sample * *channel_count) + 7) / 8;
   if (bytes_per_sample != expected_bytes_per_sample) {
-    return errors::InvalidArgument(
-        "Bad bytes per sample in WAV header: Expected ",
-        expected_bytes_per_sample, " but got ", bytes_per_sample);
+    return absl::InvalidArgumentError(
+        absl::StrCat("Bad bytes per sample in WAV header: Expected ",
+                     expected_bytes_per_sample, " but got ", bytes_per_sample));
   }
-  const uint32 expected_bytes_per_second = bytes_per_sample * *sample_rate;
-  if (bytes_per_second != expected_bytes_per_second) {
-    return errors::InvalidArgument(
-        "Bad bytes per second in WAV header: Expected ",
-        expected_bytes_per_second, " but got ", bytes_per_second,
-        " (sample_rate=", *sample_rate, ", bytes_per_sample=", bytes_per_sample,
-        ")");
+  const uint64_t expected_bytes_per_second =
+      static_cast<uint64_t>(bytes_per_sample) * *sample_rate;
+  if (static_cast<uint64_t>(bytes_per_second) != expected_bytes_per_second) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Bad bytes per second in WAV header: Expected ",
+                     expected_bytes_per_second, " but got ", bytes_per_second,
+                     " (sample_rate=", *sample_rate,
+                     ", bytes_per_sample=", bytes_per_sample, ")"));
   }
   if (format_chunk_size == 18) {
     // Skip over this unused section.
@@ -286,33 +323,34 @@ Status DecodeLin16WaveAsFloatVector(const string& wav_string,
 
   bool was_data_found = false;
   while (offset < wav_string.size()) {
-    string chunk_id;
+    std::string chunk_id;
     TF_RETURN_IF_ERROR(ReadString(wav_string, 4, &chunk_id, &offset));
-    uint32 chunk_size;
-    TF_RETURN_IF_ERROR(ReadValue<uint32>(wav_string, &chunk_size, &offset));
-    if (chunk_size > std::numeric_limits<int32>::max()) {
-      return errors::InvalidArgument(
+    uint32_t chunk_size;
+    TF_RETURN_IF_ERROR(ReadValue<uint32_t>(wav_string, &chunk_size, &offset));
+    if (chunk_size > std::numeric_limits<int32_t>::max()) {
+      return absl::InvalidArgumentError(absl::StrCat(
           "WAV data chunk '", chunk_id, "' is too large: ", chunk_size,
-          " bytes, but the limit is ", std::numeric_limits<int32>::max());
+          " bytes, but the limit is ", std::numeric_limits<int32_t>::max()));
     }
     if (chunk_id == kDataChunkId) {
       if (was_data_found) {
-        return errors::InvalidArgument("More than one data chunk found in WAV");
+        return absl::InvalidArgumentError(
+            "More than one data chunk found in WAV");
       }
       was_data_found = true;
       *sample_count = chunk_size / bytes_per_sample;
-      const uint32 data_count = *sample_count * *channel_count;
+      const uint32_t data_count = *sample_count * *channel_count;
       int unused_new_offset = 0;
       // Validate that the data exists before allocating space for it
       // (prevent easy OOM errors).
-      TF_RETURN_IF_ERROR(IncrementOffset(offset, sizeof(int16) * data_count,
+      TF_RETURN_IF_ERROR(IncrementOffset(offset, sizeof(int16_t) * data_count,
                                          wav_string.size(),
                                          &unused_new_offset));
       float_values->resize(data_count);
       for (int i = 0; i < data_count; ++i) {
-        int16 single_channel_value = 0;
+        int16_t single_channel_value = 0;
         TF_RETURN_IF_ERROR(
-            ReadValue<int16>(wav_string, &single_channel_value, &offset));
+            ReadValue<int16_t>(wav_string, &single_channel_value, &offset));
         (*float_values)[i] = Int16SampleToFloat(single_channel_value);
       }
     } else {
@@ -320,9 +358,9 @@ Status DecodeLin16WaveAsFloatVector(const string& wav_string,
     }
   }
   if (!was_data_found) {
-    return errors::InvalidArgument("No data chunk found in WAV");
+    return absl::InvalidArgumentError("No data chunk found in WAV");
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace wav

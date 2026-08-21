@@ -14,17 +14,12 @@
 # ==============================================================================
 """Tests for tensorflow.python.ops.special_math_ops."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from absl.testing import parameterized
-
 import numpy as np
 import opt_einsum
-import six
 
 from tensorflow.python.client import session
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
@@ -48,7 +43,7 @@ class LBetaTest(test.TestCase):
     # Should evaluate to 1 and 1/2.
     x_one = [1, 1.]
     x_one_half = [2, 1.]
-    with self.session(use_gpu=True):
+    with self.session():
       self.assertAllClose(
           1, self.evaluate(math_ops.exp(special_math_ops.lbeta(x_one))))
       self.assertAllClose(
@@ -60,7 +55,7 @@ class LBetaTest(test.TestCase):
     # Should evaluate to 1 and 1/2.
     x_one = [1, 1.]
     x_one_half = [2, 1.]
-    with self.session(use_gpu=True):
+    with self.session():
       ph = array_ops.placeholder(dtypes.float32)
       beta_ph = math_ops.exp(special_math_ops.lbeta(ph))
       self.assertAllClose(1, beta_ph.eval(feed_dict={ph: x_one}))
@@ -76,7 +71,7 @@ class LBetaTest(test.TestCase):
     #     = Gamma(1) * Gamma(1) * Gamma(1) * Gamma(1) / Gamma(1 + 1 + 1 + 1)
     #     = 1 / 6
     expected_beta_x = 1 / 6 * np.ones((3, 2, 3))
-    with self.session(use_gpu=True):
+    with self.session():
       x_ph = array_ops.placeholder(dtypes.float32, [3, 2, 3, None])
       beta_ph = math_ops.exp(special_math_ops.lbeta(x_ph))
       self.assertAllClose(expected_beta_x,
@@ -86,7 +81,7 @@ class LBetaTest(test.TestCase):
   def test_two_dimensional_arg(self):
     # Should evaluate to 1/2.
     x_one_half = [[2, 1.], [2, 1.]]
-    with self.session(use_gpu=True):
+    with self.session():
       self.assertAllClose(
           [0.5, 0.5],
           self.evaluate(math_ops.exp(special_math_ops.lbeta(x_one_half))))
@@ -96,7 +91,7 @@ class LBetaTest(test.TestCase):
   def test_two_dimensional_arg_dynamic(self):
     # Should evaluate to 1/2.
     x_one_half = [[2, 1.], [2, 1.]]
-    with self.session(use_gpu=True):
+    with self.session():
       ph = array_ops.placeholder(dtypes.float32)
       beta_ph = math_ops.exp(special_math_ops.lbeta(ph))
       self.assertAllClose([0.5, 0.5],
@@ -106,7 +101,7 @@ class LBetaTest(test.TestCase):
   def test_two_dimensional_proper_shape(self):
     # Should evaluate to 1/2.
     x_one_half = [[2, 1.], [2, 1.]]
-    with self.session(use_gpu=True):
+    with self.session():
       self.assertAllClose(
           [0.5, 0.5],
           self.evaluate(math_ops.exp(special_math_ops.lbeta(x_one_half))))
@@ -119,7 +114,7 @@ class LBetaTest(test.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
   def test_complicated_shape(self):
-    with self.session(use_gpu=True):
+    with self.session():
       x = ops.convert_to_tensor(np.random.rand(3, 2, 2))
       self.assertAllEqual(
           (3, 2), self.evaluate(array_ops.shape(special_math_ops.lbeta(x))))
@@ -133,7 +128,7 @@ class LBetaTest(test.TestCase):
     # as the answer, always.
     x_a = [5.5]
     x_b = [0.1]
-    with self.session(use_gpu=True):
+    with self.session():
       self.assertAllClose(
           1,
           self.evaluate(math_ops.exp(special_math_ops.lbeta(x_a))),
@@ -144,7 +139,7 @@ class LBetaTest(test.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
   def test_empty_rank1_returns_negative_infinity(self):
-    with self.session(use_gpu=True):
+    with self.session():
       x = constant_op.constant([], shape=[0])
       lbeta_x = special_math_ops.lbeta(x)
       expected_result = constant_op.constant(-np.inf, shape=())
@@ -155,7 +150,7 @@ class LBetaTest(test.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
   def test_empty_rank2_with_zero_last_dim_returns_negative_infinity(self):
-    with self.session(use_gpu=True):
+    with self.session():
       event_size = 0
       for batch_size in [0, 1, 2]:
         x = constant_op.constant([], shape=[batch_size, event_size])
@@ -168,7 +163,7 @@ class LBetaTest(test.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
   def test_empty_rank2_with_zero_batch_dim_returns_empty(self):
-    with self.session(use_gpu=True):
+    with self.session():
       batch_size = 0
       for event_size in [0, 1, 2]:
         x = constant_op.constant([], shape=[batch_size, event_size])
@@ -403,36 +398,290 @@ class SpenceTest(test.TestCase, parameterized.TestCase):
     self.assertAllClose([[[-1.]]], analytical)
 
 
-class BesselTest(test.TestCase):
+@test_util.run_all_in_graph_and_eager_modes
+class BesselTest(test.TestCase, parameterized.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
-  def test_bessel_i0(self):
-    x_single = np.arange(-3, 3).reshape(1, 3, 2).astype(np.float32)
-    x_double = np.arange(-3, 3).reshape(1, 3, 2).astype(np.float64)
+  def test_besseli_boundary(self):
+    self.assertAllClose(1., special_math_ops.bessel_i0(0.))
+    self.assertAllClose(1., special_math_ops.bessel_i0e(0.))
+    self.assertAllClose(0., special_math_ops.bessel_i1(0.))
+    self.assertAllClose(0., special_math_ops.bessel_i1e(0.))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_i0(np.nan))))
+    self.assertTrue(
+        np.isnan(self.evaluate(special_math_ops.bessel_i0e(np.nan))))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_i1(np.nan))))
+    self.assertTrue(
+        np.isnan(self.evaluate(special_math_ops.bessel_i1e(np.nan))))
+
+  @test_util.run_in_graph_and_eager_modes
+  def test_besselj_boundary(self):
+    self.assertAllClose(1., special_math_ops.bessel_j0(0.))
+    self.assertAllClose(0., special_math_ops.bessel_j1(0.))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_j0(np.nan))))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_j1(np.nan))))
+
+  @test_util.run_in_graph_and_eager_modes
+  def test_besselk_boundary(self):
+    self.assertTrue(np.isinf(self.evaluate(special_math_ops.bessel_k0(0.))))
+    self.assertTrue(np.isinf(self.evaluate(special_math_ops.bessel_k0e(0.))))
+    self.assertTrue(np.isinf(self.evaluate(special_math_ops.bessel_k1(0.))))
+    self.assertTrue(np.isinf(self.evaluate(special_math_ops.bessel_k1e(0.))))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_k0(np.nan))))
+    self.assertTrue(
+        np.isnan(self.evaluate(special_math_ops.bessel_k0e(np.nan))))
+    self.assertTrue(np.isnan(self.evaluate(special_math_ops.bessel_k1(np.nan))))
+    self.assertTrue(
+        np.isnan(self.evaluate(special_math_ops.bessel_k1e(np.nan))))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_i0j0_even(self, dtype):
+    x = np.random.uniform(-100., 100., size=int(1e4)).astype(dtype)
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_i0(x)),
+        self.evaluate(special_math_ops.bessel_i0(-x)))
+
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_i0e(x)),
+        self.evaluate(special_math_ops.bessel_i0e(-x)))
+
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_j0(x)),
+        self.evaluate(special_math_ops.bessel_j0(-x)))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_i1j1_odd(self, dtype):
+    x = np.random.uniform(-100., 100., size=int(1e4)).astype(dtype)
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_i1(x)),
+        self.evaluate(-special_math_ops.bessel_i1(-x)))
+
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_i1e(x)),
+        self.evaluate(-special_math_ops.bessel_i1e(-x)))
+
+    self.assertAllClose(
+        self.evaluate(special_math_ops.bessel_j1(x)),
+        self.evaluate(-special_math_ops.bessel_j1(-x)))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besseli_small(self, dtype):
+    x = np.random.uniform(-1., 1., size=int(1e4)).astype(dtype)
     try:
       from scipy import special  # pylint: disable=g-import-not-at-top
-      self.assertAllClose(special.i0(x_single),
-                          self.evaluate(special_math_ops.bessel_i0(x_single)))
-      self.assertAllClose(special.i0(x_double),
-                          self.evaluate(special_math_ops.bessel_i0(x_double)))
+      self.assertAllClose(
+          special.i0(x), self.evaluate(special_math_ops.bessel_i0(x)))
+      self.assertAllClose(
+          special.i1(x), self.evaluate(special_math_ops.bessel_i1(x)))
+      self.assertAllClose(
+          special.i0e(x), self.evaluate(special_math_ops.bessel_i0e(x)))
+      self.assertAllClose(
+          special.i1e(x), self.evaluate(special_math_ops.bessel_i1e(x)))
     except ImportError as e:
       tf_logging.warn('Cannot test special functions: %s' % str(e))
 
-  @test_util.run_in_graph_and_eager_modes
-  def test_bessel_i1(self):
-    x_single = np.arange(-3, 3).reshape(1, 3, 2).astype(np.float32)
-    x_double = np.arange(-3, 3).reshape(1, 3, 2).astype(np.float64)
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besselj_small(self, dtype):
+    x = np.random.uniform(-1., 1., size=int(1e4)).astype(dtype)
     try:
       from scipy import special  # pylint: disable=g-import-not-at-top
-      self.assertAllClose(special.i1(x_single),
-                          self.evaluate(special_math_ops.bessel_i1(x_single)))
-      self.assertAllClose(special.i1(x_double),
-                          self.evaluate(special_math_ops.bessel_i1(x_double)))
+      self.assertAllClose(
+          special.j0(x), self.evaluate(special_math_ops.bessel_j0(x)))
+      self.assertAllClose(
+          special.j1(x), self.evaluate(special_math_ops.bessel_j1(x)))
     except ImportError as e:
       tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besselk_small(self, dtype):
+    x = np.random.uniform(np.finfo(dtype).eps, 1., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.k0(x), self.evaluate(special_math_ops.bessel_k0(x)))
+      self.assertAllClose(
+          special.k0e(x), self.evaluate(special_math_ops.bessel_k0e(x)))
+      self.assertAllClose(
+          special.k1(x), self.evaluate(special_math_ops.bessel_k1(x)))
+      self.assertAllClose(
+          special.k1e(x), self.evaluate(special_math_ops.bessel_k1e(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_bessely_small(self, dtype):
+    x = np.random.uniform(np.finfo(dtype).eps, 1., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.y0(x), self.evaluate(special_math_ops.bessel_y0(x)))
+      self.assertAllClose(
+          special.y1(x), self.evaluate(special_math_ops.bessel_y1(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besseli_larger(self, dtype):
+    x = np.random.uniform(1., 20., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.i0e(x), self.evaluate(special_math_ops.bessel_i0e(x)))
+      self.assertAllClose(
+          special.i1e(x), self.evaluate(special_math_ops.bessel_i1e(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besselj_larger(self, dtype):
+    x = np.random.uniform(1., 30., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.j0(x), self.evaluate(special_math_ops.bessel_j0(x)))
+      self.assertAllClose(
+          special.j1(x), self.evaluate(special_math_ops.bessel_j1(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_besselk_larger(self, dtype):
+    x = np.random.uniform(1., 30., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.k0(x), self.evaluate(special_math_ops.bessel_k0(x)))
+      self.assertAllClose(
+          special.k0e(x), self.evaluate(special_math_ops.bessel_k0e(x)))
+      self.assertAllClose(
+          special.k1(x), self.evaluate(special_math_ops.bessel_k1(x)))
+      self.assertAllClose(
+          special.k1e(x), self.evaluate(special_math_ops.bessel_k1e(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  @parameterized.parameters(np.float32, np.float64)
+  def test_bessely_larger(self, dtype):
+    x = np.random.uniform(1., 30., size=int(1e4)).astype(dtype)
+    try:
+      from scipy import special  # pylint: disable=g-import-not-at-top
+      self.assertAllClose(
+          special.y0(x), self.evaluate(special_math_ops.bessel_y0(x)))
+      self.assertAllClose(
+          special.y1(x), self.evaluate(special_math_ops.bessel_y1(x)))
+    except ImportError as e:
+      tf_logging.warn('Cannot test special functions: %s' % str(e))
+
+  def test_besseli_gradient(self):
+    inputs = [np.random.uniform(-10., 10., size=int(1e2))]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i0, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-3)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i0e, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i1, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-3)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i1e, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+  def test_besseli_gradient_at_zero(self):
+    inputs = [np.array([0.0], dtype=np.float32)]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i1, inputs
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_i1e, inputs
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-3)
+
+    # Test double gradients do not yield NaN
+    x = constant_op.constant([0.0], dtype=dtypes.float32)
+    with backprop.GradientTape() as t2:
+      t2.watch(x)
+      with backprop.GradientTape() as t1:
+        t1.watch(x)
+        y = special_math_ops.bessel_i1(x)
+      dy_dx = t1.gradient(y, x)
+    d2y_dx2 = t2.gradient(dy_dx, x)
+    self.assertFalse(np.isnan(self.evaluate(d2y_dx2)))
+
+    with backprop.GradientTape() as t2:
+      t2.watch(x)
+      with backprop.GradientTape() as t1:
+        t1.watch(x)
+        y = special_math_ops.bessel_i1e(x)
+      dy_dx = t1.gradient(y, x)
+    d2y_dx2 = t2.gradient(dy_dx, x)
+    self.assertFalse(np.isnan(self.evaluate(d2y_dx2)))
+
+  def test_besselj_gradient(self):
+    inputs = [np.random.uniform(-50., 50., size=int(1e2))]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_j0, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_j1, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+  def test_besselj_gradient_at_zero(self):
+    inputs = [np.array([0.0], dtype=np.float32)]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_j1, inputs
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    # Test double gradients do not yield NaN
+    x = constant_op.constant([0.0], dtype=dtypes.float32)
+    with backprop.GradientTape() as t2:
+      t2.watch(x)
+      with backprop.GradientTape() as t1:
+        t1.watch(x)
+        y = special_math_ops.bessel_j1(x)
+      dy_dx = t1.gradient(y, x)
+    d2y_dx2 = t2.gradient(dy_dx, x)
+    self.assertFalse(np.isnan(self.evaluate(d2y_dx2)))
+
+  def test_besselk_gradient(self):
+    inputs = [np.random.uniform(1., 50., size=int(1e2))]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_k0, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_k0e, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_k1, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_k1e, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+  def test_bessely_gradient(self):
+    inputs = [np.random.uniform(1., 50., size=int(1e2))]
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_y0, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
+
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        special_math_ops.bessel_y1, inputs)
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-4)
 
 
 @test_util.run_all_in_graph_and_eager_modes
+@test_util.run_all_without_tensor_float_32(
+    'Tests einsum, which sometimes does a matmul with cuBLAS')
 class EinsumTest(test.TestCase):
 
   def _check(self, s, *input_shapes, **kwargs):
@@ -562,13 +811,7 @@ class EinsumTest(test.TestCase):
     self._check('ab...,b->ab...', (2, 3, 1, 1, 5), (3,))
 
   def test_dtypes(self):
-    dtypes = []
-    if test.is_built_with_rocm():
-      # This test triggers the BLAS op calls on the GPU
-      # ROCm does not support BLAS operations for complex types
-      dtypes = [np.float64, np.float32]
-    else:
-      dtypes = [np.float64, np.float32, np.complex64, np.complex128]
+    dtypes = [np.float64, np.float32, np.complex64, np.complex128]
     for dtype in dtypes:
       self._check('ij,jk->ik', (2, 2), (2, 2), dtype=dtype)
       self._check('ji,jk->ik', (2, 2), (2, 2), dtype=dtype)
@@ -660,8 +903,7 @@ class EinsumTest(test.TestCase):
       # with the same input args (as input_1 and input_2 above), and if
       # those tests run before this test, then the call_count for the method
       # mock_contract_path will not increment.
-      if not six.PY2:
-        special_math_ops._get_opt_einsum_contract_path.cache_clear()
+      special_math_ops._get_opt_einsum_contract_path.cache_clear()
 
       self.assertEqual(mock_contract_path.call_count, 0)
       self._check(*input_1)
@@ -669,15 +911,15 @@ class EinsumTest(test.TestCase):
       # The same input results in no extra call if we're caching the
       # opt_einsum.contract_path call. We only cache in Python3.
       self._check(*input_1)
-      self.assertEqual(mock_contract_path.call_count, 2 if six.PY2 else 1)
+      self.assertEqual(mock_contract_path.call_count, 1)
       # New input results in another call to opt_einsum.
       self._check(*input_2)
-      self.assertEqual(mock_contract_path.call_count, 3 if six.PY2 else 2)
+      self.assertEqual(mock_contract_path.call_count, 2)
       # No more extra calls as the inputs should be cached.
       self._check(*input_1)
       self._check(*input_2)
       self._check(*input_1)
-      self.assertEqual(mock_contract_path.call_count, 6 if six.PY2 else 2)
+      self.assertEqual(mock_contract_path.call_count, 2)
 
   @test_util.disable_xla('b/131919749')
   def test_long_cases_with_repeated_labels(self):
@@ -878,6 +1120,119 @@ class EinsumGradTest(test.TestCase):
       self._check_gradient(equation, *input_shapes)
 
 
+class ResolveXlaEinsumEllipsisTest(test.TestCase):
+  """Unit tests for _resolve_xla_einsum_ellipsis."""
+
+  def _fn(self, equation, shape0, shape1):
+    # Access the private helper directly for unit testing.
+    return special_math_ops._resolve_xla_einsum_ellipsis(
+        equation, shape0, shape1
+    )
+
+  def test_no_ellipsis(self):
+    """Equations without '...' should be returned unchanged."""
+    eq = 'ab,bc->ac'
+    result = self._fn(eq, [4, 5], [5, 6])
+    self.assertEqual(result, 'ab,bc->ac')
+
+  def test_same_rank_both_ellipsis(self):
+    """Both operands have the same number of batch dims."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [2, 3, 4, 5], [2, 3, 5, 6])
+    self.assertEqual(result, 'deab,debc->deac')
+
+  def test_broadcasting_left_larger(self):
+    """Left operand has more batch dims than right (broadcasting)."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [2, 3, 4, 5], [3, 5, 6])
+    # batch_ndims=2, left gets 'de', right gets 'e' (right-aligned).
+    self.assertEqual(result, 'deab,ebc->deac')
+
+  def test_broadcasting_right_larger(self):
+    """Right operand has more batch dims than left (broadcasting)."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [3, 4, 5], [2, 3, 5, 6])
+    # batch_ndims=2, left gets 'e' (right-aligned), right gets 'de'.
+    self.assertEqual(result, 'eab,debc->deac')
+
+  def test_right_no_ellipsis(self):
+    """Only left operand has ellipsis."""
+    eq = '...ab,bc->...ac'
+    result = self._fn(eq, [2, 3, 4, 5], [5, 6])
+    self.assertEqual(result, 'deab,bc->deac')
+
+  def test_left_no_ellipsis(self):
+    """Only right operand has ellipsis."""
+    eq = 'ab,...bc->...ac'
+    result = self._fn(eq, [4, 5], [2, 3, 5, 6])
+    self.assertEqual(result, 'ab,debc->deac')
+
+  def test_unknown_rank_input0(self):
+    """Falls back to original equation when input0 shape is unknown."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, None, [2, 3, 5, 6])
+    self.assertEqual(result, eq)
+
+  def test_unknown_rank_input1(self):
+    """Falls back to original equation when input1 shape is unknown."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [2, 3, 4, 5], None)
+    self.assertEqual(result, eq)
+
+  def test_zero_batch_dims(self):
+    """Ellipsis covers zero dims: strip it, return explicit equation."""
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [4, 5], [5, 6])
+    self.assertEqual(result, 'ab,bc->ac')
+
+  def test_spaces_in_equation(self):
+    """Spaces in the equation are stripped before processing."""
+    eq = '...ab,  bc -> ...ac'
+    result = self._fn(eq, [2, 3, 4, 5], [5, 6])
+    self.assertEqual(result, 'deab,bc->deac')
+
+  def test_no_ellipsis_with_spaces_unchanged(self):
+    """Equations without '...' are returned unchanged, even with spaces."""
+    eq = 'ab, bc -> ac'
+    result = self._fn(eq, [4, 5], [5, 6])
+    # No ellipsis: the original string (including spaces) must be returned.
+    self.assertEqual(result, eq)
+
+  def test_negative_batch_falls_back(self):
+    """Falls back when rank is less than explicit label count (malformed)."""
+    # rank0=1 but left_explicit='ab' (len 2) -> batch0 = 1-2 = -1
+    eq = '...ab,...bc->...ac'
+    result = self._fn(eq, [1], [3, 5, 6])
+    self.assertEqual(result, eq)
+
+  def test_uppercase_labels_used_when_lowercase_exhausted(self):
+    """Batch label is uppercase when all lowercase letters are in use."""
+    # Use all 26 lowercase letters as explicit labels so that the helper must
+    # fall back to uppercase letters for the single batch dimension.
+    # left_explicit  = 26 chars  -> rank 27 -> batch0 = 1
+    # right_explicit = 27 chars  -> rank 28 -> batch1 = 1  (no ellipsis)
+    explicit = 'abcdefghijklmnopqrstuvwxyz'
+    eq = '...{0},{0}A->...A'.format(explicit)
+    shape0 = [1] * 27  # rank 27: 1 batch dim + 26 explicit dims
+    shape1 = [1] * 28  # rank 28: 27 explicit dims (no ellipsis in right)
+    result = self._fn(eq, shape0, shape1)
+    # The ellipsis must have been resolved (no '...' remaining).
+    self.assertNotIn('...', result)
+    self.assertIn('->', result)
+    # All 26 lowercase letters are in 'used', and 'A' is also used, so the
+    # first available label is 'B' (uppercase).
+    resolved_left = result.split('->')[0].split(',')[0]
+    batch_label = resolved_left[0]  # first char of left subscript is batch
+    self.assertTrue(
+        batch_label.isupper(),
+        msg=(
+            'Expected an uppercase batch label, '
+            f'got {batch_label!r} in {result!r}'
+        ),
+    )
+    self.assertEqual(batch_label, 'B')
+
+
 class EinsumBenchmark(test.Benchmark):
   cases = [
       # Unary cases.
@@ -919,7 +1274,7 @@ class EinsumBenchmark(test.Benchmark):
           input_shape = (dim,) * len(subscript)
           input_vars.append(
               variables.Variable(np.array(r.randn(*input_shape), np.float32)))
-        variables.global_variables_initializer().run()
+        self.evaluate(variables.global_variables_initializer())
 
         if len(input_vars) <= 2:
           self.run_op_benchmark(

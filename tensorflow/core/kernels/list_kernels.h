@@ -20,7 +20,7 @@ limitations under the License.
 #define EIGEN_USE_GPU
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -30,6 +30,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/concat_lib.h"
 #include "tensorflow/core/kernels/fill_functor.h"
 #include "tensorflow/core/kernels/tensor_list.h"
+#include "tensorflow/core/kernels/tensor_list_util.h"
 #include "tensorflow/core/lib/core/coding.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/refcount.h"
@@ -38,22 +39,132 @@ limitations under the License.
 #include "tensorflow/core/util/tensor_ops_util.h"
 #include "tensorflow/core/util/util.h"
 
+// stream.h isn't available in some platforms such as Android, iOS, ChromiumOS,
+// and Fuchsia. Only include it for platforms that PluggableDevice is tested on.
+#if !defined(PLUGGABLE_DEVICE_SUPPORTED) &&                              \
+    (__x86_64__ || __i386__ || defined(__APPLE__) || defined(_WIN32)) && \
+    !defined(ANDROID) && !defined(__ANDROID__) && !TARGET_OS_IOS &&      \
+    !defined(PLATFORM_CHROMIUMOS) && !defined(__Fuchsia__)
+#define PLUGGABLE_DEVICE_SUPPORTED
+#endif
+
+#ifdef PLUGGABLE_DEVICE_SUPPORTED
+#include "xla/stream_executor/stream.h"
+#endif
+
 namespace tensorflow {
 
 typedef Eigen::ThreadPoolDevice CPUDevice;
 
-Status TensorShapeFromTensor(const Tensor& t, PartialTensorShape* out);
+absl::Status TensorShapeFromTensor(const Tensor& t, PartialTensorShape* out);
 
-Status GetElementShapeFromInput(OpKernelContext* c,
-                                const TensorList& tensor_list, int index,
-                                PartialTensorShape* element_shape);
+absl::Status GetElementShapeFromInput(OpKernelContext* c,
+                                      const TensorList& tensor_list, int index,
+                                      PartialTensorShape* element_shape);
 
-Status GetInputList(OpKernelContext* c, int index, const TensorList** list);
+absl::Status GetInputList(OpKernelContext* c, int index,
+                          const TensorList** list);
 
-Status ForwardInputOrCreateNewList(OpKernelContext* c, int32 input_index,
-                                   int32 output_index,
-                                   const TensorList& input_list,
-                                   TensorList** output_list);
+absl::Status ForwardInputOrCreateNewList(OpKernelContext* c,
+                                         int32_t input_index,
+                                         int32_t output_index,
+                                         const TensorList& input_list,
+                                         TensorList** output_list);
+
+// TODO(penporn): Move this to a proper place.
+inline bool IsPluggableDevice(OpKernelContext* c) {
+  return c->op_device_context() && c->op_device_context()->IsPluggableDevice();
+}
+
+template <typename Device, typename T>
+inline void SetZero(OpKernelContext* ctx, Tensor& tensor) {
+#ifdef PLUGGABLE_DEVICE_SUPPORTED
+  if (IsPluggableDevice(ctx)) {
+    auto ptr = stream_executor::DeviceAddressBase(tensor.flat<T>().data(),
+                                                  tensor.TotalBytes());
+    auto stream = ctx->op_device_context()->stream();
+    auto result = stream->MemZero(&ptr, tensor.TotalBytes()).ok();
+    DCHECK_EQ(true, result);
+  } else {
+#endif  // PLUGGABLE_DEVICE_SUPPORTED
+    functor::SetZeroFunctor<Device, T>()(ctx->eigen_device<Device>(),
+                                         tensor.flat<T>());
+#ifdef PLUGGABLE_DEVICE_SUPPORTED
+  }
+#endif  // PLUGGABLE_DEVICE_SUPPORTED
+}
+
+template <typename T>
+inline void CopyTensorPluggableDevice(OpKernelContext* ctx, Tensor& src,
+                                      Tensor& dst) {
+#ifdef PLUGGABLE_DEVICE_SUPPORTED
+  auto src_t = src.unaligned_flat<T>();
+  auto dst_t = dst.flat<T>();
+  DCHECK(DataTypeCanUseMemcpy(DataTypeToEnum<T>::v()));
+  auto src_ptr =
+      stream_executor::DeviceAddressBase(src_t.data(), src.TotalBytes());
+  auto dst_ptr =
+      stream_executor::DeviceAddressBase(dst_t.data(), dst.TotalBytes());
+  auto stream = ctx->op_device_context()->stream();
+  auto result = stream->Memcpy(&dst_ptr, src_ptr, src.TotalBytes()).ok();
+  DCHECK_EQ(true, result);
+#else
+  LOG(FATAL)  // Crash OK.
+      << "PluggableDevice is not supported on this platform.";
+#endif  // PLUGGABLE_DEVICE_SUPPORTED
+}
+
+template <typename Device, typename T>
+inline void CopyTensor(OpKernelContext* ctx, Tensor& src, Tensor& dst) {
+  auto src_t = src.unaligned_flat<T>();
+  auto dst_t = dst.flat<T>();
+  dst_t.device(ctx->eigen_device<Device>()) = src_t;
+}
+
+template <typename T>
+void ConcatPluggableDevice(
+    OpKernelContext* context,
+    const std::vector<std::unique_ptr<typename TTypes<T, 2>::ConstMatrix>>&
+        inputs,
+    typename TTypes<T, 2>::Matrix* output) {
+#ifdef PLUGGABLE_DEVICE_SUPPORTED
+  DCHECK(DataTypeCanUseMemcpy(DataTypeToEnum<T>::v()));
+
+  se::Stream* stream = context->op_device_context()->stream();
+
+  size_t num_inputs = inputs.size();
+  std::vector<ptrdiff_t> sizes;
+  sizes.reserve(num_inputs);
+  int64_t row_size = 0;
+  for (const auto& input : inputs) {
+    sizes.push_back(input->dimension(1));
+    row_size += sizes.back();
+  }
+
+  T* out = &(*output)(0, 0);
+  std::vector<const T*> inp;
+  inp.reserve(num_inputs);
+  for (const auto& input : inputs) {
+    inp.push_back(&(*input)(0, 0));
+  }
+  const int64_t dim0 = output->dimension(0);
+  for (int64_t i = 0; i < dim0; ++i) {
+    for (int64_t j = 0; j < num_inputs; ++j) {
+      auto size = sizes[j];
+      stream_executor::DeviceAddressBase out_base{out, size * sizeof(T)};
+      stream_executor::DeviceAddressBase inp_base{const_cast<T*>(inp[j]),
+                                                  size * sizeof(T)};
+      OP_REQUIRES_OK(context,
+                     stream->Memcpy(&out_base, inp_base, size * sizeof(T)));
+      out += size;
+      inp[j] += size;
+    }
+  }
+#else
+  LOG(FATAL)  // Crash OK.
+      << "PluggableDevice is not supported on this platform.";
+#endif  // PLUGGABLE_DEVICE_SUPPORTED
+}
 
 template <typename Device, typename T>
 class TensorListStack : public OpKernel {
@@ -68,28 +179,28 @@ class TensorListStack : public OpKernel {
   void Compute(OpKernelContext* c) override {
     const TensorList* tensor_list = nullptr;
     OP_REQUIRES_OK(c, GetInputList(c, 0, &tensor_list));
-    OP_REQUIRES(
-        c, element_dtype_ == tensor_list->element_dtype,
-        errors::InvalidArgument(
-            "Invalid data types; op elements ", DataTypeString(element_dtype_),
-            " but list elements ", DataTypeString(tensor_list->element_dtype)));
+    OP_REQUIRES(c, element_dtype_ == tensor_list->element_dtype,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid data types; op elements ",
+                    DataTypeString(element_dtype_), " but list elements ",
+                    DataTypeString(tensor_list->element_dtype))));
     if (num_elements_ != -1) {
       OP_REQUIRES(c, tensor_list->tensors().size() == num_elements_,
-                  errors::InvalidArgument(
+                  absl::InvalidArgumentError(absl::StrCat(
                       "Operation expected a list with ", num_elements_,
                       " elements but got a list with ",
-                      tensor_list->tensors().size(), " elements."));
+                      tensor_list->tensors().size(), " elements.")));
     }
     PartialTensorShape partial_element_shape;
     OP_REQUIRES_OK(c, GetElementShapeFromInput(c, *tensor_list, 1,
                                                &partial_element_shape));
-    OP_REQUIRES(
-        c,
-        partial_element_shape.IsFullyDefined() ||
-            !tensor_list->tensors().empty(),
-        errors::InvalidArgument("Tried to stack elements of an empty ",
-                                "list with non-fully-defined element_shape: ",
-                                partial_element_shape.DebugString()));
+    OP_REQUIRES(c,
+                partial_element_shape.IsFullyDefined() ||
+                    !tensor_list->tensors().empty(),
+                absl::InvalidArgumentError(
+                    absl::StrCat("Tried to stack elements of an empty ",
+                                 "list with non-fully-defined element_shape: ",
+                                 partial_element_shape.DebugString())));
 
     // Check that `element_shape` input tensor is compatible with the shapes of
     // element tensors.
@@ -107,10 +218,10 @@ class TensorListStack : public OpKernel {
     // the element_shape.
     TensorShape element_shape;
     OP_REQUIRES(c, partial_element_shape.AsTensorShape(&element_shape),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Tried to stack list which only contains uninitialized ",
                     "tensors and has a non-fully-defined element_shape: ",
-                    partial_element_shape.DebugString()));
+                    partial_element_shape.DebugString())));
     TensorShape output_shape = element_shape;
     output_shape.InsertDim(0, tensor_list->tensors().size());
     Tensor* output;
@@ -134,8 +245,7 @@ class TensorListStack : public OpKernel {
           }
           OP_REQUIRES_OK(
               c, c->allocate_temp(element_dtype_, element_shape, &zeros, attr));
-          functor::SetZeroFunctor<Device, T>()(c->eigen_device<Device>(),
-                                               zeros.flat<T>());
+          SetZero<Device, T>(c, zeros);
         }
         inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
             const_cast<const Tensor&>(zeros).shaped<T, 2>(
@@ -150,7 +260,11 @@ class TensorListStack : public OpKernel {
       return;
     }
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-    ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    if (IsPluggableDevice(c)) {
+      ConcatPluggableDevice<T>(c, inputs_flat, &output_flat);
+    } else {
+      ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    }
   }
 
  private:
@@ -168,16 +282,16 @@ class TensorListGetItem : public OpKernel {
   void Compute(OpKernelContext* c) override {
     const TensorList* l = nullptr;
     OP_REQUIRES_OK(c, GetInputList(c, 0, &l));
-    OP_REQUIRES(c, element_dtype_ == l->element_dtype,
-                errors::InvalidArgument("Invalid data types; op elements ",
-                                        DataTypeString(element_dtype_),
-                                        " but list elements ",
-                                        DataTypeString(l->element_dtype)));
-    int32 index = c->input(1).scalar<int32>()();
+    OP_REQUIRES(
+        c, element_dtype_ == l->element_dtype,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Invalid data types; op elements ", DataTypeString(element_dtype_),
+            " but list elements ", DataTypeString(l->element_dtype))));
+    int32_t index = c->input(1).scalar<int32_t>()();
     OP_REQUIRES(c, index < l->tensors().size(),
-                errors::InvalidArgument("Trying to access element ", index,
-                                        " in a list with ", l->tensors().size(),
-                                        " elements."));
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Trying to access element ", index, " in a list with ",
+                    l->tensors().size(), " elements.")));
     if (l->tensors()[index].dtype() != DT_INVALID) {
       c->set_output(0, l->tensors()[index]);
     } else {
@@ -202,20 +316,19 @@ class TensorListGetItem : public OpKernel {
           }
         }
       }
-      OP_REQUIRES(
-          c, partial_element_shape.AsTensorShape(&element_shape),
-          errors::InvalidArgument("Trying to read an uninitialized tensor but ",
-                                  "element_shape is not fully defined: ",
-                                  partial_element_shape.DebugString(),
-                                  " and no list element is set."));
+      OP_REQUIRES(c, partial_element_shape.AsTensorShape(&element_shape),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "Trying to read an uninitialized tensor but ",
+                      "element_shape is not fully defined: ",
+                      partial_element_shape.DebugString(),
+                      " and no list element is set.")));
       Tensor* result;
       AllocatorAttributes attr;
       if (element_dtype_ == DT_VARIANT) {
         attr.set_on_host(true);
       }
       OP_REQUIRES_OK(c, c->allocate_output(0, element_shape, &result, attr));
-      functor::SetZeroFunctor<Device, T>()(c->eigen_device<Device>(),
-                                           result->flat<T>());
+      SetZero<Device, T>(c, *result);
     }
   }
 
@@ -233,14 +346,15 @@ class TensorListPopBack : public OpKernel {
   void Compute(OpKernelContext* c) override {
     const TensorList* l = nullptr;
     OP_REQUIRES_OK(c, GetInputList(c, 0, &l));
-    OP_REQUIRES(c, element_dtype_ == l->element_dtype,
-                errors::InvalidArgument("Invalid data types; op elements ",
-                                        DataTypeString(element_dtype_),
-                                        " but list elements ",
-                                        DataTypeString(l->element_dtype)));
+    OP_REQUIRES(
+        c, element_dtype_ == l->element_dtype,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Invalid data types; op elements ", DataTypeString(element_dtype_),
+            " but list elements ", DataTypeString(l->element_dtype))));
 
-    OP_REQUIRES(c, !l->tensors().empty(),
-                errors::InvalidArgument("Trying to pop from an empty list."));
+    OP_REQUIRES(
+        c, !l->tensors().empty(),
+        absl::InvalidArgumentError("Trying to pop from an empty list."));
 
     const Tensor& t = l->tensors().back();
     if (t.dtype() != DT_INVALID) {
@@ -250,19 +364,18 @@ class TensorListPopBack : public OpKernel {
       OP_REQUIRES_OK(
           c, GetElementShapeFromInput(c, *l, 1, &partial_element_shape));
       TensorShape element_shape;
-      OP_REQUIRES(
-          c, partial_element_shape.AsTensorShape(&element_shape),
-          errors::InvalidArgument("Trying to read an uninitialized tensor but ",
-                                  "element_shape is not fully defined.",
-                                  partial_element_shape.DebugString()));
+      OP_REQUIRES(c, partial_element_shape.AsTensorShape(&element_shape),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "Trying to read an uninitialized tensor but ",
+                      "element_shape is not fully defined.",
+                      partial_element_shape.DebugString())));
       Tensor* result;
       AllocatorAttributes attr;
       if (element_dtype_ == DT_VARIANT) {
         attr.set_on_host(true);
       }
       OP_REQUIRES_OK(c, c->allocate_output(1, element_shape, &result, attr));
-      functor::SetZeroFunctor<Device, T>()(c->eigen_device<Device>(),
-                                           result->flat<T>());
+      SetZero<Device, T>(c, *result);
     }
 
     TensorList* output_list = nullptr;
@@ -281,58 +394,59 @@ class TensorListConcat : public OpKernel {
       std::vector<std::unique_ptr<typename TTypes<T, 2>::ConstMatrix>>;
   explicit TensorListConcat(OpKernelConstruction* c) : OpKernel(c) {
     OP_REQUIRES_OK(c, c->GetAttr("element_dtype", &element_dtype_));
-    // TODO(skyewm): the HasAttr check can be removed once the
-    // element_shape_except_first_dim attr has been checked in for 2 weeks
-    // (around 1/14/2019).
     if (c->HasAttr("element_shape")) {
-      PartialTensorShape element_shape;
-      OP_REQUIRES_OK(c, c->GetAttr("element_shape", &element_shape));
-      if (!element_shape.unknown_rank()) {
-        element_shape_except_first_dim_ = PartialTensorShape(
-            gtl::ArraySlice<int64>(element_shape.dim_sizes()).subspan(1));
-      }
+      OP_REQUIRES_OK(c, c->GetAttr("element_shape", &element_shape_));
     }
   }
 
   void Compute(OpKernelContext* c) override {
+    PartialTensorShape element_shape_except_first_dim;
+    if (!element_shape_.unknown_rank()) {
+      auto dim_sizes = element_shape_.dim_sizes();
+      OP_REQUIRES(
+          c, !dim_sizes.empty(),
+          absl::InvalidArgumentError("element_shape must not be empty"));
+      element_shape_except_first_dim =
+          PartialTensorShape(absl::Span<const int64_t>(dim_sizes).subspan(1));
+    }
     // Check that the input Variant tensor is indeed a TensorList and has the
     // correct element type.
     const TensorList* tensor_list = nullptr;
     OP_REQUIRES_OK(c, GetInputList(c, 0, &tensor_list));
-    OP_REQUIRES(
-        c, element_dtype_ == tensor_list->element_dtype,
-        errors::InvalidArgument(
-            "Invalid data types; op elements ", DataTypeString(element_dtype_),
-            " but list elements ", DataTypeString(tensor_list->element_dtype)));
+    OP_REQUIRES(c, element_dtype_ == tensor_list->element_dtype,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid data types; op elements ",
+                    DataTypeString(element_dtype_), " but list elements ",
+                    DataTypeString(tensor_list->element_dtype))));
     // The leading dimension of all list elements if they are all the same.
     // This is used as the leading dim of uninitialized tensors in the list
     // if leading_dims is not provided.
-    int64 first_dim = -1;
+    int64_t first_dim = -1;
     if (c->num_inputs() > 1) {
       // TensorListConcatV2
       PartialTensorShape element_shape;
       OP_REQUIRES_OK(
           c, GetElementShapeFromInput(c, *tensor_list, 1, &element_shape));
       OP_REQUIRES(c, element_shape.unknown_rank() || element_shape.dims() >= 1,
-                  errors::InvalidArgument(
+                  absl::InvalidArgumentError(absl::StrCat(
                       "Concat requires elements to be at least vectors, ",
-                      "found scalars instead."));
+                      "found scalars instead.")));
       // Split `element_shape` into `first_dim` and
-      // `element_shape_except_first_dim_`.
+      // `element_shape_except_first_dim`.
       first_dim = element_shape.dim_size(0);
-      element_shape_except_first_dim_ = element_shape;
-      element_shape_except_first_dim_.RemoveDim(0);
+      element_shape_except_first_dim = element_shape;
+      element_shape_except_first_dim.RemoveDim(0);
     }
-    // If the TensorList is empty, element_shape_except_first_dim_ must be fully
+    // If the TensorList is empty, element_shape_except_first_dim must be fully
     // defined.
     OP_REQUIRES(c,
                 !tensor_list->tensors().empty() ||
-                    element_shape_except_first_dim_.IsFullyDefined(),
-                errors::InvalidArgument(
+                    element_shape_except_first_dim.IsFullyDefined(),
+                absl::InvalidArgumentError(absl::StrCat(
                     "All except the first dimension must be fully defined ",
                     "when concating an empty tensor list. element_shape: ",
-                    element_shape_except_first_dim_.DebugString()));
-    // 1. Check that `element_shape_except_first_dim_` input tensor is
+                    element_shape_except_first_dim.DebugString())));
+    // 1. Check that `element_shape_except_first_dim` input tensor is
     //    compatible with the shapes of element tensors.
     // 2. Check that the elements have the same shape except the first dim.
     // 3. If `first_dim` is known, check that it is compatible with the leading
@@ -342,25 +456,25 @@ class TensorListConcat : public OpKernel {
     //    value.
     if (!tensor_list->element_shape.IsFullyDefined()) {
       bool check_dim = (first_dim == -1);
-      int64 inferred_first_dim = first_dim;
+      int64_t inferred_first_dim = first_dim;
       for (int i = 0; i < tensor_list->tensors().size(); ++i) {
         const Tensor& t = tensor_list->tensors()[i];
         if (t.dtype() != DT_INVALID) {
-          PartialTensorShape tmp = element_shape_except_first_dim_;
-          OP_REQUIRES(
-              c, TensorShapeUtils::IsVectorOrHigher(t.shape()),
-              errors::InvalidArgument("Concat saw a scalar shape at index ", i,
-                                      " but requires at least vectors."));
+          PartialTensorShape tmp = element_shape_except_first_dim;
+          OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(t.shape()),
+                      absl::InvalidArgumentError(
+                          absl::StrCat("Concat saw a scalar shape at index ", i,
+                                       " but requires at least vectors.")));
           TensorShape shape_except_first_dim = TensorShape(
-              gtl::ArraySlice<int64>(t.shape().dim_sizes()).subspan(1));
+              absl::Span<const int64_t>(t.shape().dim_sizes()).subspan(1));
           OP_REQUIRES_OK(c, tmp.MergeWith(shape_except_first_dim,
-                                          &element_shape_except_first_dim_));
+                                          &element_shape_except_first_dim));
           OP_REQUIRES(c, first_dim == -1 || first_dim == t.shape().dim_size(0),
-                      errors::InvalidArgument(
+                      absl::InvalidArgumentError(absl::StrCat(
                           "First entry of element_shape input does not match ",
                           "the first dim of list element at index: ", i,
                           " Expected: ", first_dim,
-                          " Actual: ", t.shape().dim_size(0)));
+                          " Actual: ", t.shape().dim_size(0))));
           if (check_dim) {
             if (inferred_first_dim == -1) {
               inferred_first_dim = t.shape().dim_size(0);
@@ -374,24 +488,22 @@ class TensorListConcat : public OpKernel {
       first_dim = inferred_first_dim;
     }
     TensorShape output_shape;
-    OP_REQUIRES(
-        c, element_shape_except_first_dim_.AsTensorShape(&output_shape),
-        errors::InvalidArgument(
-            "Trying to concat list with only uninitialized tensors ",
-            "but element_shape_except_first_dim_ is not fully defined: ",
-            element_shape_except_first_dim_.DebugString()));
+    OP_REQUIRES(c, element_shape_except_first_dim.AsTensorShape(&output_shape),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Trying to concat list with only uninitialized tensors ",
+                    "but element_shape_except_first_dim is not fully defined: ",
+                    element_shape_except_first_dim.DebugString())));
     // Build the lengths_tensor and leading dim of the output tensor by
     // iterating over all element tensors.
     Tensor* lengths_tensor = nullptr;
-    OP_REQUIRES_OK(
-        c,
-        c->allocate_output(
-            1, TensorShape({static_cast<int64>(tensor_list->tensors().size())}),
-            &lengths_tensor));
-    auto lengths_tensor_vec = lengths_tensor->vec<int64>();
-    int64 leading_dim = 0;
+    OP_REQUIRES_OK(c, c->allocate_output(1,
+                                         TensorShape({static_cast<int64_t>(
+                                             tensor_list->tensors().size())}),
+                                         &lengths_tensor));
+    auto lengths_tensor_vec = lengths_tensor->vec<int64_t>();
+    int64_t leading_dim = 0;
     for (size_t i = 0; i < tensor_list->tensors().size(); i++) {
-      int64 dim;
+      int64_t dim;
       if (tensor_list->tensors()[i].dtype() != DT_INVALID) {
         dim = tensor_list->tensors()[i].shape().dim_size(0);
       } else {
@@ -402,17 +514,17 @@ class TensorListConcat : public OpKernel {
           dim = first_dim;
         } else {
           OP_REQUIRES(c, c->num_inputs() > 2,
-                      errors::InvalidArgument(
+                      absl::InvalidArgumentError(absl::StrCat(
                           "Concating lists with uninitialized tensors is not ",
                           "supported in this version of TensorListConcat. ",
                           "Consider updating your GraphDef to run the newer ",
-                          "version."));
+                          "version.")));
           OP_REQUIRES(c, i < c->input(2).NumElements(),
-                      errors::InvalidArgument(
+                      absl::InvalidArgumentError(absl::StrCat(
                           "List contains uninitialized tensor at index ", i,
                           " but leading_dims has only ",
-                          c->input(2).NumElements(), " elements."));
-          dim = c->input(2).vec<int64>()(i);
+                          c->input(2).NumElements(), " elements.")));
+          dim = c->input(2).vec<int64_t>()(i);
         }
       }
       leading_dim += dim;
@@ -435,8 +547,10 @@ class TensorListConcat : public OpKernel {
     for (int i = 0; i < tensor_list->tensors().size(); i++) {
       const Tensor& element_tensor = tensor_list->tensors()[i];
       if (element_tensor.dtype() != DT_INVALID) {
-        inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
-            element_tensor.shaped<T, 2>({1, element_tensor.NumElements()})));
+        if (element_tensor.NumElements() > 0) {
+          inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
+              element_tensor.shaped<T, 2>({1, element_tensor.NumElements()})));
+        }
       } else {
         AllocatorAttributes attr;
         if (element_dtype_ == DT_VARIANT) {
@@ -448,8 +562,7 @@ class TensorListConcat : public OpKernel {
         Tensor& zeros = zeros_vec.back();
         OP_REQUIRES_OK(
             c, c->allocate_temp(element_dtype_, element_shape, &zeros, attr));
-        functor::SetZeroFunctor<Device, T>()(c->eigen_device<Device>(),
-                                             zeros.flat<T>());
+        SetZero<Device, T>(c, zeros);
         inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
             const_cast<const Tensor&>(zeros).shaped<T, 2>(
                 {1, zeros.NumElements()})));
@@ -463,12 +576,16 @@ class TensorListConcat : public OpKernel {
       return;
     }
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-    ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    if (IsPluggableDevice(c)) {
+      ConcatPluggableDevice<T>(c, inputs_flat, &output_flat);
+    } else {
+      ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    }
   }
 
  private:
   DataType element_dtype_;
-  PartialTensorShape element_shape_except_first_dim_;
+  PartialTensorShape element_shape_;
 };
 
 template <typename Device, typename T>
@@ -484,16 +601,16 @@ class TensorListSplit : public OpKernel {
     PartialTensorShape element_shape;
     OP_REQUIRES_OK(c, TensorShapeFromTensor(c->input(1), &element_shape));
     OP_REQUIRES(c, element_shape.unknown_rank() || element_shape.dims() >= 1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "TensorListSplit requires element_shape to be at least of ",
-                    "rank 1, but saw: ", element_shape.DebugString()));
+                    "rank 1, but saw: ", element_shape.DebugString())));
     TensorList output_list;
     const Tensor& input_tensor = c->input(0);
     output_list.element_dtype = input_tensor.dtype();
     OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(input_tensor.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Tensor must be at least a vector, but saw shape: ",
-                    input_tensor.shape().DebugString()));
+                    input_tensor.shape().DebugString())));
     TensorShape tensor_shape_without_first_dim(input_tensor.shape());
     tensor_shape_without_first_dim.RemoveDim(0);
     PartialTensorShape element_shape_without_first_dim;
@@ -505,43 +622,48 @@ class TensorListSplit : public OpKernel {
     OP_REQUIRES(c,
                 element_shape_without_first_dim.IsCompatibleWith(
                     tensor_shape_without_first_dim),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "tensor shape ", input_tensor.shape().DebugString(),
                     " is not compatible with element_shape ",
-                    element_shape.DebugString()));
+                    element_shape.DebugString())));
     output_list.element_shape = element_shape;
     const Tensor& lengths = c->input(2);
     OP_REQUIRES(c, TensorShapeUtils::IsVector(lengths.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected lengths to be a vector, received shape: ",
-                    lengths.shape().DebugString()));
+                    lengths.shape().DebugString())));
     output_list.tensors().reserve(lengths.shape().dim_size(0));
-    int64 start = 0;
-    int64 end = 0;
+
+    const auto copy_tensor = IsPluggableDevice(c)
+                                 ? &CopyTensorPluggableDevice<T>
+                                 : &CopyTensor<Device, T>;
+
+    int64_t start = 0;
+    int64_t end = 0;
     for (int i = 0; i < lengths.shape().dim_size(0); ++i) {
-      int64 length = lengths.vec<int64>()(i);
-      OP_REQUIRES(
-          c, length >= 0,
-          errors::InvalidArgument("Invalid value in lengths: ", length));
+      int64_t length = lengths.vec<int64_t>()(i);
+      OP_REQUIRES(c, length >= 0,
+                  absl::InvalidArgumentError(
+                      absl::StrCat("Invalid value in lengths: ", length)));
       end = start + length;
-      OP_REQUIRES(c, end <= input_tensor.shape().dim_size(0),
-                  errors::InvalidArgument("Attempting to slice [", start, ", ",
-                                          end, "] from tensor with length ",
-                                          input_tensor.shape().dim_size(0)));
+      OP_REQUIRES(
+          c, end <= input_tensor.shape().dim_size(0),
+          absl::InvalidArgumentError(absl::StrCat(
+              "Attempting to slice [", start, ", ", end,
+              "] from tensor with length ", input_tensor.shape().dim_size(0))));
       Tensor tmp = input_tensor.Slice(start, end);
       start = end;
       // TODO(apassos) maybe not always align; but weird compiler bugs seem to
       // prevent this.
       Tensor aligned;
       OP_REQUIRES_OK(c, c->allocate_temp(tmp.dtype(), tmp.shape(), &aligned));
-      aligned.flat<T>().device(c->eigen_device<Device>()) =
-          tmp.unaligned_flat<T>();
+      copy_tensor(c, tmp, aligned);
       output_list.tensors().emplace_back(aligned);
     }
     OP_REQUIRES(c, end == input_tensor.shape().dim_size(0),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Unused values in tensor. Length of tensor: ",
-                    input_tensor.shape().dim_size(0), " Values used: ", end));
+                    input_tensor.shape().dim_size(0), " Values used: ", end)));
     output_tensor->scalar<Variant>()() = std::move(output_list);
   }
 };
@@ -558,26 +680,33 @@ class TensorListGather : public OpKernel {
   void Compute(OpKernelContext* c) override {
     const TensorList* tensor_list = nullptr;
     OP_REQUIRES_OK(c, GetInputList(c, 0, &tensor_list));
-    OP_REQUIRES(
-        c, element_dtype_ == tensor_list->element_dtype,
-        errors::InvalidArgument(
-            "Invalid data types; op elements ", DataTypeString(element_dtype_),
-            " but list elements ", DataTypeString(tensor_list->element_dtype)));
+    OP_REQUIRES(c, element_dtype_ == tensor_list->element_dtype,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid data types; op elements ",
+                    DataTypeString(element_dtype_), " but list elements ",
+                    DataTypeString(tensor_list->element_dtype))));
     const Tensor& indices = c->input(1);
     PartialTensorShape partial_element_shape;
     OP_REQUIRES_OK(c, GetElementShapeFromInput(c, *tensor_list, 2,
                                                &partial_element_shape));
     OP_REQUIRES(
         c, partial_element_shape.IsFullyDefined() || indices.NumElements() > 0,
-        errors::InvalidArgument("Tried to gather 0-elements from "
-                                "a list with non-fully-defined shape: ",
-                                partial_element_shape.DebugString()));
+        absl::InvalidArgumentError(
+            absl::StrCat("Tried to gather 0-elements from "
+                         "a list with non-fully-defined shape: ",
+                         partial_element_shape.DebugString())));
 
     // Check that `element_shape` input tensor is compatible with the shapes of
     // element tensors.
     if (!tensor_list->element_shape.IsFullyDefined()) {
       for (int index = 0; index < indices.NumElements(); ++index) {
-        const int i = indices.flat<int32>()(index);
+        const int i = indices.flat<int32_t>()(index);
+
+        OP_REQUIRES(c, 0 <= i && i < tensor_list->tensors().size(),
+                    absl::InvalidArgumentError(absl::StrCat(
+                        "Trying to gather element ", i, " in a list with ",
+                        tensor_list->tensors().size(), " elements.")));
+
         const Tensor& t = tensor_list->tensors()[i];
         if (t.dtype() != DT_INVALID) {
           PartialTensorShape tmp = partial_element_shape;
@@ -589,11 +718,11 @@ class TensorListGather : public OpKernel {
     // Compute the shape of the output tensor by pre-pending the leading dim to
     // the element_shape.
     TensorShape element_shape;
-    OP_REQUIRES(
-        c, partial_element_shape.AsTensorShape(&element_shape),
-        errors::InvalidArgument("Tried to gather uninitialized tensors from a ",
-                                "list with non-fully-defined element_shape: ",
-                                partial_element_shape.DebugString()));
+    OP_REQUIRES(c, partial_element_shape.AsTensorShape(&element_shape),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Tried to gather uninitialized tensors from a ",
+                    "list with non-fully-defined element_shape: ",
+                    partial_element_shape.DebugString())));
     TensorShape output_shape = element_shape;
     output_shape.InsertDim(0, indices.NumElements());
     Tensor* output;
@@ -606,11 +735,11 @@ class TensorListGather : public OpKernel {
     inputs_flat.reserve(indices.NumElements());
     Tensor zeros;
     for (int index = 0; index < indices.NumElements(); ++index) {
-      const int i = indices.flat<int32>()(index);
-      OP_REQUIRES(
-          c, i < tensor_list->tensors().size(),
-          errors::InvalidArgument("Index ", i, " out o range; list only has ",
-                                  tensor_list->tensors().size(), " elements."));
+      const int i = indices.flat<int32_t>()(index);
+      OP_REQUIRES(c, i < tensor_list->tensors().size(),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "Index ", i, " out o range; list only has ",
+                      tensor_list->tensors().size(), " elements.")));
       const Tensor& t = tensor_list->tensors()[i];
       if (t.dtype() != DT_INVALID) {
         inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
@@ -623,8 +752,7 @@ class TensorListGather : public OpKernel {
           }
           OP_REQUIRES_OK(
               c, c->allocate_temp(element_dtype_, element_shape, &zeros, attr));
-          functor::SetZeroFunctor<Device, T>()(c->eigen_device<Device>(),
-                                               zeros.flat<T>());
+          SetZero<Device, T>(c, zeros);
         }
         inputs_flat.emplace_back(new typename TTypes<T, 2>::ConstMatrix(
             const_cast<const Tensor&>(zeros).shaped<T, 2>(
@@ -639,7 +767,11 @@ class TensorListGather : public OpKernel {
       return;
     }
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-    ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    if (IsPluggableDevice(c)) {
+      ConcatPluggableDevice<T>(c, inputs_flat, &output_flat);
+    } else {
+      ConcatCPU<T>(c->device(), inputs_flat, &output_flat);
+    }
   }
 
  private:
@@ -657,34 +789,43 @@ class TensorListFromTensor : public OpKernel {
     attr.set_on_host(true);
     OP_REQUIRES_OK(c, c->allocate_output(0, {}, &output_tensor, attr));
     PartialTensorShape element_shape;
+    OP_REQUIRES(
+        c, !TensorShapeUtils::IsMatrixOrHigher(c->input(1).shape()),
+        absl::InvalidArgumentError(absl::StrCat(
+            "TensorListFromTensor: element_shape must be at most rank 1 but ",
+            "has the shape of ", c->input(1).shape().DebugString())));
     OP_REQUIRES_OK(c, TensorShapeFromTensor(c->input(1), &element_shape));
     TensorList output_list;
     const Tensor& t = c->input(0);
     output_list.element_dtype = t.dtype();
     OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(t.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Tensor must be at least a vector, but saw shape: ",
-                    t.shape().DebugString()));
+                    t.shape().DebugString())));
     TensorShape output_shape(t.shape());
     output_shape.RemoveDim(0);
     OP_REQUIRES(c, element_shape.IsCompatibleWith(output_shape),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Specified a list with shape ", element_shape.DebugString(),
-                    " from a tensor with shape ", output_shape.DebugString()));
+                    " from a tensor with shape ", output_shape.DebugString())));
     output_list.element_shape = element_shape;
     output_list.tensors().reserve(t.shape().dim_size(0));
+
+    const auto copy_tensor = IsPluggableDevice(c)
+                                 ? &CopyTensorPluggableDevice<T>
+                                 : &CopyTensor<Device, T>;
+
     for (int i = 0; i < t.shape().dim_size(0); ++i) {
       Tensor tmp = t.Slice(i, i + 1);
       TensorShape tmp_shape = tmp.shape();
       tmp_shape.RemoveDim(0);
       OP_REQUIRES(c, tmp.CopyFrom(tmp, tmp_shape),
-                  errors::Unknown("Unexpected shape error."));
+                  absl::UnknownError("Unexpected shape error."));
       // TODO(apassos) maybe not always align; but weird compiler bugs seem to
       // prevent this.
       Tensor aligned;
       OP_REQUIRES_OK(c, c->allocate_temp(tmp.dtype(), tmp.shape(), &aligned));
-      aligned.flat<T>().device(c->eigen_device<Device>()) =
-          tmp.unaligned_flat<T>();
+      copy_tensor(c, tmp, aligned);
       output_list.tensors().push_back(aligned);
     }
     output_tensor->scalar<Variant>()() = std::move(output_list);
@@ -693,15 +834,17 @@ class TensorListFromTensor : public OpKernel {
 
 // Scatters values in `value` into `list`. Assumes that `indices` are valid.
 template <typename Device, typename T>
-Status Scatter(OpKernelContext* c, const Tensor& value, const Tensor& indices,
-               TensorList* list) {
+absl::Status Scatter(OpKernelContext* c, const Tensor& value,
+                     const Tensor& indices, TensorList* list) {
+  const auto copy_tensor = IsPluggableDevice(c) ? &CopyTensorPluggableDevice<T>
+                                                : &CopyTensor<Device, T>;
   for (int index = 0; index < indices.NumElements(); ++index) {
-    const int i = indices.flat<int32>()(index);
+    const int i = indices.flat<int32_t>()(index);
     Tensor tmp = value.Slice(index, index + 1);
     TensorShape tmp_shape = tmp.shape();
     tmp_shape.RemoveDim(0);
     if (!tmp.CopyFrom(tmp, tmp_shape)) {
-      return errors::Unknown("Unexpected shape error.");
+      return absl::UnknownError("Unexpected shape error.");
     }
     // TODO(apassos) maybe not always align; but weird compiler bugs seem to
     // prevent this.
@@ -709,11 +852,10 @@ Status Scatter(OpKernelContext* c, const Tensor& value, const Tensor& indices,
     TF_RETURN_IF_ERROR(c->allocate_temp(tmp.dtype(), tmp.shape(), &aligned));
     // TODO(apassos) do all slices in a single kernel invocation instead of
     // many small ones.
-    aligned.flat<T>().device(c->eigen_device<Device>()) =
-        tmp.unaligned_flat<T>();
+    copy_tensor(c, tmp, aligned);
     std::swap(list->tensors()[i], aligned);
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename Device, typename T>
@@ -729,33 +871,44 @@ class TensorListScatterIntoExistingList : public OpKernel {
 
     // Check that inputs are valid.
     OP_REQUIRES(c, input_tensor.dtype() == l->element_dtype,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Invalid data types; input tensor type: ",
                     DataTypeString(input_tensor.dtype()),
-                    " list element_type: ", DataTypeString(l->element_dtype)));
+                    " list element_type: ", DataTypeString(l->element_dtype))));
     OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(input_tensor.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Tensor must be at least a vector, but saw shape: ",
-                    input_tensor.shape().DebugString()));
+                    input_tensor.shape().DebugString())));
     OP_REQUIRES(c, TensorShapeUtils::IsVector(indices.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected indices to be a vector, but received shape: ",
-                    indices.shape().DebugString()));
+                    indices.shape().DebugString())));
     OP_REQUIRES(
         c, indices.NumElements() == input_tensor.shape().dim_size(0),
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(absl::StrCat(
             "Expected len(indices) == tensor.shape[0], but saw: ",
-            indices.NumElements(), " vs. ", input_tensor.shape().dim_size(0)));
+            indices.NumElements(), " vs. ", input_tensor.shape().dim_size(0))));
 
     // Resize the list if needed to accommodate all indices.
     TensorList* output_list = nullptr;
     OP_REQUIRES_OK(c, ForwardInputOrCreateNewList(c, 0, 0, *l, &output_list));
-    const auto indices_vec = indices.vec<int32>();
-    int32 max_index =
-        (indices.NumElements() == 0)
-            ? -1
-            : *std::max_element(indices_vec.data(),
-                                indices_vec.data() + indices.NumElements());
+    const auto indices_vec = indices.vec<int32_t>();
+    // Reject negative indices (mirrors the sibling op TensorListScatter): a
+    // negative index reaches Scatter()'s std::swap(list->tensors()[i], ...)
+    // with i < 0, an out-of-bounds heap access. Do it in the same pass that
+    // finds the max via std::minmax_element, and reuse the max for the resize.
+    int32_t max_index = -1;
+    if (indices.NumElements() > 0) {
+      const auto minmax = std::minmax_element(
+          indices_vec.data(), indices_vec.data() + indices.NumElements());
+      OP_REQUIRES(
+          c, *minmax.first >= 0,
+          absl::InvalidArgumentError(absl::StrCat(
+              "Indices in TensorListScatterIntoExistingList must all be "
+              "non-negative; got ",
+              *minmax.first)));
+      max_index = *minmax.second;
+    }
     if (max_index + 1 > output_list->tensors().size()) {
       output_list->tensors().resize(max_index + 1);
     }
@@ -778,48 +931,58 @@ class TensorListScatter : public OpKernel {
     OP_REQUIRES_OK(c, c->allocate_output(0, {}, &output_tensor, attr));
     Tensor indices = c->input(1);
     PartialTensorShape element_shape;
+    OP_REQUIRES(
+        c, !TensorShapeUtils::IsMatrixOrHigher(c->input(2).shape()),
+        absl::InvalidArgumentError(absl::StrCat(
+            "TensorListScatter: element_shape must be at most rank 1 but has ",
+            "the shape of ", c->input(2).shape().DebugString())));
     OP_REQUIRES_OK(c, TensorShapeFromTensor(c->input(2), &element_shape));
     // TensorListScatterV2 passes the num_elements input, TensorListScatter does
     // not.
-    int num_elements = c->num_inputs() >= 4 ? c->input(3).scalar<int>()() : -1;
+    int num_elements = -1;
+    if (c->num_inputs() >= 4) {
+      OP_REQUIRES(c, TensorShapeUtils::IsScalar(c->input(3).shape()),
+                  absl::InvalidArgumentError("num_elements must be a scalar"));
+      num_elements = c->input(3).scalar<int>()();
+    }
     OP_REQUIRES(c, num_elements >= -1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "TensorListScatter expects num_elements >= -1, found: ",
-                    num_elements));
+                    num_elements)));
     TensorList output_list;
     const Tensor& input_tensor = c->input(0);
     output_list.element_dtype = input_tensor.dtype();
     OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(input_tensor.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Tensor must be at least a vector, but saw shape: ",
-                    input_tensor.shape().DebugString()));
+                    input_tensor.shape().DebugString())));
     TensorShape output_shape(input_tensor.shape());
     output_shape.RemoveDim(0);
     OP_REQUIRES(c, element_shape.IsCompatibleWith(output_shape),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Specified a list with shape ", element_shape.DebugString(),
-                    " from a tensor with shape ", output_shape.DebugString()));
+                    " from a tensor with shape ", output_shape.DebugString())));
     output_list.element_shape = element_shape;
 
     OP_REQUIRES(c, indices.NumElements() == input_tensor.shape().dim_size(0),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Invalid number of rows in input tensor. Expected: ",
                     indices.NumElements(),
-                    " Actual: ", input_tensor.shape().dim_size(0)));
+                    " Actual: ", input_tensor.shape().dim_size(0))));
 
     // Validate indices and resize output_list.tensors to fit the highest index.
     {
       int highest_index = -1;
       for (int index = 0; index < indices.NumElements(); ++index) {
-        const int i = indices.flat<int32>()(index);
+        const int i = indices.flat<int32_t>()(index);
         OP_REQUIRES(
             c, i >= 0,
-            errors::InvalidArgument(
+            absl::InvalidArgumentError(
                 "Indices in TensorListScatter must all be non-negative."));
         OP_REQUIRES(c, num_elements == -1 || i < num_elements,
-                    errors::InvalidArgument(
+                    absl::InvalidArgumentError(absl::StrCat(
                         "TensorListScatter: Trying to scatter at index ", i,
-                        " in list with size ", num_elements));
+                        " in list with size ", num_elements)));
         if (i > highest_index) {
           highest_index = i;
         }
@@ -835,54 +998,15 @@ class TensorListScatter : public OpKernel {
 };
 
 template <typename Device>
-Status TensorListBinaryAdd(OpKernelContext* c, const TensorList& a,
-                           const TensorList& b, TensorList* out) {
-  if (a.element_dtype != b.element_dtype) {
-    return errors::InvalidArgument(
-        "Trying to add two lists of tensors of different dtypes. One is ",
-        DataTypeString(a.element_dtype), " and the other is ",
-        DataTypeString(b.element_dtype));
-  }
-  out->element_dtype = a.element_dtype;
-  if (!a.element_shape.IsCompatibleWith(b.element_shape)) {
-    return errors::InvalidArgument(
-        "Trying to add two lists of tensors with incompatible element shapes. "
-        "One is ",
-        a.element_shape.DebugString(), " and the other is ",
-        b.element_shape.DebugString());
-  }
-
-  TF_RETURN_IF_ERROR(
-      a.element_shape.MergeWith(b.element_shape, &out->element_shape));
-  if (a.tensors().size() != b.tensors().size()) {
-    return errors::InvalidArgument(
-        "Trying to add two lists of tensors with different lengths. One is ",
-        a.tensors().size(), " and the other is ", b.tensors().size());
-  }
-  out->tensors().reserve(a.tensors().size());
-  for (int i = 0; i < a.tensors().size(); ++i) {
-    const Tensor& a_tensor = a.tensors()[i];
-    const Tensor& b_tensor = b.tensors()[i];
-    Tensor out_tensor;
-    TF_RETURN_IF_ERROR(
-        BinaryAddTensors<Device>(c, a_tensor, b_tensor, &out_tensor));
-    out->tensors().push_back(out_tensor);
-  }
-  return Status::OK();
+absl::Status TensorListBinaryAdd(OpKernelContext* c, const TensorList& a,
+                                 const TensorList& b, TensorList* out) {
+  return TensorListBinaryAdd(c, a, b, out, BinaryAddTensors<Device>);
 }
 
 template <typename Device>
-Status TensorListZerosLike(OpKernelContext* c, const TensorList& x,
-                           TensorList* y) {
-  y->element_dtype = x.element_dtype;
-  y->element_shape = x.element_shape;
-  y->tensors().reserve(x.tensors().size());
-  for (const Tensor& t : x.tensors()) {
-    Tensor out_tensor;
-    TF_RETURN_IF_ERROR(ZerosLikeTensor<Device>(c, t, &out_tensor));
-    y->tensors().emplace_back(out_tensor);
-  }
-  return Status::OK();
+absl::Status TensorListZerosLike(OpKernelContext* c, const TensorList& x,
+                                 TensorList* y) {
+  return TensorListZerosLike(c, x, y, ZerosLikeTensor<Device>);
 }
 
 template <typename Device, typename T>
@@ -895,14 +1019,14 @@ class TensorListPushBackBatch : public OpKernel {
   void Compute(OpKernelContext* c) override {
     const Tensor& input = c->input(1);
     OP_REQUIRES(c, element_dtype_ == input.dtype(),
-                errors::InvalidArgument("Invalid data types; list elements ",
-                                        DataTypeString(element_dtype_),
-                                        " but tried to append ",
-                                        DataTypeString(input.dtype())));
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid data types; list elements ",
+                    DataTypeString(element_dtype_), " but tried to append ",
+                    DataTypeString(input.dtype()))));
     OP_REQUIRES(c, TensorShapeUtils::IsVectorOrHigher(input.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected tensor to be at least a vector, but saw shape: ",
-                    input.shape().DebugString()));
+                    input.shape().DebugString())));
 
     const TensorShape& tls_shape = c->input(0).shape();
 
@@ -930,41 +1054,41 @@ class TensorListPushBackBatch : public OpKernel {
     const Tensor& tls = ok_to_alias ? *tls_alias : c->input(0);
 
     OP_REQUIRES(c, tls.dtype() == DT_VARIANT,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected input_handles dtype to be Variant, but saw: ",
-                    DataTypeString(tls.dtype())));
+                    DataTypeString(tls.dtype()))));
     OP_REQUIRES(c, TensorShapeUtils::IsVector(tls_shape),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected input_handles to be a vector, but saw shape: ",
-                    tls_shape.DebugString()));
-    const int64 batch_size = tls.NumElements();
+                    tls_shape.DebugString())));
+    const int64_t batch_size = tls.NumElements();
     OP_REQUIRES(c, input.dim_size(0) == batch_size,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Expected tensor.shape[0] == input_handles.size, but saw ",
-                    input.dim_size(0), " vs. ", batch_size));
+                    input.dim_size(0), " vs. ", batch_size)));
     auto tls_t = tls.vec<Variant>();
 
     TensorShape input_element_shape = input.shape();
     input_element_shape.RemoveDim(0);
     std::vector<const TensorList*> tl_batch;
-    for (int64 b = 0; b < batch_size; ++b) {
+    for (int64_t b = 0; b < batch_size; ++b) {
       const TensorList* l = tls_t(b).get<TensorList>();
       OP_REQUIRES(c, l != nullptr,
-                  errors::InvalidArgument("Input handle at index ", b,
-                                          " is not a list. Saw: '",
-                                          tls_t(b).DebugString(), "'"));
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "Input handle at index ", b, " is not a list. Saw: '",
+                      tls_t(b).DebugString(), "'")));
       OP_REQUIRES(
           c, l->element_shape.IsCompatibleWith(input_element_shape),
-          errors::InvalidArgument(
+          absl::InvalidArgumentError(absl::StrCat(
               "Tried to append a tensor with incompatible shape to a "
               "list at index ",
               b, ". Op element shape: ", input_element_shape.DebugString(),
-              " list shape: ", l->element_shape.DebugString()));
+              " list shape: ", l->element_shape.DebugString())));
       OP_REQUIRES(c, element_dtype_ == l->element_dtype,
-                  errors::InvalidArgument(
+                  absl::InvalidArgumentError(absl::StrCat(
                       "Invalid data type at index ", b, "; op elements ",
                       DataTypeString(element_dtype_), " but list elements ",
-                      DataTypeString(l->element_dtype)));
+                      DataTypeString(l->element_dtype))));
       tl_batch.push_back(l);
     }
 
@@ -988,21 +1112,36 @@ class TensorListPushBackBatch : public OpKernel {
     auto input_t = input.flat_outer_dims<T, 2>();
     auto result_t = result->vec<Variant>();
 
-    for (int64 b = 0; b < batch_size; ++b) {
+    for (int64_t b = 0; b < batch_size; ++b) {
       if (!ok_to_alias) {
         result_t(b) = tl_batch[b]->Copy();
       }
       TensorList* output = result_t(b).get<TensorList>();
       DCHECK(output != nullptr);
-      Tensor* frame;
-      PersistentTensor tmp;
-      OP_REQUIRES_OK(c, c->allocate_persistent(
-                            element_dtype_, input_element_shape, &tmp, &frame));
+      Tensor frame;
+      OP_REQUIRES_OK(
+          c, c->allocate_temp(element_dtype_, input_element_shape, &frame));
       if (input_element_shape.num_elements() > 0) {
-        auto frame_t = frame->flat<T>();
-        frame_t.device(c->eigen_device<Device>()) = input_t.template chip<0>(b);
+        auto frame_t = frame.flat<T>();
+        // TODO(penporn): Get this if out of the batch loop.
+        if (IsPluggableDevice(c)) {
+          // The chip method need Eigen Device, so need to use Tensor.Slice
+          // instead of chip for pluggable device. The input should be reshaped
+          // to 2-D and so can be sliced by batch dim.
+          auto input_t_shape =
+              TensorShape({input_t.dimension(0), input_t.dimension(1)});
+          auto input_reshaped = Tensor();
+          OP_REQUIRES(c, input_reshaped.CopyFrom(input, input_t_shape),
+                      absl::UnknownError("Unexpected shape error."));
+
+          auto input_batch = input_reshaped.Slice(b, b + 1);
+          CopyTensorPluggableDevice<T>(c, input_batch, frame);
+        } else {
+          frame_t.device(c->eigen_device<Device>()) =
+              input_t.template chip<0>(b);
+        }
       }
-      output->tensors().push_back(std::move(*frame));
+      output->tensors().push_back(std::move(frame));
     }
   }
 
@@ -1012,4 +1151,5 @@ class TensorListPushBackBatch : public OpKernel {
 
 }  // namespace tensorflow
 
+#undef PLUGGABLE_DEVICE_SUPPORTED
 #endif  // TENSORFLOW_CORE_KERNELS_LIST_KERNELS_H_

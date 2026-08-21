@@ -28,6 +28,7 @@ namespace lookup {
 class InitializableLookupTable : public LookupInterface {
  public:
   class InitTableIterator;
+  class InitializerSerializer;
 
   // Performs batch lookups, for every element in the key tensor, Find returns
   // the corresponding value into the values tensor.
@@ -43,30 +44,30 @@ class InitializableLookupTable : public LookupInterface {
   //   fails.
   // - In addition, other implementations may provide another non-OK status
   //   specific to their failure modes.
-  Status Find(OpKernelContext* ctx, const Tensor& keys, Tensor* values,
-              const Tensor& default_value) final;
+  absl::Status Find(OpKernelContext* ctx, const Tensor& keys, Tensor* values,
+                    const Tensor& default_value) final;
 
   // Returns errors::Unimplemented.
-  Status Insert(OpKernelContext* ctx, const Tensor& keys,
-                const Tensor& values) final {
-    return errors::Unimplemented(
+  absl::Status Insert(OpKernelContext* ctx, const Tensor& keys,
+                      const Tensor& values) final {
+    return absl::UnimplementedError(
         "Insert not supported by InitializableLookupTable implementations");
   }
 
   // Returns errors::Unimplemented.
-  Status Remove(OpKernelContext* ctx, const Tensor& keys) final {
-    return errors::Unimplemented(
+  absl::Status Remove(OpKernelContext* ctx, const Tensor& keys) final {
+    return absl::UnimplementedError(
         "Remove not supported by InitializableLookupTable implementations");
   }
 
-  Status ExportValues(OpKernelContext* context) override {
-    return errors::Unimplemented(
+  absl::Status ExportValues(OpKernelContext* context) override {
+    return absl::UnimplementedError(
         "ExportValues not supported by InitializableLookupTable "
         "implementations");
   }
 
-  Status ImportValues(OpKernelContext* ctx, const Tensor& keys,
-                      const Tensor& values) final;
+  absl::Status ImportValues(OpKernelContext* ctx, const Tensor& keys,
+                            const Tensor& values) final;
 
   TensorShape key_shape() const final { return TensorShape(); }
 
@@ -80,7 +81,7 @@ class InitializableLookupTable : public LookupInterface {
   // Initializes the table from the given init table iterator.
   //
   // Atomically, this operation prepares the table, populates it with the given
-  // iterator, and mark the table as initialized.
+  // iterator, and marks the table as initialized.
   //
   // Returns the following statuses:
   // - OK: when the initialization was successful.
@@ -90,7 +91,14 @@ class InitializableLookupTable : public LookupInterface {
   //   fail_if_initialized is set to true.
   // - In addition, other implementations may provide another non-OK status
   //   specific to their failure modes.
-  Status Initialize(InitTableIterator& iter);
+  absl::Status Initialize(InitTableIterator& iter);
+
+  // Initializes the table from the given init table iterator. `serializer` may
+  // specify how to serialize the table initializer, so that the table can be
+  // serialized using its metadata (as opposed to serializing a handle to the
+  // table).
+  absl::Status Initialize(InitTableIterator& iter,
+                          std::unique_ptr<InitializerSerializer> serializer);
 
   // Basic iterator to initialize lookup tables.
   // It yields a sequence of pairs of `keys()` and `values()` Tensors, so that
@@ -119,47 +127,88 @@ class InitializableLookupTable : public LookupInterface {
     virtual const Tensor& values() const = 0;
 
     // Returns an error if one has occurred, otherwise returns Status::OK.
-    virtual Status status() const = 0;
+    virtual absl::Status status() const = 0;
 
     // Returns the total number of elements that the iterator will produce.
     // It might return -1 in case of error.
-    virtual int64 total_size() const = 0;
+    virtual int64_t total_size() const = 0;
 
    private:
-    TF_DISALLOW_COPY_AND_ASSIGN(InitTableIterator);
+    InitTableIterator(const InitTableIterator&) = delete;
+    void operator=(const InitTableIterator&) = delete;
   };
 
   InitializableLookupTable* GetInitializableLookupTable() override {
     return this;
   }
 
+  // Logic specifying how to represent an initializer as a GraphDef, so that a
+  // lookup table can be serialized using its metadata (as opposed to
+  // serializing the content of the table, or a handle to the table).
+  class InitializerSerializer {
+   public:
+    // A function which builds a graph so that executing `*out` will initialize
+    // `table`.
+    using SerializeFn = std::function<absl::Status(GraphDefBuilder* builder,
+                                                   Node* table, Node** out)>;
+    // A function which performs any necessary cleanup for the serializer.
+    using CleanupFn = std::function<void()>;
+
+    // Wraps serialization logic that requires no cleanup.
+    explicit InitializerSerializer(SerializeFn serialize)
+        : serialize_(std::move(serialize)), cleanup_([] {}) {}
+
+    // Wraps serialization logic along with a cleanup function. `cleanup` will
+    // be run when the serializer is destroyed.
+    explicit InitializerSerializer(SerializeFn serialize, CleanupFn cleanup)
+        : serialize_(std::move(serialize)), cleanup_(std::move(cleanup)) {}
+
+    ~InitializerSerializer() { cleanup_(); }
+
+    // Builds a graph so that executing `*out` will initialize `table`.
+    absl::Status AsGraphDef(GraphDefBuilder* builder, Node* table, Node** out) {
+      return serialize_(builder, table, out);
+    }
+
+   private:
+    SerializeFn serialize_;
+    CleanupFn cleanup_;
+  };
+
  protected:
   // Prepares and allocates the underlying data structure to store the given
   // number of expected elements.
-  virtual Status DoPrepare(size_t expected_num_elements) = 0;
+  virtual absl::Status DoPrepare(size_t expected_num_elements) = 0;
 
   // Same as DoPrepare() but derived implementations might choose to skip
   // calling get_expected_num_elements if size is not needed for DoPrepare.
-  virtual Status DoLazyPrepare(
-      std::function<int64(void)> get_expected_num_elements) {
-    int64 expected_num_elements = get_expected_num_elements();
+  virtual absl::Status DoLazyPrepare(
+      std::function<int64_t(void)> get_expected_num_elements) {
+    int64_t expected_num_elements = get_expected_num_elements();
     if (expected_num_elements < 0) {
-      return errors::FailedPrecondition("Got negative expected_num_elements.");
+      return absl::FailedPreconditionError(
+          "Got negative expected_num_elements.");
     }
     return DoPrepare(expected_num_elements);
   }
 
   // Populates the table in batches given keys and values as tensors into the
   // underlying data structure.
-  virtual Status DoInsert(const Tensor& keys, const Tensor& values) = 0;
+  virtual absl::Status DoInsert(const Tensor& keys, const Tensor& values) = 0;
 
   // Performs the batch find operation on the underlying data structure.
-  virtual Status DoFind(const Tensor& keys, Tensor* values,
-                        const Tensor& default_value) = 0;
+  virtual absl::Status DoFind(const Tensor& keys, Tensor* values,
+                              const Tensor& default_value) = 0;
 
-  virtual Status AreEntriesSame(const InitTableIterator& iter, bool* result);
+  virtual absl::Status AreEntriesSame(const InitTableIterator& iter,
+                                      bool* result);
 
   mutex mu_;
+
+ protected:
+  // When set, provides a mechanism for serializing the table initializer as
+  // GraphDef.
+  std::unique_ptr<InitializerSerializer> initializer_serializer_;
 
  private:
   std::atomic<bool> is_initialized_{false};
@@ -175,18 +224,18 @@ class KeyValueTensorIterator
  public:
   // keys and values are not owned by the iterator.
   explicit KeyValueTensorIterator(const Tensor* keys, const Tensor* values)
-      : keys_(keys), values_(values), valid_(true), status_(Status::OK()) {
+      : keys_(keys), values_(values), valid_(true), status_(absl::OkStatus()) {
     TensorShape key_shape = keys_->shape();
     if (!key_shape.IsSameSize(values_->shape())) {
       valid_ = false;
-      status_ = errors::InvalidArgument(
+      status_ = absl::InvalidArgumentError(absl::StrCat(
           "keys and values should have the same dimension.",
-          key_shape.DebugString(), " vs ", values_->shape().DebugString());
+          key_shape.DebugString(), " vs ", values_->shape().DebugString()));
     }
     if (key_shape.num_elements() == 0) {
       valid_ = false;
-      status_ =
-          errors::InvalidArgument("keys and values cannot be empty tensors.");
+      status_ = absl::InvalidArgumentError(
+          "keys and values cannot be empty tensors.");
     }
   }
 
@@ -194,26 +243,27 @@ class KeyValueTensorIterator
 
   void Next() override {
     valid_ = false;
-    status_ = errors::OutOfRange("No more data.");
+    status_ = absl::OutOfRangeError("No more data.");
   }
 
   const Tensor& keys() const override { return *keys_; }
 
   const Tensor& values() const override { return *values_; }
 
-  Status status() const override { return status_; }
+  absl::Status status() const override { return status_; }
 
-  int64 total_size() const override {
+  int64_t total_size() const override {
     return keys_ == nullptr ? -1 : keys_->NumElements();
   }
 
  private:
-  TF_DISALLOW_COPY_AND_ASSIGN(KeyValueTensorIterator);
+  KeyValueTensorIterator(const KeyValueTensorIterator&) = delete;
+  void operator=(const KeyValueTensorIterator&) = delete;
 
   const Tensor* keys_;    // Doesn't own it.
   const Tensor* values_;  // Doesn't own it.
   bool valid_;            // true if the iterator points to an existing range.
-  Status status_;
+  absl::Status status_;
 };
 
 }  // namespace lookup

@@ -13,9 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "absl/status/status.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
-#include "tensorflow/compiler/xla/client/xla_builder.h"
-#include "tensorflow/compiler/xla/xla_data.pb.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
 
@@ -25,17 +30,17 @@ namespace {
 class GatherOp : public XlaOpKernel {
  public:
   explicit GatherOp(OpKernelConstruction* context) : XlaOpKernel(context) {
-    string dnums_attr;
+    std::string dnums_attr;
     OP_REQUIRES_OK(context, context->GetAttr("dimension_numbers", &dnums_attr));
     OP_REQUIRES(
         context, dnums_.ParsePartialFromString(dnums_attr),
-        errors::InvalidArgument("Error parsing gather dimension numbers"));
+        absl::InvalidArgumentError("Error parsing gather dimension numbers"));
     OP_REQUIRES_OK(
         context, context->GetAttr("indices_are_sorted", &indices_are_sorted_));
   }
 
   void Compile(XlaOpKernelContext* ctx) override {
-    std::vector<int64> slice_sizes;
+    std::vector<int64_t> slice_sizes;
     OP_REQUIRES_OK(ctx,
                    ctx->ConstantInputAsIntVector("slice_sizes", &slice_sizes));
     xla::XlaOp result =
@@ -49,18 +54,19 @@ class GatherOp : public XlaOpKernel {
   bool indices_are_sorted_;
 };
 
-REGISTER_XLA_OP(Name("XlaGather"), GatherOp);
+REGISTER_XLA_OP(Name("XlaGather").CompileTimeConstantInput("slice_sizes"),
+                GatherOp);
 
 class ScatterOp : public XlaOpKernel {
  public:
   explicit ScatterOp(OpKernelConstruction* context) : XlaOpKernel(context) {
     OP_REQUIRES_OK(
         context, context->GetAttr("update_computation", &update_computation_));
-    string dnums_attr;
+    std::string dnums_attr;
     OP_REQUIRES_OK(context, context->GetAttr("dimension_numbers", &dnums_attr));
     OP_REQUIRES(
         context, dnums_.ParsePartialFromString(dnums_attr),
-        errors::InvalidArgument("Error parsing scatter dimension numbers"));
+        absl::InvalidArgumentError("Error parsing scatter dimension numbers"));
     OP_REQUIRES_OK(
         context, context->GetAttr("indices_are_sorted", &indices_are_sorted_));
   }

@@ -14,14 +14,18 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/grappler/grappler_item_builder.h"
 
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/function.h"
+#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/common_runtime/graph_optimizer.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/function.h"
@@ -34,7 +38,6 @@ limitations under the License.
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/framework/variable.pb.h"
 #include "tensorflow/core/framework/versions.pb.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/grappler/inputs/utils.h"
 #include "tensorflow/core/grappler/op_types.h"
 #include "tensorflow/core/grappler/optimizers/model_pruner.h"
@@ -60,7 +63,7 @@ void InitializeTensor(DataType type, Tensor* tensor) {
       flat(i) = static_cast<float>(i % period) / 10.0f;
     }
   } else if (type == DT_INT64) {
-    auto flat = tensor->flat<int64>();
+    auto flat = tensor->flat<int64_t>();
     // Populate numbers 0, 1, 2, ..., 5, 6, 0, 1, 2, ...
     for (int i = 0; i < flat.size(); i++) {
       flat(i) = i % period;
@@ -77,22 +80,22 @@ void InitializeTensor(DataType type, Tensor* tensor) {
 
 // Applies the same graph pruning logic to the graph as Session.Run in TF.
 // If the returned status is not OK, item state may be inconsistent.
-Status PruneGraph(GrapplerItem* item) {
+absl::Status PruneGraph(GrapplerItem* item) {
   ModelPruner pruner;
   GraphDef pruned_graph;
   Cluster* cluster = nullptr;  // ModelPruner doesn't check cluster.
   TF_RETURN_IF_ERROR(pruner.Optimize(cluster, *item, &pruned_graph));
   item->graph = std::move(pruned_graph);
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 // Replace any unknown dimensions in a shape with
 // cfg.placeholder_unknown_output_shape_dim if it is no less than 0.
-Status ReplaceUnknownShapeDim(const ItemConfig& cfg,
-                              const TensorShapeProto& shape_pb_in,
-                              TensorShapeProto* shape_pb_out,
-                              TensorShape* shape_out) {
-  std::vector<int32> dims;
+absl::Status ReplaceUnknownShapeDim(const ItemConfig& cfg,
+                                    const TensorShapeProto& shape_pb_in,
+                                    TensorShapeProto* shape_pb_out,
+                                    TensorShape* shape_out) {
+  std::vector<int32_t> dims;
   for (const auto& dim_proto : shape_pb_in.dim()) {
     if (cfg.placeholder_unknown_output_shape_dim >= 0 &&
         dim_proto.size() == -1) {
@@ -100,7 +103,7 @@ Status ReplaceUnknownShapeDim(const ItemConfig& cfg,
       shape_pb_out->add_dim()->set_size(
           cfg.placeholder_unknown_output_shape_dim);
     } else {
-      dims.push_back(std::max<int32>(1, dim_proto.size()));
+      dims.push_back(std::max<int32_t>(1, dim_proto.size()));
       shape_pb_out->add_dim()->set_size(dim_proto.size());
     }
   }
@@ -112,21 +115,23 @@ Status ReplaceUnknownShapeDim(const ItemConfig& cfg,
 // the Placeholder node has _output_shapes.
 // Otherwise keep it intact to keep compatible with shape annotation
 // (b/134092018).
-Status UpdatePlaceholderShape(
+absl::Status UpdatePlaceholderShape(
     const ItemConfig& cfg,
-    const std::unordered_set<string>& signature_feed_nodes,
+    const std::unordered_set<std::string>& signature_feed_nodes,
     GrapplerItem* new_item, NodeDef* node) {
   if (node->attr().count("dtype") == 0) {
-    return errors::Internal("Unknown type for placeholder ", node->name(),
-                            ", skipping this input");
+    return absl::InternalError(absl::StrCat("Unknown type for placeholder ",
+                                            node->name(),
+                                            ", skipping this input"));
   }
   DataType type = node->attr().at("dtype").type();
 
   // TODO(andiryxu): Consider cfg.placeholder_unknown_output_shape_dim >= 0 and
   // _output_shapes is present case.
   if (node->attr().count("shape") == 0) {
-    return errors::Internal("Unknown shape for placeholder ", node->name(),
-                            ", skipping this input");
+    return absl::InternalError(absl::StrCat("Unknown shape for placeholder ",
+                                            node->name(),
+                                            ", skipping this input"));
   }
 
   // Replace all unknown dimensions in the placeholder's tensorshape proto
@@ -135,14 +140,15 @@ Status UpdatePlaceholderShape(
   // shape is not empty if the shape is partially defined.
   TensorShape shape;
   TensorShapeProto shape_proto;
-  Status make_shape_status = ReplaceUnknownShapeDim(
+  absl::Status make_shape_status = ReplaceUnknownShapeDim(
       cfg, node->attr().at("shape").shape(), &shape_proto, &shape);
   if (!make_shape_status.ok()) {
-    return errors::Internal("Invalid shape for placeholder ", node->name(),
-                            ": ", make_shape_status, ", skipping this input");
+    return absl::InternalError(
+        absl::StrCat("Invalid shape for placeholder ", node->name(), ": ",
+                     make_shape_status.ToString(), ", skipping this input"));
   }
 
-  // Some placeholder nodes have a mis-match between the node
+  // Some placeholder nodes have a mismatch between the node
   // attribute "shape" and a different node attribute "_output_shapes".
   // Specifically, a shape with shape.dims() == 0 could indicate either
   // a scalar or an unknown shape. In those cases, we check _output_shapes
@@ -165,7 +171,7 @@ Status UpdatePlaceholderShape(
       for (const auto& dim : output_shapes.dim()) {
         auto size = dim.size();
         if (size == -1) size = cfg.placeholder_unknown_output_shape_dim;
-        shape.AddDim(size);
+        TF_RETURN_IF_ERROR(shape.AddDimWithStatus(size));
         shape_proto.add_dim()->set_size(size);
       }
     }
@@ -182,7 +188,7 @@ Status UpdatePlaceholderShape(
   } else if (cfg.feed_nodes.count(node->name()) > 0) {
     // If specific feed nodes were given, only update their tensors.
     auto it = find_if(new_item->feed.begin(), new_item->feed.end(),
-                      [&node](std::pair<string, Tensor>& f) {
+                      [&node](std::pair<std::string, Tensor>& f) {
                         return f.first == node->name();
                       });
     DCHECK(it != new_item->feed.end());
@@ -197,14 +203,14 @@ Status UpdatePlaceholderShape(
   if (!shape_proto.dim().empty())
     *(node->mutable_attr()->at("shape").mutable_shape()) = shape_proto;
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace
 
-Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
-                             GraphDef* output_graph_def,
-                             const ItemConfig& cfg) {
+absl::Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
+                                   GraphDef* output_graph_def,
+                                   const ItemConfig& cfg) {
   // This is a temporary change that optimizes the graph in context of a single
   // gpu machine. Down the line, we may want to make grappler_item_builder aware
   // of the cluster type (E.g: single cpu, multiple gpu, etc)  being simulated
@@ -217,7 +223,7 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
     if (output_graph_def != &graph_def_arg) {
       *output_graph_def = graph_def_arg;
     }
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   // Create a session option for a single GPU device.
@@ -244,7 +250,7 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
   TF_RETURN_IF_ERROR(cpu_factory->CreateDevices(
       options, "/job:localhost/replica:0/task:0", &devices));
   Device* cpu_device = devices[0].get();
-  auto dvc_mgr = absl::make_unique<StaticDeviceMgr>(std::move(devices));
+  auto dvc_mgr = std::make_unique<StaticDeviceMgr>(std::move(devices));
   FunctionLibraryDefinition function_library(OpRegistry::Global(),
                                              graph_def.library());
   Env* env = Env::Default();
@@ -277,7 +283,8 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
 
   // Optimize the graph.
   ::tensorflow::GraphOptimizer optimizer(*optimizer_opts);
-  optimizer.Optimize(flr, env, cpu_device, &graphptr, /*shape_map=*/nullptr);
+  optimizer.Optimize(flr, env, cpu_device, &graphptr,
+                     tensorflow::GraphOptimizer::Options());
   graphptr->ToGraphDef(output_graph_def);
 
   // The default values of attributes might have been stripped by the optimizer.
@@ -287,7 +294,8 @@ Status RuntimeGraphOptimizer(const GraphDef& graph_def_arg,
 }
 
 std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
-    const string& id, const MetaGraphDef& meta_graph, const ItemConfig& cfg) {
+    const std::string& id, const MetaGraphDef& meta_graph,
+    const ItemConfig& cfg) {
   if (id.empty()) {
     LOG(ERROR) << "id must be non-empty.";
     return nullptr;
@@ -298,7 +306,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
 
   // Fill in feed nodes from config, if any provided.
   for (const auto& feed_node : cfg.feed_nodes) {
-    const string feed_name = NodeName(feed_node);
+    const std::string feed_name = NodeName(feed_node);
     new_item->feed.emplace_back(feed_name, Tensor());
   }
   for (const auto& fetch_node : cfg.fetch_nodes) {
@@ -318,8 +326,8 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
 
   // Detect feed and fetch nodes from signature defs. Signatures may share same
   // inputs or outputs.
-  std::unordered_set<string> signature_feed_nodes;
-  std::unordered_set<string> signature_fetch_nodes;
+  std::unordered_set<std::string> signature_feed_nodes;
+  std::unordered_set<std::string> signature_fetch_nodes;
   for (const auto& name_and_signature : meta_graph.signature_def()) {
     for (const auto& name_and_input : name_and_signature.second.inputs()) {
       const TensorInfo& input = name_and_input.second;
@@ -327,7 +335,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
         // Define the shapes following the comment of CooSparse.
         // TODO(yuefengz): we probably want to use different dim values for the
         // three tensors of a SparseTensor.
-        int64 dim = std::max(1, cfg.placeholder_unknown_output_shape_dim);
+        int64_t dim = std::max(1, cfg.placeholder_unknown_output_shape_dim);
         TensorShape shape_1d({dim});
         TensorShape shape_2d({dim, dim});
 
@@ -362,8 +370,8 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
                                     NodeName(input.name()))) {
           TensorShape shape;
           TensorShapeProto shape_proto;
-          Status s = ReplaceUnknownShapeDim(cfg, input.tensor_shape(),
-                                            &shape_proto, &shape);
+          absl::Status s = ReplaceUnknownShapeDim(cfg, input.tensor_shape(),
+                                                  &shape_proto, &shape);
           if (!s.ok()) {
             LOG(ERROR) << "Invalid shape for signature input " << input.name()
                        << ": " << s << ", skipping this input";
@@ -435,7 +443,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
   // have to run restore op first.
 
   // Try to find initializers from variables and tables as init ops.
-  for (const string& var_collection :
+  for (const std::string& var_collection :
        {"variables", "local_variables", "model_variables",
         "trainable_variables"}) {
     if (meta_graph.collection_def().count(var_collection) == 0) {
@@ -469,7 +477,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
   // We keep the mapping from asset node to asset files. This should have been
   // used as feed but since asset node is usually a constant node, we will fill
   // the values of these constant nodes with their actual asset file paths.
-  std::unordered_map<string, string> asset_node_to_value;
+  std::unordered_map<std::string, std::string> asset_node_to_value;
 
   // Assets file may have changed their directory, we assemble their new paths
   // if assets_directory_override is set. We also make sure we still can
@@ -480,34 +488,34 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
           meta_graph.collection_def().at("saved_model_assets");
       const auto& any_assets = collection.any_list().value();
       if (!any_assets.empty()) {
-#ifndef TENSORFLOW_LITE_PROTOS
-        for (const auto& any_asset : any_assets) {
-          AssetFileDef asset_file_def;
-          if (!ParseAny(any_asset, &asset_file_def, "tensorflow.AssetFileDef")
-                   .ok()) {
-            LOG(ERROR) << "Failed to parse AssetFile.";
-            continue;
+        if (std::is_base_of<protobuf::Message, AssetFileDef>()) {
+          for (const auto& any_asset : any_assets) {
+            AssetFileDef asset_file_def;
+            if (!ParseAny(any_asset, &asset_file_def, "tensorflow.AssetFileDef")
+                     .ok()) {
+              LOG(ERROR) << "Failed to parse AssetFile.";
+              continue;
+            }
+            std::string asset_filepath = io::JoinPath(
+                cfg.assets_directory_override, asset_file_def.filename());
+            if (!FilesExist({asset_filepath}, nullptr)) {
+              LOG(ERROR) << "Can't access one or more of the asset files "
+                         << asset_filepath << ", skipping this input";
+              return nullptr;
+            }
+            asset_node_to_value[NodeName(asset_file_def.tensor_info().name())] =
+                asset_filepath;
           }
-          string asset_filepath = io::JoinPath(cfg.assets_directory_override,
-                                               asset_file_def.filename());
-          if (!FilesExist({asset_filepath}, nullptr)) {
-            LOG(ERROR) << "Can't access one or more of the asset files "
-                       << asset_filepath << ", skipping this input";
-            return nullptr;
-          }
-          asset_node_to_value[NodeName(asset_file_def.tensor_info().name())] =
-              asset_filepath;
+        } else {
+          LOG(ERROR) << "Can't parse AssetFileDef when using lite protos.";
+          return nullptr;
         }
-#else
-        LOG(ERROR) << "Can't parse AssetFileDef on mobile.";
-        return nullptr;
-#endif  // TENSORFLOW_LITE_PROTOS
       }
     }
   } else if (meta_graph.collection_def().count("asset_filepaths") > 0) {
     const CollectionDef& file_paths =
         meta_graph.collection_def().at("asset_filepaths");
-    std::vector<string> paths;
+    std::vector<std::string> paths;
     for (const auto& raw_path : file_paths.bytes_list().value()) {
       paths.push_back(raw_path);
     }
@@ -537,15 +545,15 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
   // Add each node referenced in a collection to the list of nodes to keep.
   for (const auto& col : meta_graph.collection_def()) {
     const CollectionDef& collection = col.second;
-    for (const string& node : collection.node_list().value()) {
+    for (const std::string& node : collection.node_list().value()) {
       new_item->keep_ops.push_back(NodeName(node));
     }
   }
 
   for (auto& node : *new_item->graph.mutable_node()) {
     if (IsPlaceholder(node) && node.op() != "PlaceholderWithDefault") {
-      Status s = UpdatePlaceholderShape(cfg, signature_feed_nodes,
-                                        new_item.get(), &node);
+      absl::Status s = UpdatePlaceholderShape(cfg, signature_feed_nodes,
+                                              new_item.get(), &node);
       if (!s.ok()) return nullptr;
     } else if (IsConstant(node)) {
       auto it = asset_node_to_value.find(node.name());
@@ -612,21 +620,21 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
   }
 
   // Instantiate all the missing attributes with their default values.
-  Status attr_status = AddDefaultAttrsToGraphDef(
+  absl::Status attr_status = AddDefaultAttrsToGraphDef(
       &new_item->graph,
       FunctionLibraryDefinition(OpRegistry::Global(),
                                 new_item->graph.library()),
       0, true);
   if (!attr_status.ok()) {
     LOG(ERROR) << "Failed to instantiate default attribute values: "
-               << attr_status.error_message();
+               << attr_status.message();
     return nullptr;
   }
 
   // Optimize the graph (function inlining, l1 optimizations, etc).
   VLOG(1) << "Number of nodes in graph before RuntimeGraphOptimizer: "
           << new_item->graph.node_size();
-  Status optimize_status =
+  absl::Status optimize_status =
       RuntimeGraphOptimizer(new_item->graph, &new_item->graph, cfg);
   if (!optimize_status.ok()) {
     LOG(ERROR) << "Graph preprocessing failed: " << optimize_status;
@@ -639,7 +647,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
     VLOG(1) << "Pruning graph...";
     auto status = PruneGraph(new_item.get());
     if (!status.ok()) {
-      LOG(ERROR) << "Pruning failed: " << status.error_message();
+      LOG(ERROR) << "Pruning failed: " << status.message();
       return nullptr;
     }
     VLOG(1) << "Number of nodes in graph after pruning: "
@@ -647,7 +655,7 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
   }
 
   // Validate feed, fetch and init nodes
-  std::unordered_set<string> nodes;
+  std::unordered_set<std::string> nodes;
   for (const auto& node : new_item->graph.node()) {
     nodes.insert(node.name());
   }
@@ -673,7 +681,8 @@ std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDef(
 }
 
 std::unique_ptr<GrapplerItem> GrapplerItemFromMetaGraphDefFile(
-    const string& id, const string& meta_graph_file, const ItemConfig& cfg) {
+    const std::string& id, const std::string& meta_graph_file,
+    const ItemConfig& cfg) {
   MetaGraphDef meta_graph;
   if (!ReadMetaGraphDefFromFile(meta_graph_file, &meta_graph).ok()) {
     LOG(ERROR) << "Failed to read " << meta_graph_file;

@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_util.h"
 
 #include <vector>
+
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/framework/types.h"
@@ -121,7 +122,7 @@ TEST(TensorUtil, DeepCopy) {
 
 TEST(TensorUtil, DeepCopySlice) {
   Tensor x(DT_INT32, TensorShape({10}));
-  x.flat<int32>().setConstant(1);
+  x.flat<int32_t>().setConstant(1);
 
   // Slice 'x' -- y still refers to the same buffer.
   Tensor y = x.Slice(2, 6);
@@ -130,7 +131,7 @@ TEST(TensorUtil, DeepCopySlice) {
   Tensor z = tensor::DeepCopy(y);
 
   // Set x to be different.
-  x.flat<int32>().setConstant(2);
+  x.flat<int32_t>().setConstant(2);
 
   EXPECT_EQ(TensorShape({10}), x.shape());
   EXPECT_EQ(TensorShape({4}), y.shape());
@@ -141,11 +142,11 @@ TEST(TensorUtil, DeepCopySlice) {
 
   // x and y should now all be '2', but z should be '1'.
   for (int i = 0; i < 10; ++i) {
-    EXPECT_EQ(2, x.flat<int32>()(i));
+    EXPECT_EQ(2, x.flat<int32_t>()(i));
   }
   for (int i = 0; i < 4; ++i) {
-    EXPECT_EQ(2, y.unaligned_flat<int32>()(i));
-    EXPECT_EQ(1, z.flat<int32>()(i));
+    EXPECT_EQ(2, y.unaligned_flat<int32_t>()(i));
+    EXPECT_EQ(1, z.flat<int32_t>()(i));
   }
 }
 
@@ -213,16 +214,16 @@ TEST(TensorUtil, DeepCopySliceVariant) {
 }
 
 TEST(TensorUtil, Concat) {
-  std::vector<int64> sizes = {1, 4, 5};
+  std::vector<int64_t> sizes = {1, 4, 5};
   std::vector<Tensor> to_concat;
-  int64 total_size = 0;
+  int64_t total_size = 0;
   int offset = 0;
   for (size_t entry = 0; entry < sizes.size(); ++entry) {
-    const int64 size = sizes[entry];
+    const int64_t size = sizes[entry];
     Tensor tensor(DT_INT32, TensorShape({size, 2}));
     for (int i = offset; i < offset + size; ++i) {
       for (int j = 0; j < 2; ++j) {
-        tensor.matrix<int32>()(i - offset, j) = 2 * i + j;
+        tensor.matrix<int32_t>()(i - offset, j) = 2 * i + j;
       }
     }
     to_concat.push_back(tensor);
@@ -235,7 +236,7 @@ TEST(TensorUtil, Concat) {
   ASSERT_EQ(TensorShape({total_size, 2}), concated.shape());
   for (int i = 0; i < total_size; ++i) {
     for (int j = 0; j < 2; ++j) {
-      EXPECT_EQ(2 * i + j, concated.matrix<int32>()(i, j));
+      EXPECT_EQ(2 * i + j, concated.matrix<int32_t>()(i, j));
     }
   }
 }
@@ -244,24 +245,24 @@ TEST(TensorUtil, Split) {
   Tensor to_split(DT_INT64, TensorShape({10, 2}));
   for (int i = 0; i < 10; ++i) {
     for (int j = 0; j < 2; ++j) {
-      to_split.matrix<int64>()(i, j) = 2 * i + j;
+      to_split.matrix<int64_t>()(i, j) = 2 * i + j;
     }
   }
 
-  std::vector<int64> sizes = {1, 4, 5};
+  std::vector<int64_t> sizes = {1, 4, 5};
   std::vector<Tensor> splits;
   TF_ASSERT_OK(tensor::Split(to_split, sizes, &splits));
   ASSERT_EQ(sizes.size(), splits.size());
 
   int offset = 0;
   for (size_t entry = 0; entry < splits.size(); ++entry) {
-    const int64 size = sizes[entry];
+    const int64_t size = sizes[entry];
     const Tensor& split = splits[entry];
 
     ASSERT_EQ(TensorShape({size, 2}), split.shape());
     for (int i = offset; i < offset + size; ++i) {
       for (int j = 0; j < 2; ++j) {
-        EXPECT_EQ(2 * i + j, split.matrix<int64>()(i - offset, j));
+        EXPECT_EQ(2 * i + j, split.matrix<int64_t>()(i - offset, j));
       }
     }
 
@@ -272,7 +273,7 @@ TEST(TensorUtil, Split) {
 TEST(TensorUtil, ConcatSplitStrings) {
   Tensor x(DT_STRING, TensorShape({4, 3}));
   for (int i = 0; i < 4 * 3; ++i) {
-    x.flat<tstring>()(i) = strings::StrCat("foo_", i);
+    x.flat<tstring>()(i) = absl::StrCat("foo_", i);
   }
 
   std::vector<Tensor> split;
@@ -286,100 +287,143 @@ TEST(TensorUtil, ConcatSplitStrings) {
 
   // Ensure that no memory is being shared between 'x' and 'x_round_tripped'.
   for (int i = 0; i < 4 * 3; ++i) {
-    x_round_tripped.flat<tstring>()(i) = strings::StrCat("bar_", i);
+    x_round_tripped.flat<tstring>()(i) = absl::StrCat("bar_", i);
   }
   for (int i = 0; i < 4 * 3; ++i) {
     EXPECT_NE(x.flat<tstring>()(i), x_round_tripped.flat<tstring>()(i));
   }
 }
 
+TEST(TensorProtoUtil, CreateTensorProtoSpan_string) {
+  // Don't use vector to trigger Span version.
+  std::string s[2] = {"a", "b"};
+  std::vector<size_t> shape{1, 2};
+  auto proto = tensor::CreateTensorProtoSpan<std::string>(s, shape);
+  TensorProto expected_tensor_proto;
+  expected_tensor_proto.set_dtype(DT_STRING);
+  expected_tensor_proto.mutable_tensor_shape()->add_dim()->set_size(1);
+  expected_tensor_proto.mutable_tensor_shape()->add_dim()->set_size(2);
+  expected_tensor_proto.add_string_val("a");
+  expected_tensor_proto.add_string_val("b");
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
+}
+
+TEST(TensorProtoUtil, CreateTensorProtoSpan_int32) {
+  // Don't use vector to trigger Span version.
+  int32_t s[2] = {123, 456};
+  std::vector<size_t> shape{1, 2};
+  auto proto = tensor::CreateTensorProtoSpan<int32_t>(s, shape);
+  TensorProto expected_tensor_proto;
+  expected_tensor_proto.set_dtype(DT_INT32);
+  expected_tensor_proto.mutable_tensor_shape()->add_dim()->set_size(1);
+  expected_tensor_proto.mutable_tensor_shape()->add_dim()->set_size(2);
+  expected_tensor_proto.add_int_val(123);
+  expected_tensor_proto.add_int_val(456);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
+}
+
 TEST(TensorProtoUtil, CreatesStringTensorProto) {
-  std::vector<string> values{"a", "b", "c"};
+  std::vector<std::string> values{"a", "b", "c"};
   std::vector<size_t> shape{1, 3};
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_STRING\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 1\n"
-            "  }\n"
-            "  dim {\n"
-            "    size: 3\n"
-            "  }\n"
-            "}\n"
-            "string_val: \"a\"\n"
-            "string_val: \"b\"\n"
-            "string_val: \"c\"\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_STRING\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 1\n"
+      "  }\n"
+      "  dim {\n"
+      "    size: 3\n"
+      "  }\n"
+      "}\n"
+      "string_val: \"a\"\n"
+      "string_val: \"b\"\n"
+      "string_val: \"c\"\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesInt32TensorProto) {
-  std::vector<int32> values{1, 2};
+  std::vector<int32_t> values{1, 2};
   std::vector<size_t> shape{2};
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_INT32\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "int_val: 1\n"
-            "int_val: 2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_INT32\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "int_val: 1\n"
+      "int_val: 2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesInt64TensorProto) {
-  std::vector<int64> values{1, 2};
+  std::vector<int64_t> values{1, 2};
   std::vector<size_t> shape{2};
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_INT64\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "int64_val: 1\n"
-            "int64_val: 2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_INT64\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "int64_val: 1\n"
+      "int64_val: 2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesUInt32TensorProto) {
-  std::vector<uint32> values{1, 2};
+  std::vector<uint32_t> values{1, 2};
   std::vector<size_t> shape{2};
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_UINT32\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "uint32_val: 1\n"
-            "uint32_val: 2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_UINT32\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "uint32_val: 1\n"
+      "uint32_val: 2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesUInt64TensorProto) {
-  std::vector<uint64> values{1, 2};
+  std::vector<uint64_t> values{1, 2};
   std::vector<size_t> shape{2};
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_UINT64\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "uint64_val: 1\n"
-            "uint64_val: 2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_UINT64\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "uint64_val: 1\n"
+      "uint64_val: 2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesFloatTensorProto) {
@@ -388,15 +432,18 @@ TEST(TensorProtoUtil, CreatesFloatTensorProto) {
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_FLOAT\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "float_val: 1.1\n"
-            "float_val: 2.2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_FLOAT\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "float_val: 1.1\n"
+      "float_val: 2.2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesDoubleTensorProto) {
@@ -405,15 +452,18 @@ TEST(TensorProtoUtil, CreatesDoubleTensorProto) {
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_DOUBLE\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "double_val: 1.1\n"
-            "double_val: 2.2\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_DOUBLE\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "double_val: 1.1\n"
+      "double_val: 2.2\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CreatesBoolTensorProto) {
@@ -422,15 +472,18 @@ TEST(TensorProtoUtil, CreatesBoolTensorProto) {
 
   auto proto = tensor::CreateTensorProto(values, shape);
 
-  EXPECT_EQ(proto.DebugString(),
-            "dtype: DT_BOOL\n"
-            "tensor_shape {\n"
-            "  dim {\n"
-            "    size: 2\n"
-            "  }\n"
-            "}\n"
-            "bool_val: true\n"
-            "bool_val: false\n");
+  TensorProto expected_tensor_proto;
+  protobuf::TextFormat::ParseFromString(
+      "dtype: DT_BOOL\n"
+      "tensor_shape {\n"
+      "  dim {\n"
+      "    size: 2\n"
+      "  }\n"
+      "}\n"
+      "bool_val: true\n"
+      "bool_val: false\n",
+      &expected_tensor_proto);
+  EXPECT_EQ(proto.DebugString(), expected_tensor_proto.DebugString());
 }
 
 TEST(TensorProtoUtil, CompressTensorProtoInPlaceTooSmall) {
@@ -442,7 +495,7 @@ TEST(TensorProtoUtil, CompressTensorProtoInPlaceTooSmall) {
       tensor::CreateTensorProto(std::vector<int>(kLength), {kLength});
   EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   tensor_proto =
-      tensor::CreateTensorProto(std::vector<uint8>(kLength), {kLength});
+      tensor::CreateTensorProto(std::vector<uint8_t>(kLength), {kLength});
   EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   tensor_proto =
       tensor::CreateTensorProto(std::vector<bool>(kLength), {kLength});
@@ -461,38 +514,38 @@ TEST(TensorProtoUtil, CompressTensorProtoInPlaceAllEqual) {
       tensor::CreateTensorProto(std::vector<float>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   EXPECT_EQ(tensor::internal::TensorProtoHelper<float>::NumValues(tensor_proto),
-            1);
+            0);
 
   tensor_proto =
       tensor::CreateTensorProto(std::vector<int>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   EXPECT_EQ(tensor::internal::TensorProtoHelper<int>::NumValues(tensor_proto),
-            1);
+            0);
 
   tensor_proto =
-      tensor::CreateTensorProto(std::vector<uint8>(kLength), {kLength});
+      tensor::CreateTensorProto(std::vector<uint8_t>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
-  EXPECT_EQ(tensor::internal::TensorProtoHelper<uint8>::NumValues(tensor_proto),
-            1);
+  EXPECT_EQ(
+      tensor::internal::TensorProtoHelper<uint8_t>::NumValues(tensor_proto), 0);
   tensor_proto =
       tensor::CreateTensorProto(std::vector<bool>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   EXPECT_EQ(tensor::internal::TensorProtoHelper<bool>::NumValues(tensor_proto),
-            1);
+            0);
 
   tensor_proto =
       tensor::CreateTensorProto(std::vector<Eigen::half>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   EXPECT_EQ(
       tensor::internal::TensorProtoHelper<Eigen::half>::NumValues(tensor_proto),
-      1);
+      0);
 
   tensor_proto = tensor::CreateTensorProto(
       std::vector<std::complex<float>>(kLength), {kLength});
   EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
   EXPECT_EQ(tensor::internal::TensorProtoHelper<std::complex<float>>::NumValues(
                 tensor_proto),
-            1);
+            0);
 }
 
 template <typename T>
@@ -549,23 +602,24 @@ void CompareTensorValues(const TensorProto& x, const TensorProto& y) {
 }
 
 template <typename T>
-void ConstantTailTest(int64 length, int64 tail_length, bool as_field) {
+void ConstantTailTest(int64_t length, int64_t tail_length, bool as_field) {
   using TensorProtoHelper = tensor::internal::TensorProtoHelper<T>;
   using FieldType = typename TensorProtoHelper::FieldType;
   const float kMinCompressionRatio = 2.0;
-  const int64 kMinSize = 64;
+  const int64_t kMinSize = 64;
   TensorProto tensor_proto =
       as_field ? CreateAsProtoField<T>(length, tail_length)
                : CreateAsProtoTensorContent<T>(length, tail_length);
   TensorProto original_tensor_proto = tensor_proto;
-  int64 original_size =
+  int64_t original_size =
       length * (as_field ? (is_complex<T>::value ? 2 : 1) * sizeof(FieldType)
                          : sizeof(T));
-  int64 size_as_tensor_content = length * sizeof(T);
-  int64 size_as_field = std::min(length, (length - tail_length + 1)) *
-                        (is_complex<T>::value ? 2 : 1) * sizeof(FieldType);
-  bool will_compress = std::min(size_as_tensor_content, size_as_field) <=
-                       static_cast<int64>(original_size / kMinCompressionRatio);
+  int64_t size_as_tensor_content = length * sizeof(T);
+  int64_t size_as_field = std::min(length, (length - tail_length + 1)) *
+                          (is_complex<T>::value ? 2 : 1) * sizeof(FieldType);
+  bool will_compress =
+      std::min(size_as_tensor_content, size_as_field) <=
+      static_cast<int64_t>(original_size / kMinCompressionRatio);
 
   EXPECT_EQ(tensor::CompressTensorProtoInPlace(kMinSize, kMinCompressionRatio,
                                                &tensor_proto),
@@ -591,17 +645,94 @@ TEST(TensorProtoUtil, CompressTensorProtoConstantTail) {
       ConstantTailTest<double>(kLength, tail_length, as_field);
       ConstantTailTest<complex64>(kLength, tail_length, as_field);
       ConstantTailTest<complex128>(kLength, tail_length, as_field);
-      ConstantTailTest<int32>(kLength, tail_length, as_field);
-      ConstantTailTest<uint32>(kLength, tail_length, as_field);
-      ConstantTailTest<int64>(kLength, tail_length, as_field);
-      ConstantTailTest<uint64>(kLength, tail_length, as_field);
-      ConstantTailTest<int8>(kLength, tail_length, as_field);
-      ConstantTailTest<uint8>(kLength, tail_length, as_field);
-      ConstantTailTest<int16>(kLength, tail_length, as_field);
-      ConstantTailTest<uint16>(kLength, tail_length, as_field);
+      ConstantTailTest<int32_t>(kLength, tail_length, as_field);
+      ConstantTailTest<uint32_t>(kLength, tail_length, as_field);
+      ConstantTailTest<int64_t>(kLength, tail_length, as_field);
+      ConstantTailTest<uint64_t>(kLength, tail_length, as_field);
+      ConstantTailTest<int8_t>(kLength, tail_length, as_field);
+      ConstantTailTest<uint8_t>(kLength, tail_length, as_field);
+      ConstantTailTest<int16_t>(kLength, tail_length, as_field);
+      ConstantTailTest<uint16_t>(kLength, tail_length, as_field);
       ConstantTailTest<Eigen::half>(kLength, tail_length, as_field);
       ConstantTailTest<bfloat16>(kLength, tail_length, as_field);
     }
+  }
+}
+
+TEST(TensorProtoUtil, CompressTensorProtoNegatizeZero) {
+  TensorProto tensor_proto;
+  {
+    // Double
+    Tensor tensor(-0.0);
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.double_val(0), -0.0);
+    ASSERT_TRUE(std::signbit(tensor_proto.double_val(0)));
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_EQ(tensor_proto.double_val(0), -0.0);
+    ASSERT_TRUE(std::signbit(tensor_proto.double_val(0)));
+  }
+  {
+    // Float
+    Tensor tensor(-0.0f);
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.float_val(0), -0.0);
+    ASSERT_TRUE(std::signbit(tensor_proto.float_val(0)));
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_EQ(tensor_proto.float_val(0), -0.0);
+    ASSERT_TRUE(std::signbit(tensor_proto.float_val(0)));
+  }
+  {
+    // Half
+    Tensor tensor(Eigen::half(-0.0f));
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.half_val(0), 0x8000);
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_TRUE(tensor.FromProto(tensor_proto));
+    ASSERT_EQ(tensor.scalar<Eigen::half>()(), static_cast<Eigen::half>(0.0f));
+    ASSERT_TRUE(
+        std::signbit(static_cast<float>(tensor.scalar<Eigen::half>()())));
+  }
+  {
+    // Double Complex -0.0, -0.0
+    Tensor tensor(std::complex<double>(-0.0, -0.0));
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.dcomplex_val(0), -0.0);
+    ASSERT_EQ(tensor_proto.dcomplex_val(1), -0.0);
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_TRUE(tensor.FromProto(tensor_proto));
+    auto value = tensor.scalar<std::complex<double>>()();
+    ASSERT_EQ(value.real(), -0.0f);
+    ASSERT_TRUE(std::signbit(value.real()));
+    ASSERT_EQ(value.imag(), -0.0f);
+    ASSERT_TRUE(std::signbit(value.imag()));
+  }
+  {
+    // Double Complex 0.0, -0.0
+    Tensor tensor(std::complex<double>(0.0, -0.0));
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.dcomplex_val(0), 0.0);
+    ASSERT_EQ(tensor_proto.dcomplex_val(1), -0.0);
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_TRUE(tensor.FromProto(tensor_proto));
+    auto value = tensor.scalar<std::complex<double>>()();
+    ASSERT_EQ(value.real(), 0.0f);
+    ASSERT_FALSE(std::signbit(value.real()));
+    ASSERT_EQ(value.imag(), -0.0f);
+    ASSERT_TRUE(std::signbit(value.imag()));
+  }
+  {
+    // Double Complex -0.0, 0.0
+    Tensor tensor(std::complex<double>(-0.0, 0.0));
+    tensor.AsProtoField(&tensor_proto);
+    ASSERT_EQ(tensor_proto.dcomplex_val(0), -0.0);
+    ASSERT_EQ(tensor_proto.dcomplex_val(1), 0.0);
+    tensor::CompressTensorProtoInPlace(1, 1.0, &tensor_proto);
+    ASSERT_TRUE(tensor.FromProto(tensor_proto));
+    auto value = tensor.scalar<std::complex<double>>()();
+    ASSERT_EQ(value.real(), -0.0f);
+    ASSERT_TRUE(std::signbit(value.real()));
+    ASSERT_EQ(value.imag(), 0.0f);
+    ASSERT_FALSE(std::signbit(value.imag()));
   }
 }
 

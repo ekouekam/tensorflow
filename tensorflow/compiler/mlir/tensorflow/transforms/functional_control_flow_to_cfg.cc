@@ -14,16 +14,22 @@ limitations under the License.
 ==============================================================================*/
 
 // This transformation pass transforms functional control flow operations in the
-// standard TensorFlow dialect to MLIR Control Flow Graph (CFG) form.
+// TensorFlow dialect to MLIR Control Flow Graph (CFG) form.
 
-#include "mlir/Dialect/StandardOps/Ops.h"  // TF:llvm-project
-#include "mlir/IR/Attributes.h"  // TF:llvm-project
-#include "mlir/IR/Builders.h"  // TF:llvm-project
-#include "mlir/IR/Operation.h"  // TF:llvm-project
-#include "mlir/IR/TypeUtilities.h"  // TF:llvm-project
-#include "mlir/IR/Value.h"  // TF:llvm-project
-#include "mlir/Pass/Pass.h"  // TF:llvm-project
-#include "mlir/Pass/PassRegistry.h"  // TF:llvm-project
+#include <cassert>
+#include <functional>
+#include <memory>
+
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"  // from @llvm-project
+#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "mlir/Dialect/Tensor/IR/Tensor.h"  // from @llvm-project
+#include "mlir/IR/Attributes.h"  // from @llvm-project
+#include "mlir/IR/Builders.h"  // from @llvm-project
+#include "mlir/IR/Operation.h"  // from @llvm-project
+#include "mlir/IR/TypeUtilities.h"  // from @llvm-project
+#include "mlir/IR/Value.h"  // from @llvm-project
+#include "mlir/Pass/Pass.h"  // from @llvm-project
+#include "mlir/Pass/PassRegistry.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
 #include "tensorflow/compiler/mlir/tensorflow/transforms/passes.h"
@@ -33,17 +39,21 @@ namespace TF {
 
 namespace {
 
+#define GEN_PASS_DEF_FUNCTIONALCONTROLFLOWTOCFGPASS
+#include "tensorflow/compiler/mlir/tensorflow/transforms/tf_passes.h.inc"
+
 struct FunctionalControlFlowToCFG
-    : public FunctionPass<FunctionalControlFlowToCFG> {
-  void runOnFunction() override;
+    : public impl::FunctionalControlFlowToCFGPassBase<
+          FunctionalControlFlowToCFG> {
+  void runOnOperation() override;
 };
 
 // Lowers a general tensor argument that is used as a condition to a functional
 // control flow op into an i1 value.
 static Value LowerCondition(Location loc, Value value, OpBuilder* builder) {
-  auto zero_d = builder->create<ToBoolOp>(loc, value);
-  auto scalar = builder->create<ExtractElementOp>(loc, zero_d);
-  return scalar.getResult();
+  Value zero_d = ToBoolOp::create(*builder, loc, value);
+  Value scalar = tensor::ExtractOp::create(*builder, loc, zero_d);
+  return scalar;
 }
 
 // Calls the function `fn` with arguments provided by the given function and
@@ -52,10 +62,9 @@ static Value LowerCondition(Location loc, Value value, OpBuilder* builder) {
 //
 // Requires the function to provide arguments for each of the `fn` operands
 // that is compatible for tensor cast.
-//
 static Operation* CallFn(Location loc, const std::function<Value(int)>& get_arg,
-                         FuncOp fn, OpBuilder* builder) {
-  FunctionType fn_type = fn.getType();
+                         func::FuncOp fn, OpBuilder* builder) {
+  FunctionType fn_type = fn.getFunctionType();
   llvm::SmallVector<Value, 4> operands;
   int num_operands = fn_type.getNumInputs();
   operands.reserve(num_operands);
@@ -63,13 +72,12 @@ static Operation* CallFn(Location loc, const std::function<Value(int)>& get_arg,
     Value val = get_arg(i);
     Type expected = fn_type.getInput(i);
     if (val.getType() != expected) {
-      val =
-          builder->create<TF::CastOp>(loc, expected, val,
-                                      /*Truncate=*/builder->getBoolAttr(false));
+      val = TF::CastOp::create(*builder, loc, expected, val,
+                               /*Truncate=*/builder->getBoolAttr(false));
     }
     operands.push_back(val);
   }
-  return builder->create<CallOp>(loc, fn, operands).getOperation();
+  return func::CallOp::create(*builder, loc, fn, operands).getOperation();
 }
 
 // Prepares for jump to the given block by introducing necessary tensor_cast
@@ -87,9 +95,8 @@ static llvm::SmallVector<Value, 4> PrepareValsForJump(
     Value val = get_val(i);
     Type expected = block->getArgument(i).getType();
     if (val.getType() != expected) {
-      val =
-          builder->create<TF::CastOp>(loc, expected, val,
-                                      /*Truncate=*/builder->getBoolAttr(false));
+      val = TF::CastOp::create(*builder, loc, expected, val,
+                               /*Truncate=*/builder->getBoolAttr(false));
     }
     result.push_back(val);
   }
@@ -104,7 +111,7 @@ static llvm::SmallVector<Value, 4> PrepareValsForJump(
 static void JumpToBlock(Location loc, const std::function<Value(int)>& get_arg,
                         Block* block, OpBuilder* builder) {
   auto operands = PrepareValsForJump(loc, get_arg, block, builder);
-  builder->create<BranchOp>(loc, block, operands);
+  cf::BranchOp::create(*builder, loc, block, operands);
 }
 
 // Replaces all uses of the operation results in this block with block
@@ -113,7 +120,6 @@ static void JumpToBlock(Location loc, const std::function<Value(int)>& get_arg,
 // Requires that the block has same number of arguments as number of results of
 // the operation and either they have same types or are more generic types and
 // it is possible to cast them to results' types.
-//
 static void ReplaceOpResultWithBlockArgs(Location loc, Operation* op,
                                          Block* block, OpBuilder* builder) {
   assert(op->getNumResults() == block->getNumArguments());
@@ -121,9 +127,8 @@ static void ReplaceOpResultWithBlockArgs(Location loc, Operation* op,
     Value arg = block->getArgument(i);
     Value result = op->getResult(i);
     if (arg.getType() != result.getType()) {
-      arg =
-          builder->create<TF::CastOp>(loc, result.getType(), arg,
-                                      /*Truncate=*/builder->getBoolAttr(false));
+      arg = TF::CastOp::create(*builder, loc, result.getType(), arg,
+                               /*Truncate=*/builder->getBoolAttr(false));
     }
     result.replaceAllUsesWith(arg);
   }
@@ -132,9 +137,6 @@ static void ReplaceOpResultWithBlockArgs(Location loc, Operation* op,
 // Given a functional IfOp, transforms the enclosing code to eliminate it
 // completely from the IR, breaking it into operations to evaluate the condition
 // as a bool, plus some branches.
-//
-// This returns true on failure.
-//
 static LogicalResult LowerIfOp(IfOp op) {
   Operation* op_inst = op.getOperation();
   Location loc = op_inst->getLoc();
@@ -142,12 +144,8 @@ static LogicalResult LowerIfOp(IfOp op) {
   OpBuilder builder(op_inst);
 
   // Lower the condition to a boolean value (i1).
-  Value cond_i1 = LowerCondition(loc, op.cond(), &builder);
+  Value cond_i1 = LowerCondition(loc, op.getCond(), &builder);
   if (!cond_i1) return failure();
-
-  auto module = op_inst->getParentOfType<ModuleOp>();
-  auto then_fn = module.lookupSymbol<FuncOp>(op.then_branch());
-  auto else_fn = module.lookupSymbol<FuncOp>(op.else_branch());
 
   // Split the basic block before the 'if'.  The new dest will be our merge
   // point.
@@ -157,7 +155,7 @@ static LogicalResult LowerIfOp(IfOp op) {
   // Add the block arguments to the merge point, and replace all uses of the
   // original operation results with them.
   for (Value value : op_inst->getResults())
-    merge_block->addArgument(value.getType());
+    merge_block->addArgument(value.getType(), loc);
   ReplaceOpResultWithBlockArgs(loc, op_inst, merge_block, &builder);
 
   // Get arguments to the branches after dropping the condition which is the
@@ -166,14 +164,14 @@ static LogicalResult LowerIfOp(IfOp op) {
 
   // Set up the 'then' block.
   Block* then_block = builder.createBlock(merge_block);
-  Operation* call_op = CallFn(loc, get_operand, then_fn, &builder);
+  Operation* call_op = CallFn(loc, get_operand, op.then_function(), &builder);
 
   auto get_then_result = [&](int i) { return call_op->getResult(i); };
   JumpToBlock(loc, get_then_result, merge_block, &builder);
 
   // Set up the 'else' block.
   Block* else_block = builder.createBlock(merge_block);
-  call_op = CallFn(loc, get_operand, else_fn, &builder);
+  call_op = CallFn(loc, get_operand, op.else_function(), &builder);
 
   auto get_else_result = [&](int i) { return call_op->getResult(i); };
   JumpToBlock(loc, get_else_result, merge_block, &builder);
@@ -181,9 +179,9 @@ static LogicalResult LowerIfOp(IfOp op) {
   // Now that we have the then and else blocks, replace the terminator of the
   // orig_block with a conditional branch.
   builder.setInsertionPointToEnd(orig_block);
-  builder.create<CondBranchOp>(loc, cond_i1, then_block,
-                               llvm::ArrayRef<Value>(), else_block,
-                               llvm::ArrayRef<Value>());
+  cf::CondBranchOp::create(builder, loc, cond_i1, then_block,
+                           llvm::ArrayRef<Value>(), else_block,
+                           llvm::ArrayRef<Value>());
 
   // Finally, delete the op in question.
   op_inst->erase();
@@ -193,18 +191,14 @@ static LogicalResult LowerIfOp(IfOp op) {
 // Given a functional WhileOp, transforms the enclosing code to eliminate it
 // completely from the IR, breaking it into operations to execute the loop body
 // repeatedly while the loop condition is true.
-//
-// This returns true on failure.
-//
 static LogicalResult LowerWhileOp(WhileOp op) {
   Operation* op_inst = op.getOperation();
   Location loc = op_inst->getLoc();
 
   OpBuilder builder(op_inst);
 
-  auto module = op_inst->getParentOfType<ModuleOp>();
-  auto cond_fn = module.lookupSymbol<FuncOp>(op.cond());
-  auto body_fn = module.lookupSymbol<FuncOp>(op.body());
+  auto cond_fn = op.cond_function();
+  auto body_fn = op.body_function();
 
   // Split the block containing the While op into two blocks.  One containing
   // operations before the While op and other containing the rest.  Create two
@@ -235,12 +229,12 @@ static LogicalResult LowerWhileOp(WhileOp op) {
   // as the input types of the body function. Note that it is always possible
   // for body_block and orig_block_tail to have arguments of the same types as
   // they have exactly one call-site and they are sharing the operands.
-  for (Type type : cond_fn.getType().getInputs()) {
-    cond_block->addArgument(type);
+  for (Type type : cond_fn.getFunctionType().getInputs()) {
+    cond_block->addArgument(type, loc);
   }
-  for (Type type : body_fn.getType().getInputs()) {
-    body_block->addArgument(type);
-    orig_block_tail->addArgument(type);
+  for (Type type : body_fn.getFunctionType().getInputs()) {
+    body_block->addArgument(type, loc);
+    orig_block_tail->addArgument(type, loc);
   }
 
   auto get_operand = [&](int i) { return op_inst->getOperand(i); };
@@ -262,8 +256,8 @@ static LogicalResult LowerWhileOp(WhileOp op) {
   Value condition = LowerCondition(loc, cond_call_op->getResult(0), &builder);
   auto br_operands =
       PrepareValsForJump(loc, get_cond_arg, body_block, &builder);
-  builder.create<CondBranchOp>(loc, condition, body_block, br_operands,
-                               orig_block_tail, br_operands);
+  cf::CondBranchOp::create(builder, loc, condition, body_block, br_operands,
+                           orig_block_tail, br_operands);
 
   // Call body function in the body block and then unconditionally branch back
   // to the condition block.
@@ -283,9 +277,9 @@ static LogicalResult LowerWhileOp(WhileOp op) {
   return success();
 }
 
-void FunctionalControlFlowToCFG::runOnFunction() {
+void FunctionalControlFlowToCFG::runOnOperation() {
   // Scan the function looking for these ops.
-  for (Block& block : getFunction()) {
+  for (Block& block : getOperation()) {
     for (Operation& op : block) {
       // If the operation is one of the control flow ops we know, lower it.
       // If we lower an operation, then the current basic block will be split,
@@ -312,14 +306,10 @@ void FunctionalControlFlowToCFG::runOnFunction() {
 
 }  // namespace
 
-std::unique_ptr<OpPassBase<FuncOp>> CreateTFFunctionalControlFlowToCFG() {
+std::unique_ptr<OperationPass<func::FuncOp>>
+CreateTFFunctionalControlFlowToCFG() {
   return std::make_unique<FunctionalControlFlowToCFG>();
 }
-
-static PassRegistration<FunctionalControlFlowToCFG> pass(
-    "tf-functional-control-flow-to-cfg",
-    "Transform functional control flow Ops to MLIR Control Form Graph "
-    "(CFG) form");
 
 }  // namespace TF
 }  // namespace mlir

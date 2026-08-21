@@ -16,8 +16,13 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_COMMON_RUNTIME_EXECUTOR_H_
 #define TENSORFLOW_CORE_COMMON_RUNTIME_EXECUTOR_H_
 
+#include <optional>
+
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
+#include "absl/types/optional.h"
 #include "tensorflow/core/common_runtime/device.h"
-#include "tensorflow/core/common_runtime/rendezvous_mgr.h"
+#include "tensorflow/core/common_runtime/local_executor_params.h"
 #include "tensorflow/core/framework/rendezvous.h"
 #include "tensorflow/core/framework/session_state.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -26,8 +31,10 @@ limitations under the License.
 #include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/core/threadpool_interface.h"
+#include "tensorflow/core/platform/error_logging.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/util/managed_stack_trace.h"
 
 namespace tensorflow {
 
@@ -83,22 +90,31 @@ class Executor {
   //
   // RunAsync() dispatches closures to "runner". Typically, "runner"
   // is backed up by a bounded threadpool.
-  typedef std::function<Status(const int64, const DeviceMgr*, Rendezvous** r)>
-      RendezvousFactory;
-
+  //
+  // "start_time_usecs" is a timestamp for the start of RunAsync()
+  // execution. Used for system-wide latency metrics.
   struct Args {
-    int64 step_id = 0;
+    int64_t step_id = 0;
+    // Used only by tracer/profiler, applicable only when running under
+    // FunctionRuntimeLibrary, unique per invocation.
+    std::optional<int64_t> function_trace_id;
     RendezvousInterface* rendezvous = nullptr;
     StepStatsCollectorInterface* stats_collector = nullptr;
     CallFrameInterface* call_frame = nullptr;
     CancellationManager* cancellation_manager = nullptr;
+    const ConfigProto* session_config = nullptr;
     SessionState* session_state = nullptr;
     // Unique session identifier. Can be empty.
-    string session_handle;
+    std::string session_handle;
     TensorStore* tensor_store = nullptr;
     ScopedStepContainer* step_container = nullptr;
     CollectiveExecutor* collective_executor = nullptr;
     thread::ThreadPoolInterface* user_intra_op_threadpool = nullptr;
+    tsl::CoordinationServiceAgent* coordination_service_agent = nullptr;
+    int64_t start_time_usecs = 0;
+    // The deadline for the kernel to complete by. Empty if unspecified.
+    absl::optional<absl::Time> deadline;
+    absl::optional<ManagedStackTrace> stack_trace = std::nullopt;
 
     // If true, calls Sync() on the device.
     bool sync_on_finish = false;
@@ -111,20 +127,29 @@ class Executor {
     // on the scheduling thread.
     bool run_all_kernels_inline = false;
   };
-  typedef std::function<void(const Status&)> DoneCallback;
-  virtual void RunAsync(const Args& args, DoneCallback done) = 0;
+  typedef std::function<void(const absl::Status&)> DoneCallback;
+
+  void RunAsync(const Args& args, DoneCallback done) {
+    RunAsyncInternal(args, [done = std::move(done)](const absl::Status& s) {
+      if (!s.ok()) Log("TFExecutor", "Run", s.message()).IgnoreError();
+      done(s);
+    });
+  }
 
   // Synchronous wrapper for RunAsync().
-  virtual Status Run(const Args& args) {
-    Status ret;
-    Notification n;
-    RunAsync(args, [&ret, &n](const Status& s) {
+  virtual absl::Status Run(const Args& args) {
+    absl::Status ret;
+    absl::Notification n;
+    RunAsync(args, [&ret, &n](const absl::Status& s) {
       ret = s;
       n.Notify();
     });
     n.WaitForNotification();
     return ret;
   }
+
+ private:
+  virtual void RunAsyncInternal(const Args& args, DoneCallback done) = 0;
 };
 
 // Creates an Executor that computes the given "graph".
@@ -134,24 +159,8 @@ class Executor {
 //
 // "params" provides a set of context for the executor. We expect that
 // different context would provide different implementations.
-struct LocalExecutorParams {
-  Device* device;
-
-  const SessionMetadata* session_metadata = nullptr;
-
-  // The library runtime support.
-  FunctionLibraryRuntime* function_library = nullptr;
-
-  // create_kernel returns an instance of op kernel based on NodeDef.
-  // delete_kernel is called for every kernel used by the executor
-  // when the executor is deleted.
-  std::function<Status(const NodeDef&, OpKernel**)> create_kernel;
-  std::function<void(OpKernel*)> delete_kernel;
-
-  Executor::RendezvousFactory rendezvous_factory;
-};
-::tensorflow::Status NewLocalExecutor(const LocalExecutorParams& params,
-                                      const Graph& graph, Executor** executor);
+absl::Status NewLocalExecutor(const LocalExecutorParams& params,
+                              const Graph& graph, Executor** executor);
 
 // A class to help run multiple executors in parallel and wait until
 // all of them are complete.
@@ -160,7 +169,7 @@ struct LocalExecutorParams {
 // is called.
 class ExecutorBarrier {
  public:
-  typedef std::function<void(const Status&)> StatusCallback;
+  typedef std::function<void(const absl::Status&)> StatusCallback;
 
   // Create an ExecutorBarrier for 'num' different executors.
   //
@@ -186,13 +195,13 @@ class ExecutorBarrier {
   StatusCallback done_cb_ = nullptr;
 
   mutable mutex mu_;
-  int pending_ GUARDED_BY(mu_) = 0;
-  StatusGroup status_group_ GUARDED_BY(mu_);
+  int pending_ TF_GUARDED_BY(mu_) = 0;
+  StatusGroup status_group_ TF_GUARDED_BY(mu_);
 
-  void WhenDone(const Status& s) {
+  void WhenDone(const absl::Status& s) {
     Rendezvous* error_rendez = nullptr;
     StatusCallback done = nullptr;
-    Status status;
+    absl::Status status;
 
     {
       mutex_lock l(mu_);
@@ -222,7 +231,7 @@ class ExecutorBarrier {
 
     if (error_rendez != nullptr) {
       error_rendez->StartAbort(
-          errors::Aborted("Stopping remaining executors."));
+          absl::AbortedError("Stopping remaining executors."));
       error_rendez->Unref();
     }
 
@@ -235,17 +244,19 @@ class ExecutorBarrier {
     }
   }
 
-  TF_DISALLOW_COPY_AND_ASSIGN(ExecutorBarrier);
+  ExecutorBarrier(const ExecutorBarrier&) = delete;
+  void operator=(const ExecutorBarrier&) = delete;
 };
 
 // A few helpers to facilitate create/delete kernels.
 
-// Creates a kernel based on "ndef" on device "device". The kernel can
+// Creates a kernel based on "props" on device "device". The kernel can
 // access the functions in the "flib". The caller takes ownership of
 // returned "*kernel".
-Status CreateNonCachedKernel(Device* device, FunctionLibraryRuntime* flib,
-                             const NodeDef& ndef, int graph_def_version,
-                             OpKernel** kernel);
+absl::Status CreateNonCachedKernel(
+    Device* device, FunctionLibraryRuntime* flib,
+    const std::shared_ptr<const NodeProperties>& props, int graph_def_version,
+    OpKernel** kernel);
 
 // Deletes "kernel" returned by CreateKernel.
 void DeleteNonCachedKernel(OpKernel* kernel);

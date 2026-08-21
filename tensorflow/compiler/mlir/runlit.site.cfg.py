@@ -13,16 +13,12 @@
 # limitations under the License.
 """Lit runner site configuration."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import os
 import platform
 import lit.llvm
 
 # Handle the test srcdir for platforms. On windows, things are weird with bazel.
-if platform.system == 'Windows':
+if platform.system() == 'Windows':
   srcdir = os.environ['TEST_SRCDIR']
   real_test_srcdir = srcdir[:srcdir.find('tensorflow/compiler/mlir')]
   external_srcdir = os.path.join(real_test_srcdir, 'external')
@@ -34,18 +30,34 @@ else:
 # file, instead config is injected by lit.py. The structure is common for lit
 # tests and intended to only persist temporarily (b/136126535).
 # pylint: disable=undefined-variable
-config.llvm_tools_dir = os.path.join(external_srcdir, 'llvm-project', 'llvm')
+llvm_repo_name = os.environ.get('LLVM_CANONICAL_REPO_NAME', 'llvm-project')
+xla_repo_name = os.environ.get('XLA_CANONICAL_REPO_NAME', 'xla')
+config.llvm_tools_dir = os.path.join(external_srcdir, llvm_repo_name, 'llvm')
+config.mlir_tools_dir = os.path.join(external_srcdir, llvm_repo_name, 'mlir')
+mlir_hlo_tool_dir = os.path.join(external_srcdir, xla_repo_name, 'xla/mlir_hlo')
 config.mlir_obj_root = os.path.join(real_test_srcdir)
-config.mlir_tools_dir = os.path.join(external_srcdir, 'llvm-project', 'mlir')
+
 # TODO(jpienaar): Replace with suffices in build rule.
 config.suffixes = ['.td', '.mlir', '.pbtxt']
 
 mlir_tf_tools_dirs = [
+    'tensorflow/compiler/aot',
     'tensorflow/compiler/mlir',
     'tensorflow/compiler/mlir/lite',
+    'tensorflow/compiler/mlir/lite/experimental/tac',
+    'tensorflow/compiler/mlir/lite/stablehlo',
+    'tensorflow/compiler/mlir/lite/stablehlo/odml_converter',
+    'tensorflow/compiler/mlir/quantization/tensorflow',
     'tensorflow/compiler/mlir/tensorflow',
-    'tensorflow/compiler/mlir/xla',
+    'tensorflow/compiler/mlir/tfrt',
+    'tensorflow/compiler/mlir/tools/kernel_gen',
+    mlir_hlo_tool_dir,
+    'tensorflow/core/ir/importexport/',
+    'tensorflow/core/ir/tests/',
+    'tensorflow/core/transforms/',
+    'tensorflow/dtensor/mlir/tests',
 ]
+
 config.mlir_tf_tools_dirs = [
     os.path.join(real_test_srcdir, os.environ['TEST_WORKSPACE'], s)
     for s in mlir_tf_tools_dirs
@@ -55,7 +67,7 @@ test_dir = test_dir.strip('/').rsplit(':', 1)[0]
 config.mlir_test_dir = os.path.join(real_test_srcdir,
                                     os.environ['TEST_WORKSPACE'], test_dir)
 
-if platform.system == 'Windows':
+if platform.system() == 'Windows':
   # Configure this to work with msys2, TF's preferred windows bash.
   config.lit_tools_dir = '/usr/bin'
 

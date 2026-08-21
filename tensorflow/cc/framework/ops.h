@@ -16,8 +16,13 @@ limitations under the License.
 #ifndef TENSORFLOW_CC_FRAMEWORK_OPS_H_
 #define TENSORFLOW_CC_FRAMEWORK_OPS_H_
 
+#include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/graph/graph.h"
@@ -39,22 +44,22 @@ class Operation {
   Operation() : node_(nullptr) {}
   explicit Operation(Node* n);
 
-  int32 num_inputs() const { return node_->num_inputs(); }
-  DataType input_type(int32 o) const { return node_->input_type(o); }
-  Output input(int32 i) const;
+  int32_t num_inputs() const { return node_->num_inputs(); }
+  DataType input_type(int32_t o) const { return node_->input_type(o); }
+  Output input(int32_t i) const;
 
-  int32 num_outputs() const { return node_->num_outputs(); }
-  DataType output_type(int32 o) const { return node_->output_type(o); }
-  Output output(int32 i) const;
+  int32_t num_outputs() const { return node_->num_outputs(); }
+  DataType output_type(int32_t o) const { return node_->output_type(o); }
+  Output output(int32_t i) const;
 
   Node* node() const { return node_; }
 
-  uint64 hash(int32 index) const;
+  uint64_t hash(int32_t index) const;
 
   bool operator==(const Operation& other) const { return node_ == other.node_; }
 
  private:
-  typedef std::vector<std::pair<Node*, int32>> Inputs;
+  typedef std::vector<std::pair<Node*, int32_t>> Inputs;
   static Inputs GetInputs(Node* node);
 
   Inputs inputs_;
@@ -66,30 +71,32 @@ class Output {
  public:
   Output() = default;
   explicit Output(Node* n) : op_(n) {}
-  Output(Node* n, int32 index) : op_(n), index_(index) {}
-  Output(const Operation& op, int32 index) : op_(op), index_(index) {}
+  Output(Node* n, int32_t index) : op_(n), index_(index) {}
+  Output(const Operation& op, int32_t index) : op_(op), index_(index) {}
 
   Operation op() const { return op_; }
   Node* node() const { return op().node(); }
-  int32 index() const { return index_; }
+  int32_t index() const { return index_; }
   DataType type() const { return op_.output_type(index_); }
-  string name() const { return strings::StrCat(node()->name(), ":", index()); }
+  std::string name() const {
+    return absl::StrCat(node()->name(), ":", index());
+  }
   bool operator==(const Output& other) const {
     return op_ == other.op_ && index_ == other.index_;
   }
 
-  uint64 hash() const { return op_.hash(index_); }
+  uint64_t hash() const { return op_.hash(index_); }
 
  private:
   Operation op_ = Operation(nullptr);
-  int32 index_ = 0;
+  int32_t index_ = 0;
 };
 
 /// Hash class that can be used for e.g. storing Outputs in an unordered_map
 struct OutputHash {
   std::size_t operator()(const Output& output) const {
     return Hash64Combine(std::hash<Node*>()(output.node()),
-                         std::hash<int32>()(output.index()));
+                         std::hash<int32_t>()(output.index()));
   }
 };
 
@@ -107,7 +114,7 @@ class Input {
     /// be converted to a string (eg. a string literal).
     template <typename T, typename = typename std::enable_if<
                               std::is_arithmetic<T>::value ||
-                              std::is_convertible<T, string>::value>::type>
+                              std::is_convertible<T, std::string>::value>::type>
     Initializer(const T& v) {  // NOLINT(runtime/explicit)
       typedef typename RealType<T>::type RealT;
       Tensor t(DataTypeToEnum<RealT>::v(), TensorShape());
@@ -120,11 +127,11 @@ class Input {
     /// Construct from a scalar value and an explicit shape
     template <typename T, typename = typename std::enable_if<
                               std::is_arithmetic<T>::value ||
-                              std::is_convertible<T, string>::value>::type>
+                              std::is_convertible<T, std::string>::value>::type>
     Initializer(const T& v, const TensorShape& shape) {
       typedef typename RealType<T>::type RealT;
       Tensor t(DataTypeToEnum<RealT>::v(), shape);
-      for (int64 i = 0; i < t.NumElements(); ++i) {
+      for (int64_t i = 0; i < t.NumElements(); ++i) {
         t.flat<RealT>()(i) = RealT(v);
       }
       tensor = t;
@@ -133,7 +140,7 @@ class Input {
     /// Construct from a initializer list of scalars (a one-dimensional tensor).
     template <typename T, typename = typename std::enable_if<
                               std::is_arithmetic<T>::value ||
-                              std::is_convertible<T, string>::value>::type>
+                              std::is_convertible<T, std::string>::value>::type>
     Initializer(
         const std::initializer_list<T>& v) {  // NOLINT(runtime/explicit)
       typedef typename RealType<T>::type RealT;
@@ -146,14 +153,14 @@ class Input {
     /// Construct from a initializer list of scalars and an explicit shape.
     template <typename T, typename = typename std::enable_if<
                               std::is_arithmetic<T>::value ||
-                              std::is_convertible<T, string>::value>::type>
+                              std::is_convertible<T, std::string>::value>::type>
     Initializer(const std::initializer_list<T>& v, const TensorShape& shape) {
       typedef typename RealType<T>::type RealT;
       Tensor t(DataTypeToEnum<RealT>::v(), shape);
-      if (t.NumElements() != static_cast<int64>(v.size())) {
-        status = errors::InvalidArgument(
+      if (t.NumElements() != static_cast<int64_t>(v.size())) {
+        status = absl::InvalidArgumentError(absl::StrCat(
             "Cannot construct a tensor with ", t.NumElements(),
-            " from an initializer list with ", v.size(), " elements");
+            " from an initializer list with ", v.size(), " elements"));
         return;
       }
       std::copy_n(v.begin(), v.size(), t.flat<RealT>().data());
@@ -168,7 +175,7 @@ class Input {
     Initializer(const std::initializer_list<Initializer>& v);
 
     // START_SKIP_DOXYGEN
-    template <typename T, bool = std::is_convertible<T, string>::value>
+    template <typename T, bool = std::is_convertible<T, std::string>::value>
     struct RealType {
       typedef tstring type;
     };
@@ -189,7 +196,7 @@ class Input {
       return tensor_proto;
     }
 
-    Status status;
+    absl::Status status;
     Tensor tensor;
   };
 
@@ -205,7 +212,7 @@ class Input {
 
   template <typename T, typename = typename std::enable_if<
                             std::is_arithmetic<T>::value ||
-                            std::is_convertible<T, string>::value>::type>
+                            std::is_convertible<T, std::string>::value>::type>
   Input(const T& v)  // NOLINT(runtime/explicit)
       : Input(Initializer(v)) {}
 
@@ -214,8 +221,7 @@ class Input {
         tensor_(init.tensor) {}
 
   Input(const Tensor& t)  // NOLINT(runtime/explicit)
-      : status_(Status::OK()),
-        tensor_(t) {}
+      : status_(absl::OkStatus()), tensor_(t) {}
 
   Input(const std::initializer_list<Initializer>&
             init) {  // NOLINT(runtime/explicit)
@@ -230,22 +236,24 @@ class Input {
 
   /// Constructor specifying a node name, index and datatype. This should only
   /// be used for specifying a backward edge, needed by control flow.
-  Input(const string& name, int32 i, DataType dt)
+  Input(const std::string& name, int32_t i, DataType dt)
       : node_name_(name), index_(i), data_type_(dt) {}
 
   Node* node() const { return output_.node(); }
-  string node_name() const { return node_name_; }
-  int32 index() const { return node_name_.empty() ? output_.index() : index_; }
+  std::string node_name() const { return node_name_; }
+  int32_t index() const {
+    return node_name_.empty() ? output_.index() : index_;
+  }
   DataType data_type() const { return data_type_; }
-  Status status() const { return status_; }
+  absl::Status status() const { return status_; }
   const Tensor& tensor() const { return tensor_; }
 
  private:
-  Status status_;
+  absl::Status status_;
   Output output_ = Output(Operation(nullptr), 0);
   Tensor tensor_;
-  const string node_name_ = "";
-  int32 index_ = 0;
+  const std::string node_name_ = "";
+  int32_t index_ = 0;
   DataType data_type_ = DT_INVALID;
 };
 
@@ -268,8 +276,7 @@ class InputList {
       const std::initializer_list<Input>& inputs)  // NOLINT(runtime/explicit)
       : inputs_(inputs.begin(), inputs.end()) {}
 
-  InputList(const tensorflow::gtl::ArraySlice<Input>&
-                inputs)  // NOLINT(runtime/explicit)
+  InputList(const absl::Span<const Input>& inputs)  // NOLINT(runtime/explicit)
       : inputs_(inputs.begin(), inputs.end()) {}
 
   InputList(

@@ -16,15 +16,21 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_KERNELS_DATA_ITERATOR_OPS_H_
 #define TENSORFLOW_CORE_KERNELS_DATA_ITERATOR_OPS_H_
 
-#include "tensorflow/core/common_runtime/function.h"
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "tensorflow/core/data/dataset_utils.h"
+#include "tensorflow/core/data/metric_utils.h"
+#include "tensorflow/core/data/tfdataz_metrics.h"
+#include "tensorflow/core/data/unbounded_thread_pool.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/function_handle_cache.h"
+#include "tensorflow/core/framework/model.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/types.h"
-#include "tensorflow/core/kernels/data/dataset_utils.h"
-#include "tensorflow/core/kernels/data/unbounded_thread_pool.h"
-#include "tensorflow/core/kernels/ops_util.h"
+#include "tensorflow/core/platform/refcount.h"
 
 namespace tensorflow {
 namespace data {
@@ -33,33 +39,42 @@ class IteratorResource : public ResourceBase {
  public:
   IteratorResource(Env* env, const DataTypeVector& output_dtypes,
                    const std::vector<PartialTensorShape>& output_shapes,
-                   const int /*unused: graph_def_version*/,
                    std::unique_ptr<DeviceMgr> device_mgr,
                    std::unique_ptr<FunctionLibraryDefinition> flib_def,
                    std::unique_ptr<ProcessFunctionLibraryRuntime> pflr,
-                   FunctionLibraryRuntime* flr)
-      : unbounded_thread_pool_(env, "tf_data_iterator_resource"),
-        device_mgr_(std::move(device_mgr)),
-        iterator_state_(std::make_shared<State>(std::move(flib_def),
-                                                std::move(pflr), flr,
-                                                /*iterator=*/nullptr)),
-        output_dtypes_(output_dtypes),
-        output_shapes_(output_shapes) {
-    VLOG(2) << "constructor";
-  }
+                   FunctionLibraryRuntime* flr);
 
-  ~IteratorResource() override { VLOG(2) << "destructor"; }
+  ~IteratorResource() override;
 
-  Status GetNext(OpKernelContext* ctx, std::vector<Tensor>* out_tensors,
-                 bool* end_of_sequence);
+  // Gets the next output from the iterator managed by this iterator resource.
+  //
+  // If at least one output remains, that output will be stored in
+  // `*out_tensors` and `false` will be stored in `*end_of_sequence`.
+  //
+  // If no more outputs remain, `true` will be stored in `*end_of_sequence`, and
+  // the content of `*out_tensors` will be undefined.
+  absl::Status GetNext(OpKernelContext* ctx, std::vector<Tensor>* out_tensors,
+                       bool* end_of_sequence);
 
-  Status Save(SerializationContext* ctx, IteratorStateWriter* writer);
+  absl::Status GetModelProto(std::string& model_proto);
 
-  Status Restore(OpKernelContext* ctx, IteratorStateReader* reader);
+  // Saves a checkpoint of the state of the iterator through the given `writer`.
+  absl::Status Save(OpKernelContext* ctx,
+                    ExternalStatePolicy external_state_policy,
+                    IteratorStateWriter* writer);
 
-  Status SetIteratorFromDataset(OpKernelContext* ctx, DatasetBase* dataset);
+  // Restores the state of the iterator from a checkpoint created by `Save`.
+  absl::Status Restore(OpKernelContext* ctx, IteratorStateReader* reader);
 
-  string DebugString() const override { return "Iterator resource"; }
+  // Creates an iterator for `dataset`, and associates the iterator with this
+  // iterator resource.
+  //
+  // `SetIteratorFromDataset` should be called before calling `GetNext`, `Save`,
+  // or `Restore`.
+  absl::Status SetIteratorFromDataset(OpKernelContext* ctx,
+                                      const DatasetBase* dataset);
+
+  std::string DebugString() const override { return "Iterator resource"; }
 
   const DataTypeVector& output_dtypes() const { return output_dtypes_; }
 
@@ -68,39 +83,83 @@ class IteratorResource : public ResourceBase {
   }
 
  private:
-  // TODO(aaudibert): convert to a class for better encapsulation.
-  struct State {
+  class State {
+   public:
     State(std::shared_ptr<FunctionLibraryDefinition> flib_def,
           std::shared_ptr<ProcessFunctionLibraryRuntime> pflr,
           FunctionLibraryRuntime* flr,
           std::unique_ptr<DatasetBaseIterator> iterator)
-        : flib_def(std::move(flib_def)),
-          flr(flr),
-          pflr(std::move(pflr)),
-          function_handle_cache(absl::make_unique<FunctionHandleCache>(flr)),
-          iterator(std::move(iterator)) {}
+        : flib_def_(std::move(flib_def)),
+          flr_(flr),
+          pflr_(std::move(pflr)),
+          function_handle_cache_(std::make_unique<FunctionHandleCache>(flr)),
+          iterator_(std::move(iterator)),
 
-    ~State() { cancellation_manager.StartCancel(); }
+          id_registry_(std::make_shared<MemoryCheckpoint::IdRegistry>()),
+          checkpoint_(MemoryCheckpoint::CreateRootCheckpoint(id_registry_)) {}
 
-    // Downcasts the given `IteratorBase` to a `DatasetBaseIterator`, and uses
-    // it to set the `iterator` field.
-    void DowncastAndSetIterator(std::unique_ptr<IteratorBase> it) {
-      iterator.reset(static_cast<DatasetBaseIterator*>(it.release()));
+    ~State() { cancellation_manager_.StartCancel(); }
+
+    std::shared_ptr<FunctionLibraryDefinition> flib_def() { return flib_def_; }
+
+    FunctionLibraryRuntime* flr() { return flr_; }
+
+    std::shared_ptr<ProcessFunctionLibraryRuntime> pflr() { return pflr_; }
+
+    FunctionHandleCache* function_handle_cache() {
+      return function_handle_cache_.get();
     }
 
-    std::shared_ptr<FunctionLibraryDefinition> flib_def;
-    FunctionLibraryRuntime* flr = nullptr;  // not owned.
-    std::shared_ptr<ProcessFunctionLibraryRuntime> pflr;
-    std::unique_ptr<FunctionHandleCache> function_handle_cache;
-    ResourceMgr resource_mgr;
-    CancellationManager cancellation_manager;
-    std::unique_ptr<DatasetBaseIterator> iterator;
+    ResourceMgr* resource_mgr() { return &resource_mgr_; }
+
+    CancellationManager* cancellation_manager() {
+      return &cancellation_manager_;
+    }
+
+    DatasetBaseIterator* iterator() { return iterator_.get(); }
+
+    std::shared_ptr<model::Model> model() { return model_; }
+
+    const MemoryCheckpoint& checkpoint() const { return checkpoint_; }
+
+    DatasetBase* dataset() { return dataset_.get(); }
+
+    // Downcasts the given `IteratorBase` to a `DatasetBaseIterator`, and uses
+    // it to set the `iterator` and the `dataset` field.
+    void DowncastAndSetIteratorAndDataset(std::unique_ptr<IteratorBase> it,
+                                          const DatasetBase* dataset);
+
+    // Merges the given checkpoint with the checkpoint of this state.
+    void MergeCheckpoint(MemoryCheckpoint* other);
+
+    void SetModel(std::shared_ptr<model::Model> model);
+
+    std::shared_ptr<MemoryCheckpoint::IdRegistry> id_registry() {
+      return id_registry_;
+    }
+
+   private:
+    std::shared_ptr<FunctionLibraryDefinition> flib_def_;
+    FunctionLibraryRuntime* flr_ = nullptr;  // not owned
+    std::shared_ptr<ProcessFunctionLibraryRuntime> pflr_;
+    std::unique_ptr<FunctionHandleCache> function_handle_cache_;
+    ResourceMgr resource_mgr_;
+    CancellationManager cancellation_manager_;
+    std::unique_ptr<DatasetBaseIterator> iterator_;
+    core::RefCountPtr<DatasetBase> dataset_;
+    std::shared_ptr<MemoryCheckpoint::IdRegistry> id_registry_;
+    MemoryCheckpoint checkpoint_;
+    std::shared_ptr<model::Model> model_;
   };
 
+  IteratorMetricsCollector metrics_collector_;
+  std::shared_ptr<TfDatazMetricsCollector> tf_dataz_metrics_collector_;
   UnboundedThreadPool unbounded_thread_pool_;
+
   mutex mu_;
-  const std::unique_ptr<DeviceMgr> device_mgr_ GUARDED_BY(mu_);
-  std::shared_ptr<State> iterator_state_ GUARDED_BY(mu_);
+  const Env& env_;
+  const std::unique_ptr<DeviceMgr> device_mgr_ TF_GUARDED_BY(mu_);
+  std::shared_ptr<State> iterator_state_ TF_GUARDED_BY(mu_);
   const DataTypeVector output_dtypes_;
   const std::vector<PartialTensorShape> output_shapes_;
 };
@@ -114,7 +173,7 @@ class IteratorHandleOp : public OpKernel {
   // by anyone, but it would break backward compatibility.
   ~IteratorHandleOp() override;
 
-  void Compute(OpKernelContext* context) override LOCKS_EXCLUDED(mu_);
+  void Compute(OpKernelContext* context) override TF_LOCKS_EXCLUDED(mu_);
 
  private:
   // During the first Compute(), resource is either created or looked up using
@@ -122,7 +181,7 @@ class IteratorHandleOp : public OpKernel {
   // it is compatible with this op's configuration. The verification may fail in
   // cases such as two graphs asking queues of the same shared name to have
   // inconsistent capacities.
-  Status VerifyResource(IteratorResource* resource);
+  absl::Status VerifyResource(IteratorResource* resource);
 
   FunctionLibraryRuntime* CreatePrivateFLR(
       OpKernelContext* ctx, std::unique_ptr<DeviceMgr>* device_mgr,
@@ -131,11 +190,11 @@ class IteratorHandleOp : public OpKernel {
 
   mutex mu_;
   ContainerInfo cinfo_;  // Written once under mu_ then constant afterwards.
-  IteratorResource* resource_ GUARDED_BY(mu_) = nullptr;
+  IteratorResource* resource_ TF_GUARDED_BY(mu_) = nullptr;
   DataTypeVector output_dtypes_;
   std::vector<PartialTensorShape> output_shapes_;
   const int graph_def_version_;
-  string name_;
+  std::string name_;
 };
 
 // Like IteratorHandleOp, but creates handles which are never shared, and does
@@ -147,13 +206,12 @@ class AnonymousIteratorHandleOp : public AnonymousResourceOp<IteratorResource> {
   explicit AnonymousIteratorHandleOp(OpKernelConstruction* context);
 
  private:
-  string name() override;
+  std::string name() override;
 
-  Status CreateResource(OpKernelContext* ctx,
-                        std::unique_ptr<FunctionLibraryDefinition> flib_def,
-                        std::unique_ptr<ProcessFunctionLibraryRuntime> pflr,
-                        FunctionLibraryRuntime* lib,
-                        IteratorResource** resource) override;
+  absl::Status CreateResource(
+      OpKernelContext* ctx, std::unique_ptr<FunctionLibraryDefinition> flib_def,
+      std::unique_ptr<ProcessFunctionLibraryRuntime> pflr,
+      FunctionLibraryRuntime* lib, IteratorResource** resource) override;
 
   DataTypeVector output_dtypes_;
   std::vector<PartialTensorShape> output_shapes_;
@@ -184,7 +242,7 @@ class HybridAsyncOpKernel : public AsyncOpKernel {
   void ComputeAsync(OpKernelContext* ctx, DoneCallback done) final;
 
  protected:
-  virtual Status DoCompute(OpKernelContext* ctx) = 0;
+  virtual absl::Status DoCompute(OpKernelContext* ctx) = 0;
 
  private:
   BackgroundWorker background_worker_;
@@ -196,26 +254,45 @@ class MakeIteratorOp : public HybridAsyncOpKernel {
       : HybridAsyncOpKernel(ctx, "tf_data_make_iterator") {}
 
  protected:
-  Status DoCompute(OpKernelContext* ctx) override;
+  absl::Status DoCompute(OpKernelContext* ctx) override;
 };
 
 class IteratorGetNextOp : public HybridAsyncOpKernel {
  public:
   explicit IteratorGetNextOp(OpKernelConstruction* ctx)
-      : HybridAsyncOpKernel(ctx, "tf_data_iterator_get_next") {}
+      : HybridAsyncOpKernel(ctx, "tf_data_iterator_get_next") {
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("output_types", &output_types_));
+    OP_REQUIRES_OK(ctx, ctx->GetAttr("output_shapes", &output_shapes_));
+  }
 
   AsyncOpKernel* AsAsync() override;
-  const AsyncOpKernel* AsAsync() const override;
 
  protected:
-  Status DoCompute(OpKernelContext* ctx) override;
+  absl::Status DoCompute(OpKernelContext* ctx) override;
+
+ private:
+  DataTypeVector output_types_;
+  std::vector<PartialTensorShape> output_shapes_;
 };
 
-class DeleteIteratorOp : public OpKernel {
+class IteratorGetModelProtoOp : public HybridAsyncOpKernel {
  public:
-  explicit DeleteIteratorOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
+  explicit IteratorGetModelProtoOp(OpKernelConstruction* ctx)
+      : HybridAsyncOpKernel(
+            ctx,
+            /*background_worker_name=*/"tf_data_iterator_get_model_proto") {}
 
-  void Compute(OpKernelContext* ctx) override;
+ protected:
+  absl::Status DoCompute(OpKernelContext* ctx) override;
+};
+
+class DeleteIteratorOp : public HybridAsyncOpKernel {
+ public:
+  explicit DeleteIteratorOp(OpKernelConstruction* ctx)
+      : HybridAsyncOpKernel(ctx, "tf_data_delete_iterator") {}
+
+ protected:
+  absl::Status DoCompute(OpKernelContext* ctx) override;
 };
 
 class IteratorGetNextAsOptionalOp : public HybridAsyncOpKernel {
@@ -227,7 +304,7 @@ class IteratorGetNextAsOptionalOp : public HybridAsyncOpKernel {
   }
 
  protected:
-  Status DoCompute(OpKernelContext* ctx) override;
+  absl::Status DoCompute(OpKernelContext* ctx) override;
 
  private:
   DataTypeVector output_types_;
@@ -263,8 +340,7 @@ class SerializeIteratorOp : public OpKernel {
   void Compute(OpKernelContext* ctx) override;
 
  private:
-  SerializationContext::ExternalStatePolicy external_state_policy_ =
-      SerializationContext::ExternalStatePolicy::kWarn;
+  ExternalStatePolicy external_state_policy_ = ExternalStatePolicy::POLICY_WARN;
 };
 
 class DeserializeIteratorOp : public OpKernel {

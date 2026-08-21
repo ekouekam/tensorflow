@@ -18,12 +18,12 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "tensorflow/compiler/jit/defs.h"
 #include "tensorflow/compiler/jit/test_util.h"
+#include "tensorflow/core/common_runtime/graph_constructor.h"
+#include "tensorflow/core/common_runtime/graph_def_builder_util.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/graph/algorithm.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/graph_def_builder.h"
-#include "tensorflow/core/graph/graph_def_builder_util.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/public/session_options.h"
@@ -31,7 +31,7 @@ limitations under the License.
 namespace tensorflow {
 namespace {
 
-Status ClusterScoping(std::unique_ptr<Graph>* graph) {
+absl::Status ClusterScoping(std::unique_ptr<Graph>* graph) {
   FixupSourceAndSinkEdges(graph->get());
 
   GraphOptimizationPassWrapper wrapper;
@@ -45,10 +45,11 @@ Status ClusterScoping(std::unique_ptr<Graph>* graph) {
   return pass.Run(opt_options);
 }
 
-absl::flat_hash_map<string, string> GetXlaInternalScopes(const Graph& graph) {
-  absl::flat_hash_map<string, string> scopes;
+absl::flat_hash_map<std::string, std::string> GetXlaInternalScopes(
+    const Graph& graph) {
+  absl::flat_hash_map<std::string, std::string> scopes;
   for (Node* node : graph.nodes()) {
-    string scope;
+    std::string scope;
     if (GetNodeAttr(node->attrs(), kXlaInternalScopeAttr, &scope).ok()) {
       scopes[node->name()] = scope;
     }
@@ -63,7 +64,7 @@ absl::flat_hash_map<string, string> GetXlaInternalScopes(const Graph& graph) {
   return scopes;
 }
 
-Node* BuildStageNode(GraphDefBuilder& builder, string name,
+Node* BuildStageNode(GraphDefBuilder& builder, std::string name,
                      std::initializer_list<DataType> dtypes,
                      absl::Span<const ops::NodeOut> values) {
   auto opts = builder.opts()

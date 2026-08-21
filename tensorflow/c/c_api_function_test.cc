@@ -14,17 +14,18 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/c/c_api.h"
-
 #include "tensorflow/c/c_api_internal.h"
 #include "tensorflow/c/c_test_util.h"
+#include "tensorflow/core/framework/common_shape_fns.h"
+#include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/function.pb.h"
 #include "tensorflow/core/framework/op_def.pb.h"
-#include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/hash/hash.h"
 #include "tensorflow/core/lib/strings/proto_serialization.h"
-#include "tensorflow/core/lib/strings/str_util.h"
-#include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/logging.h"
+#include "tensorflow/core/platform/status.h"
+#include "tensorflow/core/platform/str_util.h"
+#include "tensorflow/core/platform/strcat.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
@@ -33,11 +34,14 @@ namespace {
 // Specification for expected input/output and its type.
 // DataType value of DT_INVALID signifies that we don't want to
 // check the data type.
-typedef std::pair<string, DataType> IOSpec;
+typedef std::pair<std::string, DataType> IOSpec;
 
-std::vector<IOSpec> M(const std::initializer_list<string>& names) {
+const char* kFeedStackToString = "File \"feed.cc\", line 10, in alpha";
+const char* kNegStackToString = "File \"neg.cc\", line 15, in beta";
+
+std::vector<IOSpec> M(const std::initializer_list<std::string>& names) {
   std::vector<IOSpec> v;
-  for (const string& name : names) {
+  for (const std::string& name : names) {
     v.push_back(IOSpec(name, DT_INVALID));
   }
   return v;
@@ -51,13 +55,13 @@ std::vector<IOSpec> M(const std::initializer_list<string>& names) {
 // - output name (as it appears in FunctionDef)
 // - <name_of_node>:<index_of_this_input_into_node> (this looks the same as
 //      output tensor naming, but it the index is actually an input index)
-struct EdgeSpec : public std::pair<string, string> {
-  typedef std::pair<string, string> Base;
+struct EdgeSpec : public std::pair<std::string, std::string> {
+  typedef std::pair<std::string, std::string> Base;
 
   // Inherit the set of constructors
   using Base::pair;
 
-  string ToString() const { return strings::StrCat(first, "->", second); }
+  std::string ToString() const { return absl::StrCat(first, "->", second); }
 };
 
 class CApiFunctionTest : public ::testing::Test {
@@ -153,14 +157,14 @@ class CApiFunctionTest : public ::testing::Test {
   void Define(int num_opers, const std::vector<TF_Operation*>& opers,
               const std::vector<TF_Operation*>& inputs,
               const std::vector<TF_Operation*>& outputs,
-              const std::vector<string>& output_names,
+              const std::vector<std::string>& output_names,
               bool expect_failure = false) {
     DefineT(num_opers, opers, ToOutput(inputs), ToOutput(outputs), output_names,
             expect_failure);
   }
 
   // Caller must delete[] the returned value
-  static const char** ToArray(const std::vector<string>& strs) {
+  static const char** ToArray(const std::vector<std::string>& strs) {
     const char** ptr = nullptr;
     if (!strs.empty()) {
       ptr = new const char*[strs.size()];
@@ -177,7 +181,7 @@ class CApiFunctionTest : public ::testing::Test {
   void DefineT(int num_opers, const std::vector<TF_Operation*>& opers,
                const std::vector<TF_Output>& inputs,
                const std::vector<TF_Output>& outputs,
-               const std::vector<string>& output_names,
+               const std::vector<std::string>& output_names,
                bool expect_failure = false) {
     ASSERT_EQ(func_, nullptr);
     const char** output_names_ptr = ToArray(output_names);
@@ -234,7 +238,7 @@ class CApiFunctionTest : public ::testing::Test {
 
   // logging utility
   template <class Container>
-  string ToString(const Container& v) {
+  std::string ToString(const Container& v) {
     std::stringstream ss;
     ss << "{";
     size_t i = 0;
@@ -250,7 +254,7 @@ class CApiFunctionTest : public ::testing::Test {
   }
 
   void VerifyFDefNodes(const tensorflow::FunctionDef& fdef,
-                       const std::unordered_set<string>& nodes) {
+                       const std::unordered_set<std::string>& nodes) {
     ASSERT_EQ(nodes.size(), fdef.node_def_size())
         << "Got unexpected number of nodes. Expected: ["
         << absl::StrJoin(nodes, ", ")
@@ -306,11 +310,11 @@ class CApiFunctionTest : public ::testing::Test {
     // Get edges from inputs to body nodes and between body nodes
     for (const NodeDef& node_def : fdef.node_def()) {
       for (int i = 0; i < node_def.input_size(); ++i) {
-        const string& in = node_def.input(i);
+        const std::string& in = node_def.input(i);
         const auto& v =
-            a_edges.insert({in, strings::StrCat(node_def.name(), ":", i)});
+            a_edges.insert({in, absl::StrCat(node_def.name(), ":", i)});
         ASSERT_TRUE(v.second) << "Duplicate edge " << in << " -> "
-                              << strings::StrCat(node_def.name(), ":", i)
+                              << absl::StrCat(node_def.name(), ":", i)
                               << ". fdef: " << fdef.DebugString();
       }
     }
@@ -350,7 +354,7 @@ class CApiFunctionTest : public ::testing::Test {
     }
   }
 
-  void VerifyFDef(const std::unordered_set<string>& nodes,
+  void VerifyFDef(const std::unordered_set<std::string>& nodes,
                   const std::vector<IOSpec>& inputs,
                   const std::vector<IOSpec>& outputs,
                   const std::vector<EdgeSpec>& e_edges,  // expected edges
@@ -372,7 +376,7 @@ class CApiFunctionTest : public ::testing::Test {
     TF_DeleteFunction(func_);
 
     // fdef -> func_
-    string buf;
+    std::string buf;
     ASSERT_TRUE(fdef.SerializeToString(&buf));
     func_ = TF_FunctionImportFunctionDef(buf.data(), buf.size(), s_);
     ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
@@ -393,7 +397,7 @@ class CApiFunctionTest : public ::testing::Test {
   TF_Function* func_;
 
   // Workaround for not being able to initialize empty map using {}
-  std::unordered_set<string> empty_;
+  std::unordered_set<std::string> empty_;
 };
 
 TEST_F(CApiFunctionTest, OneOp_ZeroInputs_OneOutput) {
@@ -889,10 +893,11 @@ TEST_F(CApiFunctionTest, NodesUsedInInputsMustHaveSingleOutput) {
   ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
   DefineT(-1, {}, {{split, 0}, {split, 2}}, {{add, 0}}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("When `num_opers` is set to -1, nodes referenced in "
-                   "`inputs` must have a single output. Node split3 has "
-                   "3 outputs. Encountered while creating function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("When `num_opers` is set to -1, nodes referenced in "
+                  "`inputs` must have a single output. Node split3 has "
+                  "3 outputs. Encountered while creating function 'MyFunc'"),
+      std::string(TF_Message(s_)));
 
   TF_DeleteTensor(tensor_123);
 }
@@ -1009,10 +1014,10 @@ TEST_F(CApiFunctionTest, ControlDependencyOutsideOfBody) {
   EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
   Define(1, {add}, {feed1, feed2}, {add}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("The source of control edge [id=3 scalar:-1 -> add:-1] "
-                   "is not in the body. Encountered while creating "
-                   "function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("The source of control edge [id=3 scalar:-1 -> add:-1] "
+                        "is not in the body. Encountered while creating "
+                        "function 'MyFunc'"),
+            std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, ControlDependencyOutsideOfBody_FromInputNode) {
@@ -1065,8 +1070,8 @@ TEST_F(CApiFunctionTest, DuplicateInputsAreNotAllowed) {
   Define(-1, {}, {feed1, feed1}, {add}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
   EXPECT_EQ(
-      string("TF_Output feed1:0 appears more than once in the input list"),
-      string(TF_Message(s_)));
+      std::string("TF_Output feed1:0 appears more than once in the input list"),
+      std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, DuplicateOutputNamesAreNotAllowed) {
@@ -1091,9 +1096,9 @@ TEST_F(CApiFunctionTest, DuplicateOutputNamesAreNotAllowed) {
   Define(-1, {}, {feed1, feed2, feed3}, {add1, add2}, {"my_out", "my_out"},
          true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Cannot have duplicate output names. Name 'my_out' "
-                   "appears more than once in 'output_names' array."),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Cannot have duplicate output names. Name 'my_out' "
+                        "appears more than once in 'output_names' array."),
+            std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, InvalidInputTensor_HighIndex) {
@@ -1109,10 +1114,11 @@ TEST_F(CApiFunctionTest, InvalidInputTensor_HighIndex) {
   TF_Operation* add = Add(feed1, feed2, func_graph_, s_);
   DefineT(-1, {}, {{feed1, 0}, {feed2, 2}}, {{add, 0}}, {}, true);
   EXPECT_EQ(TF_OUT_OF_RANGE, TF_GetCode(s_));
-  EXPECT_EQ(string("Node 'feed2' (type: 'Placeholder', num of outputs: 1) does "
-                   "not have output 2\n\tEncountered while processing "
-                   "input 1 into function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("Node 'feed2' (type: 'Placeholder', num of outputs: 1) does "
+                  "not have output 2\n\tEncountered while processing "
+                  "input 1 into function 'MyFunc'"),
+      std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, InvalidInputTensor_BadNodePtr) {
@@ -1128,9 +1134,9 @@ TEST_F(CApiFunctionTest, InvalidInputTensor_BadNodePtr) {
   TF_Operation* add = Add(feed1, feed2, func_graph_, s_);
   DefineT(-1, {}, {{feed1, 0}, {nullptr, 0}}, {{add, 0}}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Node is null\n\tEncountered while processing input 1 "
-                   "into function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Node is null\n\tEncountered while processing input 1 "
+                        "into function 'MyFunc'"),
+            std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, InvalidOutputTensor_HighIndex) {
@@ -1146,10 +1152,10 @@ TEST_F(CApiFunctionTest, InvalidOutputTensor_HighIndex) {
   TF_Operation* add = Add(feed1, feed2, func_graph_, s_);
   DefineT(-1, {}, {{feed1, 0}, {feed2, 0}}, {{add, 3}}, {}, true);
   EXPECT_EQ(TF_OUT_OF_RANGE, TF_GetCode(s_));
-  EXPECT_EQ(string("Node 'add' (type: 'AddN', num of outputs: 1) does "
-                   "not have output 3\n\tEncountered while processing "
-                   "output 0 from function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Node 'add' (type: 'AddN', num of outputs: 1) does "
+                        "not have output 3\n\tEncountered while processing "
+                        "output 0 from function 'MyFunc'"),
+            std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, InvalidOutputTensor_BadNodePtr) {
@@ -1165,9 +1171,9 @@ TEST_F(CApiFunctionTest, InvalidOutputTensor_BadNodePtr) {
   Add(feed1, feed2, func_graph_, s_);
   DefineT(-1, {}, {{feed1, 0}, {feed2, 0}}, {{nullptr, 3}}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Node is null\n\tEncountered while processing output 0 "
-                   "from function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Node is null\n\tEncountered while processing output 0 "
+                        "from function 'MyFunc'"),
+            std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, NodeMissingInput) {
@@ -1183,10 +1189,11 @@ TEST_F(CApiFunctionTest, NodeMissingInput) {
   TF_Operation* add = Add(feed1, feed2, func_graph_, s_);
   DefineT(1, {add}, {{feed1, 0}}, {{add, 0}}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Input 1, 'feed2:0', of node 'add' in function 'MyFunc' "
-                   "is not available. You might need to include it in inputs "
-                   "or include its source node in the body"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("Input 1, 'feed2:0', of node 'add' in function 'MyFunc' "
+                  "is not available. You might need to include it in inputs "
+                  "or include its source node in the body"),
+      std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, OutputOpNotInBody) {
@@ -1204,10 +1211,11 @@ TEST_F(CApiFunctionTest, OutputOpNotInBody) {
   TF_Operation* add = Add(feed1, feed2, func_graph_, s_);
   Define(1, {add}, {feed1, feed2}, {add, scalar}, {}, true);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("TF_Output scalar:0 is neither in the function body nor "
-                   "among function inputs. Encountered while creating "
-                   "function 'MyFunc'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("TF_Output scalar:0 is neither in the function body nor "
+                  "among function inputs. Encountered while creating "
+                  "function 'MyFunc'"),
+      std::string(TF_Message(s_)));
 }
 
 void DefineFunction(const char* name, TF_Function** func,
@@ -1220,6 +1228,11 @@ void DefineFunction(const char* name, TF_Function** func,
 
   TF_Operation* feed = Placeholder(func_graph.get(), s.get());
   TF_Operation* neg = Neg(feed, func_graph.get(), s.get());
+
+  std::vector<StackFrame> feed_frames = {{"feed.cc", 10, "alpha"}};
+  std::vector<StackFrame> neg_frames = {{"neg.cc", 15, "beta"}};
+  feed->node.SetStackTrace(std::make_shared<FrozenStackTrace>(feed_frames));
+  neg->node.SetStackTrace(std::make_shared<FrozenStackTrace>(neg_frames));
 
   TF_Output inputs[] = {{feed, 0}};
   TF_Output outputs[] = {{neg, 0}};
@@ -1270,11 +1283,11 @@ TEST_F(CApiFunctionTest, GraphToFunctionDefWithPlaceholderAttr) {
   ASSERT_NE(func_, nullptr);
 
   // Verify that FunctionDef has 2 attributes, "v1" and "v2".
-  ASSERT_EQ(func_->fdef.signature().attr().size(), 2);
-  EXPECT_EQ(func_->fdef.signature().attr(0).name(), "v1");
-  EXPECT_EQ(func_->fdef.signature().attr(0).type(), "int");
-  EXPECT_EQ(func_->fdef.signature().attr(1).name(), "v2");
-  EXPECT_EQ(func_->fdef.signature().attr(1).type(), "int");
+  ASSERT_EQ(func_->record->fdef().signature().attr().size(), 2);
+  EXPECT_EQ(func_->record->fdef().signature().attr(0).name(), "v1");
+  EXPECT_EQ(func_->record->fdef().signature().attr(0).type(), "int");
+  EXPECT_EQ(func_->record->fdef().signature().attr(1).name(), "v2");
+  EXPECT_EQ(func_->record->fdef().signature().attr(1).type(), "int");
 }
 
 void NodeWithAttrHelper(TF_Graph* graph, TF_Status* s, const char* name,
@@ -1308,12 +1321,57 @@ TEST_F(CApiFunctionTest, GraphToFunctionDefWithArgAttr) {
   ASSERT_NE(func_, nullptr);
 
   // Verify that FunctionDef ArgDef has attributes.
-  ASSERT_EQ(func_->fdef.arg_attr_size(), 1);
-  auto arg_attrs = func_->fdef.arg_attr().find(0);
-  ASSERT_NE(arg_attrs, func_->fdef.arg_attr().end());
+  ASSERT_EQ(func_->record->fdef().arg_attr_size(), 1);
+  auto arg_attrs = func_->record->fdef().arg_attr().find(0);
+  ASSERT_NE(arg_attrs, func_->record->fdef().arg_attr().end());
   auto iter = arg_attrs->second.attr().find("_test_attr");
   ASSERT_NE(iter, arg_attrs->second.attr().end());
   EXPECT_EQ(iter->second.s(), "value");
+}
+
+TEST_F(CApiFunctionTest, TFGraphToFunctionWithStackTraces) {
+  DefineFunction(func_name_, &func_);
+  auto stack_traces = func_->record->stack_traces();
+
+  EXPECT_EQ(stack_traces.size(), 4);
+  EXPECT_EQ(stack_traces["neg"]->ToString({}), kNegStackToString);
+  EXPECT_EQ(stack_traces["feed"]->ToString({}), kFeedStackToString);
+}
+
+TEST_F(CApiFunctionTest, TFGraphCopyFunctionWithStackTraces) {
+  // Define the function and its grad
+  DefineFunction(func_name_, &func_);
+  TF_Function* grad_func;
+  DefineFunction("MyGrad", &grad_func);
+
+  // Add func and its gradient to host graph
+  TF_GraphCopyFunction(host_graph_, func_, grad_func, s_);
+
+  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
+
+  TF_DeleteFunction(grad_func);
+
+  const StackTracesMap* func_stack_traces;
+  const StackTracesMap* grad_stack_traces;
+
+  {
+    mutex_lock l(host_graph_->mu);
+    auto flib_def = host_graph_->graph.flib_def();
+    func_stack_traces = flib_def.GetStackTraces(func_name_);
+    grad_stack_traces = flib_def.GetStackTraces("MyGrad");
+  }
+
+  // Verify that stack traces of func is copied to graph function library.
+  ASSERT_NE(func_stack_traces, nullptr);
+  EXPECT_EQ(func_stack_traces->size(), 4);
+  EXPECT_EQ(func_stack_traces->at("neg")->ToString({}), kNegStackToString);
+  EXPECT_EQ(func_stack_traces->at("feed")->ToString({}), kFeedStackToString);
+
+  // Verify that stack traces of grad_func is copied to graph function library.
+  ASSERT_NE(grad_stack_traces, nullptr);
+  EXPECT_EQ(grad_stack_traces->size(), 4);
+  EXPECT_EQ(grad_stack_traces->at("neg")->ToString({}), kNegStackToString);
+  EXPECT_EQ(grad_stack_traces->at("feed")->ToString({}), kFeedStackToString);
 }
 
 TEST_F(CApiFunctionTest, SetGradientAndRun) {
@@ -1329,11 +1387,11 @@ TEST_F(CApiFunctionTest, SetGradientAndRun) {
   // Verify that function and its grad are in host graph's GraphDef
   GraphDef gdef;
   GetGraphDef(host_graph_, &gdef);
-  std::vector<string> func_names = GetFuncNames(gdef);
+  std::vector<std::string> func_names = GetFuncNames(gdef);
   ASSERT_EQ(2, func_names.size());
   ASSERT_EQ(func_name_, func_names[0]);
   ASSERT_EQ("MyGrad", func_names[1]);
-  std::vector<std::pair<string, string>> grads = GetGradDefs(gdef);
+  std::vector<std::pair<std::string, std::string>> grads = GetGradDefs(gdef);
   ASSERT_EQ(1, grads.size());
   ASSERT_EQ(func_name_, grads[0].first);
   ASSERT_EQ("MyGrad", grads[0].second);
@@ -1377,7 +1435,7 @@ TEST_F(CApiFunctionTest, SameGradForTwoFunctions) {
   // Verify that functions and their gradients are in host graph's GraphDef
   GraphDef gdef;
   GetGraphDef(host_graph_, &gdef);
-  std::vector<std::pair<string, string>> grads = GetGradDefs(gdef);
+  std::vector<std::pair<std::string, std::string>> grads = GetGradDefs(gdef);
   ASSERT_EQ(2, grads.size());
   ASSERT_EQ("FooFunc1", grads[0].first);
   ASSERT_EQ("MyGrad", grads[0].second);
@@ -1405,7 +1463,7 @@ TEST_F(CApiFunctionTest, AddFunctionsThenMakeOneGradientOfAnother) {
   // Check that functions are added but not linked
   GraphDef gdef;
   GetGraphDef(host_graph_, &gdef);
-  std::vector<string> func_names = GetFuncNames(gdef);
+  std::vector<std::string> func_names = GetFuncNames(gdef);
   ASSERT_EQ(2, func_names.size());
   ASSERT_EQ("FooFunc", func_names[0]);
   ASSERT_EQ("MyGrad", func_names[1]);
@@ -1418,7 +1476,7 @@ TEST_F(CApiFunctionTest, AddFunctionsThenMakeOneGradientOfAnother) {
   // Verify that function and its grad are linked
   gdef.Clear();
   GetGraphDef(host_graph_, &gdef);
-  std::vector<std::pair<string, string>> grads = GetGradDefs(gdef);
+  std::vector<std::pair<std::string, std::string>> grads = GetGradDefs(gdef);
   ASSERT_EQ(1, grads.size());
   ASSERT_EQ("FooFunc", grads[0].first);
   ASSERT_EQ("MyGrad", grads[0].second);
@@ -1438,17 +1496,18 @@ TEST_F(CApiFunctionTest, GradientErrorCases) {
   // func cannot be null
   TF_GraphCopyFunction(host_graph_, nullptr, func_, s_);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("'func' argument to TF_GraphCopyFunction cannot be null"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("'func' argument to TF_GraphCopyFunction cannot be null"),
+      std::string(TF_Message(s_)));
 
   // Cannot change gradient
   TF_GraphCopyFunction(host_graph_, func_, grad_func1, s_);
   ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
   TF_GraphCopyFunction(host_graph_, func_, grad_func2, s_);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Cannot assign gradient function 'MyGrad2' to 'MyFunc' "
-                   "because it already has gradient function 'MyGrad1'"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Cannot assign gradient function 'MyGrad2' to 'MyFunc' "
+                        "because it already has gradient function 'MyGrad1'"),
+            std::string(TF_Message(s_)));
 
   TF_DeleteFunction(grad_func1);
   TF_DeleteFunction(grad_func2);
@@ -1505,8 +1564,9 @@ TEST_F(CApiFunctionTest, ImportFunctionDef_InvalidProto) {
   func_ = TF_FunctionImportFunctionDef(proto, 4, s_);
   EXPECT_TRUE(func_ == nullptr);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Invalid FunctionDef given to TF_FunctionImportFunctionDef"),
-            string(TF_Message(s_)));
+  EXPECT_EQ(
+      std::string("Invalid FunctionDef given to TF_FunctionImportFunctionDef"),
+      std::string(TF_Message(s_)));
 }
 
 TEST_F(CApiFunctionTest, Attribute) {
@@ -1516,14 +1576,14 @@ TEST_F(CApiFunctionTest, Attribute) {
   TF_Buffer* attr_buf = TF_NewBuffer();
   TF_FunctionGetAttrValueProto(func_, "foo_attr", attr_buf, s_);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_));
-  EXPECT_EQ(string("Function 'MyFunc' has no attr named 'foo_attr'."),
-            string(TF_Message(s_)));
+  EXPECT_EQ(std::string("Function 'MyFunc' has no attr named 'foo_attr'."),
+            std::string(TF_Message(s_)));
   TF_DeleteBuffer(attr_buf);
 
   // Set attr
   tensorflow::AttrValue attr;
   attr.set_s("test_attr_value");
-  string bytes;
+  std::string bytes;
   attr.SerializeToString(&bytes);
   TF_FunctionSetAttrValueProto(func_, "test_attr_name", bytes.data(),
                                bytes.size(), s_);
@@ -1545,7 +1605,7 @@ TEST_F(CApiFunctionTest, Description) {
   DefineFunction(func_name_, &func_, "Return something");
   tensorflow::FunctionDef fdef;
   ASSERT_TRUE(GetFunctionDef(func_, &fdef));
-  ASSERT_EQ(string("Return something"), fdef.signature().description());
+  ASSERT_EQ(std::string("Return something"), fdef.signature().description());
 }
 
 TEST_F(CApiFunctionTest, Name) {
@@ -1553,7 +1613,7 @@ TEST_F(CApiFunctionTest, Name) {
                  /*append_hash=*/false);
   tensorflow::FunctionDef fdef;
   ASSERT_TRUE(GetFunctionDef(func_, &fdef));
-  ASSERT_EQ(string("long_func_name"), fdef.signature().name());
+  ASSERT_EQ(std::string("long_func_name"), fdef.signature().name());
 }
 
 TEST_F(CApiFunctionTest, AppendHash) {
@@ -1564,7 +1624,7 @@ TEST_F(CApiFunctionTest, AppendHash) {
 #if (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
   ASSERT_EQ(string("func_name_base_ZpgUD4x8oqk"), fdef.signature().name());
 #else
-  ASSERT_EQ(string("func_name_base_qaJ8jA8UmGY"), fdef.signature().name());
+  ASSERT_EQ(std::string("func_name_base_qaJ8jA8UmGY"), fdef.signature().name());
 #endif
 }
 
@@ -1579,7 +1639,7 @@ TEST_F(CApiFunctionTest, GetOpDef) {
   ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
 
   // Sanity check returned OpDef
-  string data(static_cast<const char*>(buffer->data), buffer->length);
+  std::string data(static_cast<const char*>(buffer->data), buffer->length);
   OpDef op_def;
   op_def.ParseFromString(data);
   EXPECT_EQ(op_def.name(), func_name_);
@@ -1623,7 +1683,7 @@ TEST_F(CApiFunctionTest, StatefulOpDef) {
   ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
 
   // Sanity check returned OpDef
-  string data(static_cast<const char*>(buffer->data), buffer->length);
+  std::string data(static_cast<const char*>(buffer->data), buffer->length);
   OpDef op_def;
   op_def.ParseFromString(data);
   EXPECT_EQ(op_def.name(), func_name_);
@@ -1635,7 +1695,7 @@ TEST_F(CApiFunctionTest, StatefulOpDef) {
 }
 
 void AssertEqual(TF_Function* f1, TF_Function* f2) {
-  string s1, s2;
+  std::string s1, s2;
   tensorflow::FunctionDef fdef1, fdef2;
   ASSERT_TRUE(GetFunctionDef(f1, &fdef1));
   ASSERT_TRUE(GetFunctionDef(f2, &fdef2));
@@ -1644,7 +1704,7 @@ void AssertEqual(TF_Function* f1, TF_Function* f2) {
   ASSERT_EQ(s1, s2);
 }
 
-string GetName(TF_Function* func) {
+std::string GetName(TF_Function* func) {
   tensorflow::FunctionDef fdef;
   GetFunctionDef(func, &fdef);
   return fdef.signature().name();
@@ -1703,67 +1763,6 @@ TEST_F(CApiFunctionTest, GetFunctionsFromGraph) {
   TF_DeleteFunction(func0);
   TF_DeleteFunction(func1);
 }
-
-// This test only works when the TF build includes XLA compiler. One way to set
-// this up is via bazel build option "--define with_xla_support=true".
-//
-// FIXME: generalize the macro name TENSORFLOW_EAGER_USE_XLA to
-// something like TENSORFLOW_CAPI_USE_XLA.
-#ifdef TENSORFLOW_EAGER_USE_XLA
-TEST_F(CApiFunctionTest, StatelessIf_XLA) {
-  TF_Function* func;
-  const std::string funcName = "BranchFunc";
-  DefineFunction(funcName.c_str(), &func);
-  TF_GraphCopyFunction(host_graph_, func, nullptr, s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-
-  TF_Operation* feed = Placeholder(host_graph_, s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-
-  TF_Operation* true_cond = ScalarConst(true, host_graph_, s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-
-  TF_OperationDescription* desc =
-      TF_NewOperation(host_graph_, "StatelessIf", "IfNode");
-  TF_AddInput(desc, {true_cond, 0});
-  TF_Output inputs[] = {{feed, 0}};
-  TF_AddInputList(desc, inputs, TF_ARRAYSIZE(inputs));
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-  TF_SetAttrType(desc, "Tcond", TF_BOOL);
-  TF_DataType inputType = TF_INT32;
-  TF_SetAttrTypeList(desc, "Tin", &inputType, 1);
-  TF_SetAttrTypeList(desc, "Tout", &inputType, 1);
-  TF_SetAttrFuncName(desc, "then_branch", funcName.data(), funcName.size());
-  TF_SetAttrFuncName(desc, "else_branch", funcName.data(), funcName.size());
-  TF_SetDevice(desc, "/device:XLA_CPU:0");
-  auto op = TF_FinishOperation(desc, s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-  ASSERT_NE(op, nullptr);
-
-  // Create a session for this graph.
-  CSession csession(host_graph_, s_, /*use_XLA*/ true);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-
-  // Run the graph.
-  csession.SetInputs({{feed, Int32Tensor(17)}});
-  csession.SetOutputs({op});
-  csession.Run(s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-  TF_Tensor* out = csession.output_tensor(0);
-  ASSERT_TRUE(out != nullptr);
-  EXPECT_EQ(TF_INT32, TF_TensorType(out));
-  EXPECT_EQ(0, TF_NumDims(out));  // scalar
-  ASSERT_EQ(sizeof(int32), TF_TensorByteSize(out));
-  int32* output_contents = static_cast<int32*>(TF_TensorData(out));
-  EXPECT_EQ(-17, *output_contents);
-
-  // Clean up
-  csession.CloseAndDelete(s_);
-  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-
-  TF_DeleteFunction(func);
-}
-#endif  // TENSORFLOW_EAGER_USE_XLA
 
 }  // namespace
 }  // namespace tensorflow

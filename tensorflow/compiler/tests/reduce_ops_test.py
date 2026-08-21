@@ -14,10 +14,6 @@
 # ==============================================================================
 """Tests for reduction operators."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import functools
 import itertools
 
@@ -27,6 +23,7 @@ import numpy as np
 from tensorflow.compiler.tests import xla_test
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
+from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.platform import googletest
@@ -63,13 +60,16 @@ class ReduceOpsTest(xla_test.XLATestCase, parameterized.TestCase):
         self.assertAllClose(
             result, np_reduce_fn(test_input, axis=1), rtol=rtol, atol=atol)
 
-        with self.assertRaisesWithPredicateMatch(
-            errors_impl.InvalidArgumentError, 'Invalid reduction dim'):
-          sess.run(out, {a: test_input, index: [-33]})
+        # MLIR bridge doesn't return the same error so it can't be matched
+        # directly.
+        if not test_util.is_mlir_bridge_enabled():
+          with self.assertRaisesWithPredicateMatch(
+              errors_impl.InvalidArgumentError, 'Invalid reduction dim'):
+            sess.run(out, {a: test_input, index: [-33]})
 
-        with self.assertRaisesWithPredicateMatch(
-            errors_impl.InvalidArgumentError, 'Invalid reduction dim'):
-          sess.run(out, {a: test_input, index: [2]})
+          with self.assertRaisesWithPredicateMatch(
+              errors_impl.InvalidArgumentError, 'Invalid reduction dim'):
+            sess.run(out, {a: test_input, index: [2]})
 
   REAL_DATA = [
       np.zeros(shape=(2, 0)),
@@ -88,8 +88,8 @@ class ReduceOpsTest(xla_test.XLATestCase, parameterized.TestCase):
   NONEMPTY_REAL_DATA = [x for x in REAL_DATA if np.size(x) > 0]
   NONEMPTY_COMPLEX_DATA = [x for x in COMPLEX_DATA if np.size(x) > 0]
   BOOL_DATA = [
-      np.array([], dtype=np.bool).reshape(2, 0),
-      np.array([], dtype=np.bool).reshape(0, 3),
+      np.array([], dtype=np.bool_).reshape(2, 0),
+      np.array([], dtype=np.bool_).reshape(0, 3),
       np.array([[False, True, False], [True, True, False]]),
   ]
   ONES = [np.ones([34000, 2])]
@@ -161,15 +161,53 @@ class ReduceOpsTest(xla_test.XLATestCase, parameterized.TestCase):
                         self.NONEMPTY_COMPLEX_DATA, index_dtype)
 
   def testReduceAll(self, index_dtype):
-    self._testReduction(math_ops.reduce_all, np.all, np.bool, self.BOOL_DATA,
+    self._testReduction(math_ops.reduce_all, np.all, np.bool_, self.BOOL_DATA,
                         index_dtype)
 
   def testReduceAny(self, index_dtype):
-    self._testReduction(math_ops.reduce_any, np.any, np.bool, self.BOOL_DATA,
+    self._testReduction(math_ops.reduce_any, np.any, np.bool_, self.BOOL_DATA,
                         index_dtype)
+
+  @test_util.disable_mlir_bridge('Error messages differ')
+  def testReduceSumWithDuplicateAxes(self, index_dtype):
+    with self.session() as sess:
+      with self.test_scope():
+        a = array_ops.placeholder(np.float32)
+        index = array_ops.placeholder(np.int32)
+        out = math_ops.reduce_sum(a, index)
+      with self.assertRaisesWithPredicateMatch(
+          errors_impl.InvalidArgumentError,
+          'Axes contains duplicate dimension'):
+        sess.run(out, {a: [10, 20, 30], index: [0, 0]})
 
 
 class ReduceOpPrecisionTest(xla_test.XLATestCase):
+
+  def testChainedReduceSumF32(self):
+    """Tests that chained large reductions do not accumulate excessive error."""
+
+    if self.device != 'XLA_CPU':
+      self.skipTest('This test covers the CPU reduction implementation.')
+
+    shape = (20, 32, 24, 38)
+    values = (3.14, 2.72, 2.07, 0.58)
+    inputs = [np.full(shape, value, dtype=np.float32) for value in values]
+
+    with self.session() as sess:
+      with self.test_scope():
+        placeholders = [
+            array_ops.placeholder(dtypes.float32, shape=shape) for _ in values
+        ]
+        sums = [math_ops.reduce_sum(value) for value in placeholders]
+        result = (sums[0] + sums[1]) + (sums[2] + sums[3])
+
+      actual = sess.run(result, dict(zip(placeholders, inputs)))
+
+    element_count = np.prod(shape, dtype=np.int64)
+    expected = sum(
+        np.float64(np.float32(value)) * element_count for value in values
+    )
+    self.assertAllClose(actual, expected, rtol=1e-5, atol=1e-4)
 
   def _testReduceSum(self,
                      expected_result,

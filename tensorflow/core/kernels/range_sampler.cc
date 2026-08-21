@@ -15,10 +15,14 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/range_sampler.h"
 
+#include <algorithm>
 #include <cmath>
-#include <unordered_set>
+#include <cstdint>
+#include <limits>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
 #include "tensorflow/core/lib/io/inputbuffer.h"
@@ -36,20 +40,18 @@ using gtl::MutableArraySlice;
 RangeSampler::~RangeSampler() {}
 
 void RangeSampler::SampleBatch(random::SimplePhilox* rnd, bool unique,
-                               gtl::MutableArraySlice<int64> batch) const {
-  SampleBatchGetExpectedCount(
-      rnd, unique, batch, gtl::MutableArraySlice<float>(),
-      gtl::ArraySlice<int64>(), gtl::MutableArraySlice<float>());
+                               absl::Span<int64_t> batch) const {
+  SampleBatchGetExpectedCount(rnd, unique, batch, absl::Span<float>(),
+                              absl::Span<const int64_t>(), absl::Span<float>());
 }
 
 void RangeSampler::SampleBatchGetExpectedCount(
-    random::SimplePhilox* rnd, bool unique, gtl::MutableArraySlice<int64> batch,
-    gtl::MutableArraySlice<float> batch_expected_count,
-    gtl::ArraySlice<int64> extras,
-    gtl::MutableArraySlice<float> extras_expected_count) const {
+    random::SimplePhilox* rnd, bool unique, absl::Span<int64_t> batch,
+    absl::Span<float> batch_expected_count, absl::Span<const int64_t> extras,
+    absl::Span<float> extras_expected_count) const {
   SampleBatchGetExpectedCountAvoid(rnd, unique, batch, batch_expected_count,
                                    extras, extras_expected_count,
-                                   gtl::ArraySlice<int64>());
+                                   absl::Span<const int64_t>());
 }
 
 namespace {
@@ -76,23 +78,24 @@ static float ExpectedCountHelper(float p, int batch_size, int num_tries) {
 }  // namespace
 
 void RangeSampler::SampleBatchGetExpectedCountAvoid(
-    random::SimplePhilox* rnd, bool unique, MutableArraySlice<int64> batch,
-    MutableArraySlice<float> batch_expected_count, ArraySlice<int64> extras,
-    MutableArraySlice<float> extras_expected_count,
-    ArraySlice<int64> avoided_values) const {
+    random::SimplePhilox* rnd, bool unique, absl::Span<int64_t> batch,
+    absl::Span<float> batch_expected_count, absl::Span<const int64_t> extras,
+    absl::Span<float> extras_expected_count,
+    absl::Span<const int64_t> avoided_values) const {
   const int batch_size = batch.size();
   int num_tries;
 
   if (unique) {
-    CHECK_LE(batch_size + avoided_values.size(), range_);
-    std::unordered_set<int64> used(batch_size);
+    CHECK_LE(static_cast<int64_t>(batch_size + avoided_values.size()), range_);
+    absl::flat_hash_set<int64_t> used;
+    used.reserve(batch_size + avoided_values.size());
     used.insert(avoided_values.begin(), avoided_values.end());
     int num_picked = 0;
     num_tries = 0;
     while (num_picked < batch_size) {
       num_tries++;
-      CHECK_LT(num_tries, kint32max);
-      int64 value = Sample(rnd);
+      CHECK_LT(num_tries, std::numeric_limits<int32_t>::max());
+      int64_t value = Sample(rnd);
       if (gtl::InsertIfNotPresent(&used, value)) {
         batch[num_picked++] = value;
       }
@@ -120,13 +123,13 @@ void RangeSampler::SampleBatchGetExpectedCountAvoid(
   }
 }
 
-AllSampler::AllSampler(int64 range) : RangeSampler(range) {}
+AllSampler::AllSampler(int64_t range) : RangeSampler(range) {}
 
 void AllSampler::SampleBatchGetExpectedCountAvoid(
-    random::SimplePhilox* rnd, bool unique, MutableArraySlice<int64> batch,
-    MutableArraySlice<float> batch_expected_count, ArraySlice<int64> extras,
-    MutableArraySlice<float> extras_expected_count,
-    ArraySlice<int64> avoided_values) const {
+    random::SimplePhilox* rnd, bool unique, absl::Span<int64_t> batch,
+    absl::Span<float> batch_expected_count, absl::Span<const int64_t> extras,
+    absl::Span<float> extras_expected_count,
+    absl::Span<const int64_t> avoided_values) const {
   const int batch_size = batch.size();
   CHECK_EQ(range_, batch_size);
   for (int i = 0; i < batch_size; i++) {
@@ -145,21 +148,21 @@ void AllSampler::SampleBatchGetExpectedCountAvoid(
   }
 }
 
-UniformSampler::UniformSampler(int64 range)
+UniformSampler::UniformSampler(int64_t range)
     : RangeSampler(range), inv_range_(1.0 / range) {}
 
-int64 UniformSampler::Sample(random::SimplePhilox* rnd) const {
+int64_t UniformSampler::Sample(random::SimplePhilox* rnd) const {
   return rnd->Uniform64(range_);
 }
 
-float UniformSampler::Probability(int64 value) const { return inv_range_; }
+float UniformSampler::Probability(int64_t value) const { return inv_range_; }
 
-LogUniformSampler::LogUniformSampler(int64 range)
+LogUniformSampler::LogUniformSampler(int64_t range)
     : RangeSampler(range), log_range_(log1p(range)) {}
 
-int64 LogUniformSampler::Sample(random::SimplePhilox* rnd) const {
-  const int64 value =
-      static_cast<int64>(exp(rnd->RandDouble() * log_range_)) - 1;
+int64_t LogUniformSampler::Sample(random::SimplePhilox* rnd) const {
+  const int64_t value =
+      static_cast<int64_t>(exp(rnd->RandDouble() * log_range_)) - 1;
   DCHECK_GE(value, 0);
   // Mathematically, value should be <= range_, but might not be due to some
   // floating point roundoff, so we mod by range_.  In practice this case
@@ -168,7 +171,7 @@ int64 LogUniformSampler::Sample(random::SimplePhilox* rnd) const {
   return value % range_;
 }
 
-float LogUniformSampler::Probability(int64 value) const {
+float LogUniformSampler::Probability(int64_t value) const {
   // value is returned iff the call to UniformDouble(log_range_) in the
   // Sample() function returns a value between log(value + 1)
   // and log(value + 2).   The probability of this is:
@@ -177,129 +180,132 @@ float LogUniformSampler::Probability(int64 value) const {
   return (log((value + 2.0) / (value + 1.0))) / log_range_;
 }
 
-ThreadUnsafeUnigramSampler::ThreadUnsafeUnigramSampler(int64 range)
+ThreadUnsafeUnigramSampler::ThreadUnsafeUnigramSampler(int64_t range)
     : RangeSampler(range), picker_(range) {
-  CHECK_LT(range, kint32max);
+  CHECK_LT(range, std::numeric_limits<int32_t>::max());
 }
 
-int64 ThreadUnsafeUnigramSampler::Sample(random::SimplePhilox* rnd) const {
+int64_t ThreadUnsafeUnigramSampler::Sample(random::SimplePhilox* rnd) const {
   return picker_.Pick(rnd);
 }
 
-float ThreadUnsafeUnigramSampler::Probability(int64 value) const {
+float ThreadUnsafeUnigramSampler::Probability(int64_t value) const {
   return static_cast<float>(picker_.get_weight(value)) / picker_.total_weight();
 }
 
-void ThreadUnsafeUnigramSampler::Update(ArraySlice<int64> values) {
-  int num_updates = std::min(static_cast<int>(values.size()),
-                             kint32max - picker_.total_weight());
+void ThreadUnsafeUnigramSampler::Update(absl::Span<const int64_t> values) {
+  int num_updates =
+      std::min(static_cast<int>(values.size()),
+               std::numeric_limits<int32_t>::max() - picker_.total_weight());
   for (int i = 0; i < num_updates; i++) {
-    const int64 value = values[i];
+    const int64_t value = values[i];
     picker_.set_weight(value, picker_.get_weight(value) + 1);
   }
 }
 
 // Thread-safe unigram sampler
-UnigramSampler::UnigramSampler(int64 range)
+UnigramSampler::UnigramSampler(int64_t range)
     : RangeSampler(range), unsafe_sampler_(range) {
-  CHECK_LT(range, kint32max);
+  CHECK_LT(range, std::numeric_limits<int32_t>::max());
 }
 
-int64 UnigramSampler::Sample(random::SimplePhilox* rnd) const {
-  mutex_lock lock(mu_);  // could use reader lock
+int64_t UnigramSampler::Sample(random::SimplePhilox* rnd) const {
+  tf_shared_lock lock(mu_);
   return unsafe_sampler_.Sample(rnd);
 }
 
-float UnigramSampler::Probability(int64 value) const {
-  mutex_lock lock(mu_);  // could use reader lock
+float UnigramSampler::Probability(int64_t value) const {
+  tf_shared_lock lock(mu_);
   return unsafe_sampler_.Probability(value);
 }
 
 // Overriding at a high level results in far fewer lock acquisitions.
 void UnigramSampler::SampleBatchGetExpectedCountAvoid(
-    random::SimplePhilox* rnd, bool unique, MutableArraySlice<int64> batch,
-    MutableArraySlice<float> batch_expected_count, ArraySlice<int64> extras,
-    MutableArraySlice<float> extras_expected_count,
-    ArraySlice<int64> avoided_values) const {
-  mutex_lock lock(mu_);  // could use reader lock
+    random::SimplePhilox* rnd, bool unique, absl::Span<int64_t> batch,
+    absl::Span<float> batch_expected_count, absl::Span<const int64_t> extras,
+    absl::Span<float> extras_expected_count,
+    absl::Span<const int64_t> avoided_values) const {
+  tf_shared_lock lock(mu_);
   unsafe_sampler_.SampleBatchGetExpectedCountAvoid(
       rnd, unique, batch, batch_expected_count, extras, extras_expected_count,
       avoided_values);
 }
 
-void UnigramSampler::Update(ArraySlice<int64> values) {
+void UnigramSampler::Update(absl::Span<const int64_t> values) {
   mutex_lock lock(mu_);
   unsafe_sampler_.Update(values);
 }
 
-FixedUnigramSampler::FixedUnigramSampler(Env* env, int64 range,
-                                         const string& vocab_file,
-                                         float distortion,
-                                         int32 num_reserved_ids,
-                                         int32 num_shards, int32 shard)
+FixedUnigramSampler::FixedUnigramSampler(int64_t range, float distortion,
+                                         int32_t num_reserved_ids,
+                                         int32_t num_shards, int32_t shard)
     : RangeSampler(range),
       total_weight_(0.0),
       num_shards_(num_shards),
-      shard_(shard) {
+      shard_(shard),
+      distortion_(distortion) {
   FillReservedIds(num_reserved_ids);
-  // TODO(vanhoucke): make this non-crashing.
-  TF_CHECK_OK(LoadFromFile(env, vocab_file, distortion));
-  CHECK_EQ(range, weights_.size());
-  dist_sampler_.reset(new random::DistributionSampler(weights_));
 }
 
-FixedUnigramSampler::FixedUnigramSampler(int64 range,
-                                         const std::vector<float>& unigrams,
-                                         float distortion,
-                                         int32 num_reserved_ids,
-                                         int32 num_shards, int32 shard)
-    : RangeSampler(range),
-      total_weight_(0.0),
-      num_shards_(num_shards),
-      shard_(shard) {
-  FillReservedIds(num_reserved_ids);
-  LoadFromUnigrams(unigrams, distortion);
-  // TODO(vanhoucke): make this non-crashing.
-  CHECK_EQ(range, weights_.size());
+absl::Status FixedUnigramSampler::SetDistributionSampler(
+    Env* env, const std::string& vocab_file) {
+  TF_RETURN_IF_ERROR(LoadFromFile(env, vocab_file, distortion_));
+  if (!TF_PREDICT_TRUE(FixedUnigramSampler::range() == weights_.size()))
+    return (absl::InvalidArgumentError(
+        absl::StrCat("range is ", FixedUnigramSampler::range(),
+                     " must be equal to weights size  ", weights_.size())));
   dist_sampler_.reset(new random::DistributionSampler(weights_));
+  return absl::OkStatus();
 }
 
-float FixedUnigramSampler::Probability(int64 value) const {
+absl::Status FixedUnigramSampler::SetDistributionSampler(
+    const std::vector<float>& unigrams) {
+  LoadFromUnigrams(unigrams, distortion_);
+  if (!TF_PREDICT_TRUE(FixedUnigramSampler::range() == weights_.size()))
+    return (absl::InvalidArgumentError(
+        absl::StrCat("range is ", FixedUnigramSampler::range(),
+                     " must be equal to weights size  ", weights_.size())));
+  dist_sampler_.reset(new random::DistributionSampler(weights_));
+  return absl::OkStatus();
+}
+
+float FixedUnigramSampler::Probability(int64_t value) const {
   if (value < 0 || static_cast<size_t>(value) >= weights_.size()) {
     return 0.0;
   }
   return weights_.at(value) / total_weight_;
 }
 
-int64 FixedUnigramSampler::Sample(random::SimplePhilox* rnd) const {
+int64_t FixedUnigramSampler::Sample(random::SimplePhilox* rnd) const {
   return dist_sampler_->Sample(rnd);
 }
 
-void FixedUnigramSampler::FillReservedIds(int32 num_reserved_ids) {
-  for (int32 word_id = 0; word_id < num_reserved_ids; ++word_id) {
+void FixedUnigramSampler::FillReservedIds(int32_t num_reserved_ids) {
+  for (int32_t word_id = 0; word_id < num_reserved_ids; ++word_id) {
     if (word_id % num_shards_ == shard_) weights_.push_back(0.0);
   }
 }
 
-Status FixedUnigramSampler::LoadFromFile(Env* env, const string& vocab_file,
-                                         float distortion) {
+absl::Status FixedUnigramSampler::LoadFromFile(Env* env,
+                                               const std::string& vocab_file,
+                                               float distortion) {
   std::unique_ptr<RandomAccessFile> file;
   TF_RETURN_IF_ERROR(env->NewRandomAccessFile(vocab_file, &file));
 
   io::InputBuffer in(file.get(), 262144 /*bytes*/);
-  string line;
-  int32 word_id = weights_.size();
+  std::string line;
+  int32_t word_id = weights_.size();
   while (in.ReadLine(&line).ok()) {
     // The vocabulary file should be in csv like format, with the last
     // field the weight associated with the word.
-    std::vector<string> cols = str_util::Split(line, ',');
+    std::vector<std::string> cols = str_util::Split(line, ',');
     if (cols.empty()) continue;
     // Skip entries that do not belong to this shard.
     if (word_id % num_shards_ == shard_) {
       float w = 0.0;
-      if (!strings::safe_strtof(cols.at(cols.size() - 1), &w)) {
-        return errors::InvalidArgument("Wrong vocabulary format at line: ",
-                                       line);
+      if (!absl::SimpleAtof(cols.at(cols.size() - 1), &w)) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Wrong vocabulary format at line: ", line));
       }
       w = std::pow(w, distortion);
       total_weight_ += w;
@@ -307,12 +313,12 @@ Status FixedUnigramSampler::LoadFromFile(Env* env, const string& vocab_file,
     }
     ++word_id;
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 void FixedUnigramSampler::LoadFromUnigrams(const std::vector<float>& unigrams,
                                            float distortion) {
-  int32 word_id = weights_.size();
+  int32_t word_id = weights_.size();
   for (float w : unigrams) {
     // Skip entries that do not belong to this shard.
     if (word_id % num_shards_ == shard_) {

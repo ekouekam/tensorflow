@@ -14,10 +14,6 @@
 # ==============================================================================
 
 """Generate __all__ from a module docstring."""
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import re as _re
 import sys as _sys
 
@@ -51,6 +47,8 @@ def make_all(module_name, doc_string_modules=None):
 
   results = set()
   for doc_module in doc_string_modules:
+    if doc_module.__doc__ is None:
+      continue
     results.update([m.group(1)
                     for m in _reference_pattern.finditer(doc_module.__doc__)
                     if m.group(1) in cur_members])
@@ -93,7 +91,7 @@ def remove_undocumented(module_name, allowed_exception_list=None,
     doc_string_modules: a list of modules from which to take the docstrings.
     If None, then a list containing only the module named `module_name` is used.
 
-    Furthermore, if a symbol previously added with `add_to_global_whitelist`,
+    Furthermore, if a symbol previously added with `add_to_global_allowlist`,
     then it will always be allowed. This is useful for internal tests.
 
   Returns:

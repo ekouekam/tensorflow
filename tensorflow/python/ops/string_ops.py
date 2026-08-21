@@ -14,11 +14,10 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Operations for working with string Tensors."""
+"""Operations for working with string Tensors.
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
+API docstring: tensorflow.strings
+"""
 
 import numpy as np
 
@@ -46,6 +45,7 @@ from tensorflow.python.util.tf_export import tf_export
 
 # pylint: disable=redefined-builtin
 @tf_export("strings.regex_full_match")
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def regex_full_match(input, pattern, name=None):
   r"""Match elements of `input` with regex `pattern`.
@@ -73,8 +73,9 @@ regex_full_match.__doc__ = gen_string_ops.regex_full_match.__doc__
 
 @tf_export(
     "strings.regex_replace", v1=["strings.regex_replace", "regex_replace"])
-@deprecation.deprecated_endpoints("regex_replace")
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
+@deprecation.deprecated_endpoints("regex_replace")
 def regex_replace(input, pattern, rewrite, replace_global=True, name=None):
   r"""Replace elements of `input` matching regex `pattern` with `rewrite`.
 
@@ -84,13 +85,13 @@ def regex_replace(input, pattern, rewrite, replace_global=True, name=None):
 
   Args:
     input: string `Tensor`, the source strings to process.
-    pattern: string or scalar string `Tensor`, regular expression to use,
-      see more details at https://github.com/google/re2/wiki/Syntax
+    pattern: string or scalar string `Tensor`, regular expression to use, see
+      more details at https://github.com/google/re2/wiki/Syntax
     rewrite: string or scalar string `Tensor`, value to use in match
-      replacement, supports backslash-escaped digits (\1 to \9) can be to insert
-      text matching corresponding parenthesized group.
-    replace_global: `bool`, if `True` replace all non-overlapping matches,
-      else replace only the first match.
+      replacement, supports backslash-escaped digits (\1 to \9) which can be to
+      insert text matching corresponding parenthesized group.
+    replace_global: `bool`, if `True` replace all non-overlapping matches, else
+      replace only the first match.
     name: A name for the operation (optional).
 
   Returns:
@@ -112,6 +113,7 @@ def regex_replace(input, pattern, rewrite, replace_global=True, name=None):
 
 
 @tf_export("strings.format")
+@dispatch.add_dispatch_support
 def string_format(template, inputs, placeholder="{}", summarize=3, name=None):
   r"""Formats a string template using a list of tensors.
 
@@ -122,37 +124,18 @@ def string_format(template, inputs, placeholder="{}", summarize=3, name=None):
 
   Example:
     Formatting a single-tensor template:
-    ```python
-    sess = tf.compat.v1.Session()
-    with sess.as_default():
-        tensor = tf.range(10)
-        formatted = tf.strings.format("tensor: {}, suffix", tensor)
-        out = sess.run(formatted)
-        expected = "tensor: [0 1 2 ... 7 8 9], suffix"
 
-        assert(out.decode() == expected)
-    ```
+    >>> tensor = tf.range(5)
+    >>> tf.strings.format("tensor: {}, suffix", tensor)
+    <tf.Tensor: shape=(), dtype=string, numpy=b'tensor: [0 1 2 3 4], suffix'>
 
     Formatting a multi-tensor template:
-    ```python
-    sess = tf.compat.v1.Session()
-    with sess.as_default():
-        tensor_one = tf.reshape(tf.range(100), [10, 10])
-        tensor_two = tf.range(10)
-        formatted = tf.strings.format("first: {}, second: {}, suffix",
-          (tensor_one, tensor_two))
 
-        out = sess.run(formatted)
-        expected = ("first: [[0 1 2 ... 7 8 9]\n"
-              " [10 11 12 ... 17 18 19]\n"
-              " [20 21 22 ... 27 28 29]\n"
-              " ...\n"
-              " [70 71 72 ... 77 78 79]\n"
-              " [80 81 82 ... 87 88 89]\n"
-              " [90 91 92 ... 97 98 99]], second: [0 1 2 ... 7 8 9], suffix")
+    >>> tensor_a = tf.range(2)
+    >>> tensor_b = tf.range(1, 4, 2)
+    >>> tf.strings.format("a: {}, b: {}, suffix", (tensor_a, tensor_b))
+    <tf.Tensor: shape=(), dtype=string, numpy=b'a: [0 1], b: [1 3], suffix'>
 
-        assert(out.decode() == expected)
-    ```
 
   Args:
     template: A string template to format tensor values into.
@@ -178,12 +161,13 @@ def string_format(template, inputs, placeholder="{}", summarize=3, name=None):
   """
   # If there is only one tensor to format, we will automatically wrap it in a
   # list to simplify the user experience
-  if tensor_util.is_tensor(inputs):
+  if tensor_util.is_tf_type(inputs):
     inputs = [inputs]
   if template.count(placeholder) != len(inputs):
-    raise ValueError("%s placeholder(s) in template does not match %s tensor(s)"
-                     " provided as input" % (template.count(placeholder),
-                                             len(inputs)))
+    raise ValueError(f"The template expects {template.count(placeholder)} "
+                     f"tensors, but the inputs only has {len(inputs)}. "
+                     "Please ensure the number of placeholders in template "
+                     "matches inputs length.")
 
   return gen_string_ops.string_format(inputs,
                                       template=template,
@@ -319,6 +303,7 @@ def _reduce_join_reduction_dims(x, axis):
 
 
 @tf_export(v1=["strings.reduce_join", "reduce_join"])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_args(None,
                              "keep_dims is deprecated, use keepdims instead",
                              "keep_dims")
@@ -353,6 +338,8 @@ def reduce_join_v2(  # pylint: disable=missing-docstring
     separator="",
     name=None):
   """Joins all strings into a single string, or joins along an axis.
+
+  This is the reduction operation for the elementwise `tf.strings.join` op.
 
   >>> tf.strings.reduce_join([['abc','123'],
   ...                         ['def','456']]).numpy()
@@ -393,6 +380,7 @@ reduce_join.__doc__ = reduce_join_v2.__doc__
 # This wrapper provides backwards compatibility for code that predates the
 # unit argument and that passed 'name' as a positional argument.
 @tf_export(v1=["strings.length"])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def string_length(input, name=None, unit="BYTE"):
   """Computes the length of each string given in the input tensor.
@@ -422,6 +410,7 @@ def string_length(input, name=None, unit="BYTE"):
 
 
 @tf_export("strings.length", v1=[])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def string_length_v2(input, unit="BYTE", name=None):
   return gen_string_ops.string_length(input, unit=unit, name=name)
@@ -431,6 +420,8 @@ string_length_v2.__doc__ = gen_string_ops.string_length.__doc__
 
 
 @tf_export(v1=["substr"])
+@dispatch.register_unary_elementwise_api
+@dispatch.add_dispatch_support
 @deprecation.deprecated(None, "Use `tf.strings.substr` instead of `tf.substr`.")
 def substr_deprecated(input, pos, len, name=None, unit="BYTE"):
   return substr(input, pos, len, name=name, unit=unit)
@@ -439,6 +430,7 @@ substr_deprecated.__doc__ = gen_string_ops.substr.__doc__
 
 
 @tf_export(v1=["strings.substr"])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def substr(input, pos, len, name=None, unit="BYTE"):
   return gen_string_ops.substr(input, pos, len, unit=unit, name=name)
@@ -447,6 +439,7 @@ substr.__doc__ = gen_string_ops.substr.__doc__
 
 
 @tf_export("strings.substr", v1=[])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def substr_v2(input, pos, len, unit="BYTE", name=None):
   return gen_string_ops.substr(input, pos, len, unit=unit, name=name)
@@ -467,6 +460,7 @@ ops.NotDifferentiable("DecodeBase64")
 
 
 @tf_export("strings.to_number", v1=[])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def string_to_number(input, out_type=dtypes.float32, name=None):
   r"""Converts each string in the input Tensor to the specified numeric type.
@@ -484,7 +478,7 @@ def string_to_number(input, out_type=dtypes.float32, name=None):
   Args:
     input: A `Tensor` of type `string`.
     out_type: An optional `tf.DType` from: `tf.float32, tf.float64, tf.int32,
-      tf.int64`. Defaults to `tf.float32`.
+      tf.int64, tf.uint32, tf.uint64`. Defaults to `tf.float32`.
       The numeric type to interpret each string in `string_tensor` as.
     name: A name for the operation (optional).
 
@@ -495,6 +489,7 @@ def string_to_number(input, out_type=dtypes.float32, name=None):
 
 
 @tf_export(v1=["strings.to_number", "string_to_number"])
+@dispatch.add_dispatch_support
 def string_to_number_v1(
     string_tensor=None,
     out_type=dtypes.float32,
@@ -508,6 +503,7 @@ string_to_number_v1.__doc__ = gen_parsing_ops.string_to_number.__doc__
 
 
 @tf_export("strings.to_hash_bucket", v1=[])
+@dispatch.register_unary_elementwise_api
 @dispatch.add_dispatch_support
 def string_to_hash_bucket(input, num_buckets, name=None):
   # pylint: disable=line-too-long
@@ -538,7 +534,9 @@ def string_to_hash_bucket(input, num_buckets, name=None):
 
 
 @tf_export(v1=["strings.to_hash_bucket", "string_to_hash_bucket"])
-def string_to_hash_bucket_v1(
+@dispatch.register_unary_elementwise_api
+@dispatch.add_dispatch_support
+def string_to_hash_bucket_v1(  # pylint: disable=missing-function-docstring
     string_tensor=None,
     num_buckets=None,
     name=None,
@@ -551,8 +549,8 @@ string_to_hash_bucket_v1.__doc__ = gen_string_ops.string_to_hash_bucket.__doc__
 
 
 @tf_export("strings.join", v1=["strings.join", "string_join"])
-@deprecation.deprecated_endpoints("string_join")
 @dispatch.add_dispatch_support
+@deprecation.deprecated_endpoints("string_join")
 def string_join(inputs, separator="", name=None):
   """Perform element-wise concatenation of a list of string tensors.
 
@@ -571,6 +569,9 @@ def string_join(inputs, separator="", name=None):
   ...                  separator=" ").numpy()
   array([b'abc def', b'123 456'], dtype=object)
 
+  The reduction version of this elementwise operation is
+  `tf.strings.reduce_join`
+
   Args:
     inputs: A list of `tf.Tensor` objects of same size and `tf.string` dtype.
     separator: A string added between each string being joined.
@@ -580,3 +581,75 @@ def string_join(inputs, separator="", name=None):
     A `tf.string` tensor.
   """
   return gen_string_ops.string_join(inputs, separator=separator, name=name)
+
+
+@tf_export("strings.unsorted_segment_join")
+@dispatch.add_dispatch_support
+def unsorted_segment_join(inputs,
+                          segment_ids,
+                          num_segments,
+                          separator="",
+                          name=None):
+  """Joins the elements of `inputs` based on `segment_ids`.
+
+  Computes the string join along segments of a tensor.
+
+  Given `segment_ids` with rank `N` and `data` with rank `N+M`:
+
+  ```
+  output[i, k1...kM] = strings.join([data[j1...jN, k1...kM])
+  ```
+
+  where the join is over all `[j1...jN]` such that `segment_ids[j1...jN] = i`.
+
+  Strings are joined in row-major order.
+
+  For example:
+
+  >>> inputs = ['this', 'a', 'test', 'is']
+  >>> segment_ids = [0, 1, 1, 0]
+  >>> num_segments = 2
+  >>> separator = ' '
+  >>> tf.strings.unsorted_segment_join(inputs, segment_ids, num_segments,
+  ...                                  separator).numpy()
+  array([b'this is', b'a test'], dtype=object)
+
+  >>> inputs = [['Y', 'q', 'c'], ['Y', '6', '6'], ['p', 'G', 'a']]
+  >>> segment_ids = [1, 0, 1]
+  >>> num_segments = 2
+  >>> tf.strings.unsorted_segment_join(inputs, segment_ids, num_segments,
+  ...                                  separator=':').numpy()
+  array([[b'Y', b'6', b'6'],
+         [b'Y:p', b'q:G', b'c:a']], dtype=object)
+
+  Args:
+    inputs: A list of `tf.Tensor` objects of type `tf.string`.
+    segment_ids: A tensor whose shape is a prefix of `inputs.shape` and whose
+      type must be `tf.int32` or `tf.int64`. Negative segment ids are not
+      supported.
+    num_segments: A scalar of type `tf.int32` or `tf.int64`. Must be
+      non-negative and larger than any segment id.
+    separator: The separator to use when joining. Defaults to `""`.
+    name: A name for the operation (optional).
+
+  Returns:
+    A `tf.string` tensor representing the concatenated values, using the given
+    separator.
+  """
+  return gen_string_ops.unsorted_segment_join(
+      inputs, segment_ids, num_segments, separator=separator, name=name)
+
+
+# Register elementwise ops that don't have Python wrappers.
+dispatch.register_unary_elementwise_api(gen_string_ops.as_string)
+dispatch.register_unary_elementwise_api(gen_string_ops.decode_base64)
+dispatch.register_unary_elementwise_api(gen_string_ops.encode_base64)
+dispatch.register_unary_elementwise_api(gen_string_ops.string_lower)
+dispatch.register_unary_elementwise_api(gen_string_ops.string_upper)
+dispatch.register_unary_elementwise_api(gen_string_ops.unicode_transcode)
+dispatch.register_unary_elementwise_api(gen_string_ops.string_strip)
+dispatch.register_unary_elementwise_api(
+    gen_string_ops.string_to_hash_bucket_fast)
+dispatch.register_unary_elementwise_api(
+    gen_string_ops.string_to_hash_bucket_strong)
+dispatch.register_unary_elementwise_api(gen_string_ops.unicode_script)

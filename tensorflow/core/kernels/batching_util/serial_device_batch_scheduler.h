@@ -71,35 +71,35 @@ class SerialDeviceBatchScheduler : public std::enable_shared_from_this<
 
   struct Options {
     // The name to use for the pool of batch threads.
-    string thread_pool_name = {"batch_threads"};
+    std::string thread_pool_name = {"batch_threads"};
     // Maximum number of batch processing threads.
-    int64 num_batch_threads = port::NumSchedulableCPUs();
+    int64_t num_batch_threads = port::NumSchedulableCPUs();
     // Although batch selection is primarily based on age, this parameter
     // specifies a preference for larger batches.  A full batch will be
     // scheduled before an older, nearly empty batch as long as the age gap is
     // less than full_batch_scheduling_boost_micros.  The optimal value for this
     // parameter should be of order the batch processing latency, but must be
     // chosen carefully, as too large a value will harm tail latency.
-    int64 full_batch_scheduling_boost_micros = 0;
+    int64_t full_batch_scheduling_boost_micros = 0;
     // The environment to use (typically only overridden by test code).
     Env* env = Env::Default();
     // Initial limit for number of batches being concurrently processed.
-    int64 initial_in_flight_batches_limit = 3;
+    int64_t initial_in_flight_batches_limit = 3;
     // Returns the current number of batches directly waiting to be processed
     // by the serial device (i.e. GPU, TPU).
-    std::function<int64()> get_pending_on_serial_device;
+    std::function<int64_t()> get_pending_on_serial_device;
     // Desired average number of batches directly waiting to be processed by the
     // serial device. Small numbers of O(1) should deliver the best latency.
     double target_pending = 2;
     // Number of batches between potential adjustments of
     // in_flight_batches_limit.  Larger numbers will reduce noise, but will be
     // less responsive to sudden changes in workload.
-    int64 batches_to_average_over = 1000;
+    int64_t batches_to_average_over = 1000;
   };
 
   // Ownership is shared between the caller of Create() and any queues created
   // via AddQueue().
-  static Status Create(
+  static absl::Status Create(
       const Options& options,
       std::shared_ptr<SerialDeviceBatchScheduler<TaskType>>* scheduler);
 
@@ -113,9 +113,9 @@ class SerialDeviceBatchScheduler : public std::enable_shared_from_this<
   using BatchProcessor = std::function<void(std::unique_ptr<Batch<TaskType>>)>;
 
   // Adds queue (and its callback) to be managed by this scheduler.
-  Status AddQueue(const QueueOptions& options,
-                  BatchProcessor process_batch_callback,
-                  std::unique_ptr<BatchScheduler<TaskType>>* queue);
+  absl::Status AddQueue(const QueueOptions& options,
+                        BatchProcessor process_batch_callback,
+                        std::unique_ptr<BatchScheduler<TaskType>>* queue);
 
   double in_flight_batches_limit() {
     mutex_lock l(mu_);
@@ -148,38 +148,38 @@ class SerialDeviceBatchScheduler : public std::enable_shared_from_this<
 
   // Collection of batches added by AddBatch. Owned by scheduler until they are
   // released for processing.
-  std::vector<const internal::SDBSBatch<TaskType>*> batches_ GUARDED_BY(mu_);
+  std::vector<const internal::SDBSBatch<TaskType>*> batches_ TF_GUARDED_BY(mu_);
 
   // Unowned queues and callbacks added by AddQueue.
   std::unordered_map<const internal::SDBSQueue<TaskType>*, BatchProcessor>
-      queues_and_callbacks_ GUARDED_BY(mu_);
+      queues_and_callbacks_ TF_GUARDED_BY(mu_);
 
   // Responsible for running the batch processing callbacks.
   std::unique_ptr<thread::ThreadPool> batch_thread_pool_;
 
   // Limit on number of batches which can be concurrently processed.
-  int64 in_flight_batches_limit_ GUARDED_BY(mu_);
+  int64_t in_flight_batches_limit_ TF_GUARDED_BY(mu_);
 
   // Number of batch processing threads.
-  int64 processing_threads_ GUARDED_BY(mu_) = 0;
+  int64_t processing_threads_ TF_GUARDED_BY(mu_) = 0;
 
   // Number of batches processed since the last in_flight_batches_limit_
   // adjustment.
-  int64 batch_count_ GUARDED_BY(mu_) = 0;
+  int64_t batch_count_ TF_GUARDED_BY(mu_) = 0;
 
   // Number of times since the last in_flight_batches_limit_ adjustment when a
   // processing thread was available but there were no batches to process.
-  int64 no_batch_count_ GUARDED_BY(mu_) = 0;
+  int64_t no_batch_count_ TF_GUARDED_BY(mu_) = 0;
 
   // Sum of batches pending on the serial device since the last
   // in_flight_batches_limit_ adjustment.
-  int64 pending_sum_ = 0;
+  int64_t pending_sum_ = 0;
 
   // Sum of batch latencies since the last in_flight_batches_limit_ adjustment.
-  int64 batch_latency_sum_ = 0;
+  int64_t batch_latency_sum_ = 0;
 
   // Average period between which two consecutive batches begin processing.
-  int64 batch_period_micros_ = 0;
+  int64_t batch_period_micros_ = 0;
 
   // Moving average tracking the fraction of recent in_flight_batches_limit_
   // adjustments where the external traffic was not high enough to provide
@@ -188,7 +188,8 @@ class SerialDeviceBatchScheduler : public std::enable_shared_from_this<
 
   mutex mu_;
 
-  TF_DISALLOW_COPY_AND_ASSIGN(SerialDeviceBatchScheduler);
+  SerialDeviceBatchScheduler(const SerialDeviceBatchScheduler&) = delete;
+  void operator=(const SerialDeviceBatchScheduler&) = delete;
 };
 
 //////////////////////////////////////////////////////////
@@ -211,7 +212,7 @@ class SDBSQueue : public BatchScheduler<TaskType> {
   // Adds task to current batch. Fails if the task size is larger than the batch
   // size or if the current batch is full and this queue's number of outstanding
   // batches is at its maximum.
-  Status Schedule(std::unique_ptr<TaskType>* task) override;
+  absl::Status Schedule(std::unique_ptr<TaskType>* task) override;
 
   // Number of tasks waiting to be scheduled.
   size_t NumEnqueuedTasks() const override;
@@ -229,37 +230,39 @@ class SDBSQueue : public BatchScheduler<TaskType> {
   std::shared_ptr<SerialDeviceBatchScheduler<TaskType>> scheduler_;
   const QueueOptions options_;
   // Owned by scheduler_.
-  SDBSBatch<TaskType>* current_batch_ GUARDED_BY(mu_) = nullptr;
-  int64 num_enqueued_batches_ GUARDED_BY(mu_) = 0;
-  int64 num_enqueued_tasks_ GUARDED_BY(mu_) = 0;
+  SDBSBatch<TaskType>* current_batch_ TF_GUARDED_BY(mu_) = nullptr;
+  int64_t num_enqueued_batches_ TF_GUARDED_BY(mu_) = 0;
+  int64_t num_enqueued_tasks_ TF_GUARDED_BY(mu_) = 0;
   mutable mutex mu_;
-  TF_DISALLOW_COPY_AND_ASSIGN(SDBSQueue);
+  SDBSQueue(const SDBSQueue&) = delete;
+  void operator=(const SDBSQueue&) = delete;
 };
 
 // Batch which remembers when and by whom it was created.
 template <typename TaskType>
 class SDBSBatch : public Batch<TaskType> {
  public:
-  SDBSBatch(SDBSQueue<TaskType>* queue, int64 creation_time_micros)
+  SDBSBatch(SDBSQueue<TaskType>* queue, int64_t creation_time_micros)
       : queue_(queue), creation_time_micros_(creation_time_micros) {}
 
   ~SDBSBatch() override {}
 
   SDBSQueue<TaskType>* queue() const { return queue_; }
 
-  int64 creation_time_micros() const { return creation_time_micros_; }
+  int64_t creation_time_micros() const { return creation_time_micros_; }
 
  private:
   SDBSQueue<TaskType>* queue_;
-  const int64 creation_time_micros_;
-  TF_DISALLOW_COPY_AND_ASSIGN(SDBSBatch);
+  const int64_t creation_time_micros_;
+  SDBSBatch(const SDBSBatch&) = delete;
+  void operator=(const SDBSBatch&) = delete;
 };
 }  // namespace internal
 
 // ---------------- SerialDeviceBatchScheduler ----------------
 
 template <typename TaskType>
-Status SerialDeviceBatchScheduler<TaskType>::Create(
+absl::Status SerialDeviceBatchScheduler<TaskType>::Create(
     const Options& options,
     std::shared_ptr<SerialDeviceBatchScheduler<TaskType>>* scheduler) {
   if (options.num_batch_threads < 1) {
@@ -295,12 +298,12 @@ Status SerialDeviceBatchScheduler<TaskType>::Create(
         options.target_pending);
   }
   if (!options.get_pending_on_serial_device) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(
         "get_pending_on_serial_device must be "
         "specified");
   }
   scheduler->reset(new SerialDeviceBatchScheduler<TaskType>(options));
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename TaskType>
@@ -309,8 +312,8 @@ SerialDeviceBatchScheduler<TaskType>::SerialDeviceBatchScheduler(
     : options_(options),
       in_flight_batches_limit_(options.initial_in_flight_batches_limit),
       processing_threads_(options.initial_in_flight_batches_limit) {
-  batch_thread_pool_.reset(new thread::ThreadPool(
-      env(), options.thread_pool_name, options.num_batch_threads));
+  batch_thread_pool_ = std::make_unique<thread::ThreadPool>(
+      env(), options.thread_pool_name, options.num_batch_threads);
   for (int i = 0; i < processing_threads_; i++) {
     batch_thread_pool_->Schedule(
         std::bind(&SerialDeviceBatchScheduler<TaskType>::ProcessBatches, this));
@@ -329,7 +332,7 @@ SerialDeviceBatchScheduler<TaskType>::~SerialDeviceBatchScheduler() {
 }
 
 template <typename TaskType>
-Status SerialDeviceBatchScheduler<TaskType>::AddQueue(
+absl::Status SerialDeviceBatchScheduler<TaskType>::AddQueue(
     const QueueOptions& options, BatchProcessor process_batch_callback,
     std::unique_ptr<BatchScheduler<TaskType>>* queue) {
   if (options.max_batch_size <= 0) {
@@ -346,7 +349,7 @@ Status SerialDeviceBatchScheduler<TaskType>::AddQueue(
                    this->shared_from_this(), options));
   mutex_lock l(mu_);
   queues_and_callbacks_[SDBS_queue_raw] = process_batch_callback;
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename TaskType>
@@ -365,7 +368,7 @@ void SerialDeviceBatchScheduler<TaskType>::RemoveQueue(
 
 template <typename TaskType>
 void SerialDeviceBatchScheduler<TaskType>::ProcessBatches() {
-  const int64 kIdleThreadSleepTimeMicros = 1000;
+  const int64_t kIdleThreadSleepTimeMicros = 1000;
   const double kMaxNoBatchRatio = .1;
   const double kLowTrafficMovingAverageFactor = .1;
   for (;;) {
@@ -378,8 +381,8 @@ void SerialDeviceBatchScheduler<TaskType>::ProcessBatches() {
     }
     if (batches_.empty()) {
       no_batch_count_++;
-      int64 sleep_time = batch_period_micros_ ? batch_period_micros_
-                                              : kIdleThreadSleepTimeMicros;
+      int64_t sleep_time = batch_period_micros_ ? batch_period_micros_
+                                                : kIdleThreadSleepTimeMicros;
       mu_.unlock();
       env()->SleepForMicroseconds(sleep_time);
       continue;
@@ -405,10 +408,10 @@ void SerialDeviceBatchScheduler<TaskType>::ProcessBatches() {
     batch->queue()->ReleaseBatch(batch);
     auto callback = queues_and_callbacks_[batch->queue()];
     mu_.unlock();
-    int64 start_time = env()->NowMicros();
+    int64_t start_time = env()->NowMicros();
     callback(std::unique_ptr<Batch<TaskType>>(
         const_cast<internal::SDBSBatch<TaskType>*>(batch)));
-    int64 end_time = env()->NowMicros();
+    int64_t end_time = env()->NowMicros();
     mu_.lock();
     batch_count_++;
     batch_latency_sum_ += end_time - start_time;
@@ -432,7 +435,8 @@ void SerialDeviceBatchScheduler<TaskType>::ProcessBatches() {
         // the desired target pending.
         in_flight_batches_limit_ +=
             std::round(options_.target_pending - avg_pending);
-        in_flight_batches_limit_ = std::max(in_flight_batches_limit_, int64{1});
+        in_flight_batches_limit_ =
+            std::max(in_flight_batches_limit_, int64_t{1});
         in_flight_batches_limit_ =
             std::min(in_flight_batches_limit_, options_.num_batch_threads);
         // Add extra processing threads if necessary.
@@ -483,7 +487,7 @@ SDBSQueue<TaskType>::~SDBSQueue() {
 }
 
 template <typename TaskType>
-Status SDBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
+absl::Status SDBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
   SDBSBatch<TaskType>* new_batch = nullptr;
   size_t size = (*task)->size();
   if (size > options_.max_batch_size) {
@@ -497,7 +501,7 @@ Status SDBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
     if (current_batch_ &&
         current_batch_->size() + size > options_.max_batch_size) {
       if (num_enqueued_batches_ >= options_.max_enqueued_batches) {
-        return errors::Unavailable("The batch scheduling queue is full");
+        return absl::UnavailableError("The batch scheduling queue is full");
       }
       current_batch_->Close();
       current_batch_ = nullptr;
@@ -512,7 +516,7 @@ Status SDBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
   }
   // AddBatch must be called outside of lock, since it may call ReleaseBatch.
   if (new_batch != nullptr) scheduler_->AddBatch(new_batch);
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename TaskType>

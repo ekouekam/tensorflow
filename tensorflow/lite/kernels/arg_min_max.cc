@@ -12,13 +12,22 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "tensorflow/lite/c/builtin_op_data.h"
-#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/reference/arg_min_max.h"
+
+#include <stdint.h>
+
+#include <memory>
+
+#include "tensorflow/lite/core/c/builtin_op_data.h"
+#include "tensorflow/lite/core/c/c_api_types.h"
+#include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/kernels/internal/kernel_utils.h"
 #include "tensorflow/lite/kernels/internal/optimized/optimized_ops.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/tensor.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
-#include "tensorflow/lite/kernels/op_macros.h"
+#include "tensorflow/lite/util.h"
 
 namespace tflite {
 namespace ops {
@@ -29,15 +38,35 @@ constexpr int kInputTensor = 0;
 constexpr int kAxis = 1;
 constexpr int kOutputTensor = 0;
 
+TfLiteStatus ValidateArgMinMaxTensorData(TfLiteContext* context,
+                                         const TfLiteTensor& input,
+                                         int axis_value) {
+  const int axis_size = SizeOfDimension(&input, axis_value);
+  TF_LITE_ENSURE_MSG(context, axis_size > 0,
+                     "Cannot compute ArgMin/ArgMax over an empty axis.");
+
+  int outer_size = 0;
+  TF_LITE_ENSURE_OK(context, kernel_utils::CheckedDimensionProduct(
+                                 context, input, 0, axis_value, outer_size));
+  int inner_size = 0;
+  TF_LITE_ENSURE_OK(context, kernel_utils::CheckedDimensionProduct(
+                                 context, input, axis_value + 1,
+                                 NumDimensions(&input), inner_size));
+  return kTfLiteOk;
+}
+
 TfLiteStatus ResizeOutput(TfLiteContext* context, const TfLiteTensor* input,
                           const TfLiteTensor* axis, TfLiteTensor* output) {
-  int axis_value = *GetTensorData<int>(axis);
-  if (axis_value < 0) {
-    axis_value += NumDimensions(input);
-  }
+  int axis_value = 0;
+  TF_LITE_ENSURE_OK(context,
+                    kernel_utils::ReadAndNormalizeAxis(
+                        context, *axis, NumDimensions(input), axis_value));
+  TF_LITE_ENSURE_OK(context,
+                    ValidateArgMinMaxTensorData(context, *input, axis_value));
 
   // Copy the input dimensions to output except the axis dimension.
-  TfLiteIntArray* output_dims = TfLiteIntArrayCreate(NumDimensions(input) - 1);
+  std::unique_ptr<TfLiteIntArray, decltype(&TfLiteIntArrayFree)> output_dims(
+      TfLiteIntArrayCreate(NumDimensions(input) - 1), TfLiteIntArrayFree);
   int j = 0;
   for (int i = 0; i < NumDimensions(input); ++i) {
     if (i != axis_value) {
@@ -45,22 +74,31 @@ TfLiteStatus ResizeOutput(TfLiteContext* context, const TfLiteTensor* input,
       ++j;
     }
   }
-  return context->ResizeTensor(context, output, output_dims);
+  int output_elements = 0;
+  TF_LITE_ENSURE_MSG(
+      context,
+      CheckedNumElements(output_dims.get(), output_elements) == kTfLiteOk,
+      "Output element count overflows int.");
+  return context->ResizeTensor(context, output, output_dims.release());
 }
 
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
 
-  const TfLiteTensor* input = GetInput(context, node, kInputTensor);
-  const TfLiteTensor* axis = GetInput(context, node, kAxis);
+  const TfLiteTensor* input;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, kInputTensor, &input));
+  const TfLiteTensor* axis;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, kAxis, &axis));
   // Make sure the axis is only 1 dimension.
   TF_LITE_ENSURE_EQ(context, NumElements(axis), 1);
   // Make sure the axis is only either int32 or int64.
   TF_LITE_ENSURE(context,
                  axis->type == kTfLiteInt32 || axis->type == kTfLiteInt64);
 
-  TfLiteTensor* output = GetOutput(context, node, kOutputTensor);
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context,
+                    GetOutputSafe(context, node, kOutputTensor, &output));
 
   auto* params = reinterpret_cast<TfLiteArgMaxParams*>(node->builtin_data);
   switch (params->output_type) {
@@ -71,8 +109,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
       output->type = kTfLiteInt64;
       break;
     default:
-      context->ReportError(context, "Unknown index output data type: %d",
-                           params->output_type);
+      TF_LITE_KERNEL_LOG(context, "Unknown index output data type: %d",
+                         params->output_type);
       return kTfLiteError;
   }
 
@@ -82,19 +120,20 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteUInt8:
     case kTfLiteInt8:
     case kTfLiteInt32:
+    case kTfLiteBool:
       break;
 
     default:
-      context->ReportError(
-          context,
-          "Unknown input type: %d, only float32 and int types are supported",
-          input->type);
+      TF_LITE_KERNEL_LOG(context,
+                         "Unknown input type: %d, only float32, int types "
+                         "and bool are supported",
+                         input->type);
       return kTfLiteError;
   }
 
   TF_LITE_ENSURE(context, NumDimensions(input) >= 1);
 
-  if (IsConstantTensor(axis)) {
+  if (IsConstantOrPersistentTensor(axis)) {
     TF_LITE_ENSURE_STATUS(ResizeOutput(context, input, axis, output));
   } else {
     SetTensorToDynamic(output);
@@ -103,29 +142,32 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
-template <typename T>
-std::function<bool(T, T)> GetComparefunction(bool is_arg_max) {
-  if (is_arg_max) {
-    return std::greater<T>();
-  } else {
-    return std::less<T>();
-  }
-}
-
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node, bool is_arg_max) {
-  const TfLiteTensor* input = GetInput(context, node, kInputTensor);
-  const TfLiteTensor* axis = GetInput(context, node, kAxis);
-  TfLiteTensor* output = GetOutput(context, node, kOutputTensor);
+  const TfLiteTensor* input;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, kInputTensor, &input));
+  const TfLiteTensor* axis;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, kAxis, &axis));
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context,
+                    GetOutputSafe(context, node, kOutputTensor, &output));
   if (IsDynamicTensor(output)) {
     TF_LITE_ENSURE_STATUS(ResizeOutput(context, input, axis, output));
+  }
+  int axis_value = 0;
+  TF_LITE_ENSURE_OK(context,
+                    kernel_utils::ReadAndNormalizeAxis(
+                        context, *axis, NumDimensions(input), axis_value));
+  TF_LITE_ENSURE_OK(context,
+                    ValidateArgMinMaxTensorData(context, *input, axis_value));
+  if (GetTensorShape(output).HasZeroDimension()) {
+    return kTfLiteOk;
   }
 
 #define TF_LITE_ARG_MIN_MAX(data_type, axis_type, output_type) \
   optimized_ops::ArgMinMax(                                    \
       GetTensorShape(input), GetTensorData<data_type>(input),  \
       GetTensorData<axis_type>(axis), GetTensorShape(output),  \
-      GetTensorData<output_type>(output),                      \
-      GetComparefunction<data_type>(is_arg_max))
+      GetTensorData<output_type>(output), is_arg_max)
   if (axis->type == kTfLiteInt32) {
     switch (output->type) {
       case kTfLiteInt32: {
@@ -142,11 +184,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node, bool is_arg_max) {
           case kTfLiteInt32:
             TF_LITE_ARG_MIN_MAX(int32_t, int32_t, int32_t);
             break;
+          case kTfLiteBool:
+            TF_LITE_ARG_MIN_MAX(bool, int32_t, int32_t);
+            break;
           default:
-            context->ReportError(context,
-                                 "Only float32, uint8, int8 and int32 are "
-                                 "supported currently, got %s.",
-                                 TfLiteTypeGetName(input->type));
+            TF_LITE_KERNEL_LOG(context,
+                               "Only float32, uint8, int8, int32 and bool are "
+                               "supported currently, got %s.",
+                               TfLiteTypeGetName(input->type));
             return kTfLiteError;
         }
       } break;
@@ -164,16 +209,19 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node, bool is_arg_max) {
           case kTfLiteInt32:
             TF_LITE_ARG_MIN_MAX(int32_t, int32_t, int64_t);
             break;
+          case kTfLiteBool:
+            TF_LITE_ARG_MIN_MAX(bool, int32_t, int64_t);
+            break;
           default:
-            context->ReportError(context,
-                                 "Only float32, uint8, int8 and int32 are "
-                                 "supported currently, got %s.",
-                                 TfLiteTypeGetName(input->type));
+            TF_LITE_KERNEL_LOG(context,
+                               "Only float32, uint8, int8, int32 and bool are "
+                               "supported currently, got %s.",
+                               TfLiteTypeGetName(input->type));
             return kTfLiteError;
         }
       } break;
       default:
-        context->ReportError(
+        TF_LITE_KERNEL_LOG(
             context, "Only int32 and int64 are supported currently, got %s.",
             TfLiteTypeGetName(output->type));
         return kTfLiteError;
@@ -194,11 +242,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node, bool is_arg_max) {
           case kTfLiteInt32:
             TF_LITE_ARG_MIN_MAX(int32_t, int64_t, int32_t);
             break;
+          case kTfLiteBool:
+            TF_LITE_ARG_MIN_MAX(bool, int64_t, int32_t);
+            break;
           default:
-            context->ReportError(context,
-                                 "Only float32, uint8, int8 and int32 are "
-                                 "supported currently, got %s.",
-                                 TfLiteTypeGetName(input->type));
+            TF_LITE_KERNEL_LOG(context,
+                               "Only float32, uint8, int8, int32 and bool are "
+                               "supported currently, got %s.",
+                               TfLiteTypeGetName(input->type));
             return kTfLiteError;
         }
       } break;
@@ -216,16 +267,19 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node, bool is_arg_max) {
           case kTfLiteInt32:
             TF_LITE_ARG_MIN_MAX(int32_t, int64_t, int64_t);
             break;
+          case kTfLiteBool:
+            TF_LITE_ARG_MIN_MAX(bool, int64_t, int64_t);
+            break;
           default:
-            context->ReportError(context,
-                                 "Only float32, uint8, int8 and int32 are "
-                                 "supported currently, got %s.",
-                                 TfLiteTypeGetName(input->type));
+            TF_LITE_KERNEL_LOG(context,
+                               "Only float32, uint8, int8, int32 and bool are "
+                               "supported currently, got %s.",
+                               TfLiteTypeGetName(input->type));
             return kTfLiteError;
         }
       } break;
       default:
-        context->ReportError(
+        TF_LITE_KERNEL_LOG(
             context, "Only int32 and int64 are supported currently, got %s.",
             TfLiteTypeGetName(output->type));
         return kTfLiteError;

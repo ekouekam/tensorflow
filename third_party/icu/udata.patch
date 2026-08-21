@@ -1,19 +1,6 @@
---- a/icu4c/source/common/unicode/uconfig.h
-+++ b/icu4c/source/common/unicode/uconfig.h
-@@ -55,6 +55,11 @@
- #include "uconfig_local.h"
- #endif
- 
-+// Tensorflow is statically linked on all platforms.
-+#ifndef U_STATIC_IMPLEMENTATION
-+#define U_STATIC_IMPLEMENTATION
-+#endif
-+
- /**
-  * \def U_DEBUG
-  * Determines whether to include debugging code.
---- a/icu4c/source/common/udata.cpp
-+++ b/icu4c/source/common/udata.cpp
+diff -ru a/source/common/udata.cpp b/source/common/udata.cpp
+--- a/source/common/udata.cpp	2024-01-01 00:00:00.000000000 +0000
++++ b/source/common/udata.cpp	2024-01-01 00:00:00.000000000 +0000
 @@ -18,11 +18,10 @@
  
  #include "unicode/utypes.h"  /* U_PLATFORM etc. */
@@ -35,8 +22,8 @@
   * to its data package, if it is linked in.
   */
 -/*
--extern const void *uprv_getICUData_collation(void) ATTRIBUTE_WEAK;
--extern const void *uprv_getICUData_conversion(void) ATTRIBUTE_WEAK;
+-extern const void *uprv_getICUData_collation() ATTRIBUTE_WEAK;
+-extern const void *uprv_getICUData_conversion() ATTRIBUTE_WEAK;
 -*/
 +U_CDECL_BEGIN
 +const void *uprv_getICUData_conversion(void) ATTRIBUTE_WEAK;
@@ -46,14 +33,30 @@
   *                                                                      *
 @@ -710,10 +708,11 @@
          if (uprv_getICUData_collation) {
-             setCommonICUDataPointer(uprv_getICUData_collation(), FALSE, pErrorCode);
+             setCommonICUDataPointer(uprv_getICUData_collation(), false, pErrorCode);
          }
 +        */
          if (uprv_getICUData_conversion) {
-             setCommonICUDataPointer(uprv_getICUData_conversion(), FALSE, pErrorCode);
+             setCommonICUDataPointer(uprv_getICUData_conversion(), false, pErrorCode);
          }
 -        */
 +
- #if U_PLATFORM_HAS_WINUWP_API == 0 // Windows UWP Platform does not support dll icu data at this time
-         setCommonICUDataPointer(&U_ICUDATA_ENTRY_POINT, FALSE, pErrorCode);
+ #if !defined(ICU_DATA_DIR_WINDOWS)
+ // When using the Windows system data, we expect only a single data file.
+         setCommonICUDataPointer(&U_ICUDATA_ENTRY_POINT, false, pErrorCode);
          {
+diff -ru a/source/common/unicode/uconfig.h b/source/common/unicode/uconfig.h
+--- a/source/common/unicode/uconfig.h	2024-01-01 00:00:00.000000000 +0000
++++ b/source/common/unicode/uconfig.h	2024-01-01 00:00:00.000000000 +0000
+@@ -53,6 +53,11 @@
+ #include "uconfig_local.h"
+ #endif
+ 
++// Tensorflow is statically linked on all platforms.
++#ifndef U_STATIC_IMPLEMENTATION
++#define U_STATIC_IMPLEMENTATION
++#endif
++
+ /**
+  * \def U_DEBUG
+  * Determines whether to include debugging code.

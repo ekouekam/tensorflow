@@ -19,7 +19,7 @@ limitations under the License.
 #define EIGEN_USE_GPU
 #endif
 
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_types.h"
@@ -29,7 +29,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/sparse/sparse_matrix.h"
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-#include "tensorflow/core/kernels/cuda_sparse.h"
+#include "tensorflow/core/util/cuda_sparse.h"
 #endif
 
 namespace tensorflow {
@@ -48,33 +48,33 @@ class CSRMulOp : public OpKernel {
     const Tensor& b_t = ctx->input(1);
 
     OP_REQUIRES(ctx, a_matrix->dtype() == b_t.dtype(),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Input types don't match.  a.dtype == ",
                     DataTypeString(a_matrix->dtype()),
-                    " vs. b.dtype == ", DataTypeString(b_t.dtype())));
+                    " vs. b.dtype == ", DataTypeString(b_t.dtype()))));
 
     const int b_rank = b_t.dims();
 
     const Tensor& a_dense_shape_t = a_matrix->dense_shape();
-    auto a_dense_shape = a_dense_shape_t.vec<int64>();
+    auto a_dense_shape = a_dense_shape_t.vec<int64_t>();
     const int batch_size = a_dense_shape(0);
     if (b_rank == 3) {
       OP_REQUIRES(
           ctx,
           ((a_matrix->dims() == 3) && (b_t.dim_size(0) == batch_size) &&
            (b_t.NumElements() == batch_size)),
-          errors::InvalidArgument(
+          absl::InvalidArgumentError(absl::StrCat(
               "If b is a rank-3 tensor, then a must be a rank 3 and the size "
               "of b be "
               "[batch_size, 1, 1].  But the shape of b is: ",
               b_t.shape().DebugString(),
-              " and the shape of a is: ", a_dense_shape_t.DebugString()));
+              " and the shape of a is: ", a_dense_shape_t.DebugString())));
     } else {
       OP_REQUIRES(ctx, b_rank == 0,
-                  errors::Unimplemented(
+                  absl::UnimplementedError(absl::StrCat(
                       "Multiplying by a 2D+ dense tensor is not currently "
                       "supported, but shape of b is: ",
-                      b_t.shape().DebugString()));
+                      b_t.shape().DebugString())));
     }
 
     Tensor c_t(cpu_allocator(), DT_VARIANT, TensorShape({}));
@@ -107,10 +107,8 @@ class CSRMulOp : public OpKernel {
 
 REGISTER_GPU(float)
 REGISTER_GPU(double)
-#if GOOGLE_CUDA
 REGISTER_GPU(complex64)
 REGISTER_GPU(complex128)
-#endif
 
 #undef REGISTER_GPU
 
@@ -127,8 +125,8 @@ class CSRSparseMatrixMulScalar<GPUDevice, T> {
  public:
   explicit CSRSparseMatrixMulScalar() {}
 
-  Status Compute(OpKernelContext* ctx, const CSRSparseMatrix& a,
-                 typename TTypes<T>::ConstScalar b, CSRSparseMatrix* c) {
+  absl::Status Compute(OpKernelContext* ctx, const CSRSparseMatrix& a,
+                       typename TTypes<T>::ConstScalar b, CSRSparseMatrix* c) {
     const int total_nnz = a.total_nnz();
     Tensor c_values_t;
     TF_RETURN_IF_ERROR(ctx->allocate_temp(
@@ -148,7 +146,7 @@ class CSRSparseMatrixMulScalar<GPUDevice, T> {
     functor::BinaryFunctor<GPUDevice, functor::mul<T>, 1>().Right(
         d, c_values, a_values, b, error_ptr);
 
-    return Status::OK();
+    return absl::OkStatus();
   }
 };
 
@@ -161,10 +159,8 @@ class CSRSparseMatrixMulScalar<GPUDevice, T> {
 
 DECLARE_GPU_SPEC(float);
 DECLARE_GPU_SPEC(double);
-#if GOOGLE_CUDA
 DECLARE_GPU_SPEC(std::complex<float>);
 DECLARE_GPU_SPEC(std::complex<double>);
-#endif
 
 #undef DECLARE_GPU_SPEC
 

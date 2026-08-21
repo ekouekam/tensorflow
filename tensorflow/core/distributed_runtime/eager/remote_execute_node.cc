@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/distributed_runtime/eager/remote_execute_node.h"
 
+#include <memory>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
@@ -24,16 +25,16 @@ namespace tensorflow {
 namespace eager {
 
 void RemoteExecuteNode::RunAsync(StatusCallback done) {
-  EnqueueResponse* response = new EnqueueResponse;
+  auto response = std::make_shared<EnqueueResponse>();
 
-  const gtl::InlinedVector<TensorHandle*, 4>& inputs = inputs_;
-  const gtl::InlinedVector<TensorHandle*, 2>& retvals = retvals_;
+  const absl::InlinedVector<TensorHandle*, 4UL>& inputs = inputs_;
+  const absl::InlinedVector<TensorHandle*, 2UL>& retvals = retvals_;
   Device* device = device_;
 
   // Filled and used only when VLOG(3) is on.
-  string rpc_description;
+  std::string rpc_description;
   if (VLOG_IS_ON(3)) {
-    std::vector<string> ops;
+    std::vector<std::string> ops;
     ops.reserve(request_->queue_size());
     for (const QueueItem& item : request_->queue()) {
       if (item.has_operation()) {
@@ -49,6 +50,25 @@ void RemoteExecuteNode::RunAsync(StatusCallback done) {
   }
   VLOG(3) << "Issuing: " << rpc_description;
 
+  CancellationManager* cm = cancellation_manager_;
+  CancellationToken token = 0;
+  auto call_opts = std::make_shared<CallOptions>();
+  call_opts->SetTimeout(
+      eager_context_->session_options().config.operation_timeout_in_ms());
+  if (cm != nullptr) {
+    token = cm->get_cancellation_token();
+    const bool already_cancelled = !cm->RegisterCallback(
+        token, [call_opts, response, done]() { call_opts->StartCancel(); });
+    if (already_cancelled) {
+      absl::Status s = absl::CancelledError("RemoteExecuteNode::RunAsync");
+      for (size_t i = 0; i < retvals.size(); ++i) {
+        retvals[i]->PoisonRemote(s, device, context_view_id_);
+      }
+      done(s);
+      return;
+    }
+  }
+
   for (auto handle : inputs_) {
     handle->Ref();
   }
@@ -57,9 +77,14 @@ void RemoteExecuteNode::RunAsync(StatusCallback done) {
   }
 
   eager_client_->StreamingEnqueueAsync(
-      request_.get(), response,
-      [inputs, retvals, response, device, rpc_description,
-       done](const Status& status) {
+      eager_context_->Executor().StreamingEnqueue(), call_opts.get(),
+      request_.get(), response.get(),
+      [inputs, retvals, call_opts, response, device,
+       context_view_id = context_view_id_, rpc_description, cm, token,
+       done](const absl::Status& status) {
+        if (cm != nullptr) {
+          cm->TryDeregisterCallback(token);
+        }
         for (auto handle : inputs) {
           handle->Unref();
         }
@@ -71,22 +96,29 @@ void RemoteExecuteNode::RunAsync(StatusCallback done) {
         }
         for (size_t i = 0; i < retvals.size(); ++i) {
           if (status.ok()) {
-            Status s = retvals[i]->SetRemoteShape(
-                response->queue_response(0).shape(i), device);
+            const std::string output_device =
+                response->queue_response(0).device().empty()
+                    ? ""
+                    : response->queue_response(0).device(i);
+            absl::Status s = retvals[i]->SetRemoteShapeAndDevice(
+                response->queue_response(0).shape(i), device, context_view_id,
+                output_device);
+
             if (!s.ok()) {
               LOG(ERROR) << "Ignoring an error encountered when setting "
                             "remote shape of tensor handle: "
-                         << retvals[i] << " with status: " << status.ToString()
+                         << retvals[i]
+                         << " with execute status: " << status.ToString()
+                         << " and SetRemoteShape status: " << s.ToString()
                          << "\nThis should never happen. "
                             "Please file an issue with the TensorFlow Team.";
             }
           } else {
-            retvals[i]->Poison(status);
+            retvals[i]->PoisonRemote(status, device, context_view_id);
           }
           retvals[i]->Unref();
         }
         done(status);
-        delete response;
       });
 }
 

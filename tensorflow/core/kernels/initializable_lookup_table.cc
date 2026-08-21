@@ -14,16 +14,18 @@ limitations under the License.
 ==============================================================================*/
 
 #include "tensorflow/core/kernels/initializable_lookup_table.h"
+
+#include "tensorflow/core/graph/graph_def_builder.h"
 #include "tensorflow/core/lib/core/errors.h"
 
 namespace tensorflow {
 namespace lookup {
 
-Status InitializableLookupTable::Find(OpKernelContext* ctx, const Tensor& keys,
-                                      Tensor* values,
-                                      const Tensor& default_value) {
+absl::Status InitializableLookupTable::Find(OpKernelContext* ctx,
+                                            const Tensor& keys, Tensor* values,
+                                            const Tensor& default_value) {
   if (!is_initialized()) {
-    return errors::FailedPrecondition("Table not initialized.");
+    return absl::FailedPreconditionError("Table not initialized.");
   }
   // Do not let the use migrate before the check;  table is used without
   // a lock by the readers.
@@ -31,14 +33,40 @@ Status InitializableLookupTable::Find(OpKernelContext* ctx, const Tensor& keys,
   return DoFind(keys, values, default_value);
 }
 
-Status InitializableLookupTable::ImportValues(OpKernelContext* ctx,
-                                              const Tensor& keys,
-                                              const Tensor& values) {
+absl::Status InitializableLookupTable::ImportValues(OpKernelContext* ctx,
+                                                    const Tensor& keys,
+                                                    const Tensor& values) {
   lookup::KeyValueTensorIterator iter(&keys, &values);
-  return Initialize(iter);
+  auto serializer = std::make_unique<InitializerSerializer>(
+      [keys, values](GraphDefBuilder* builder, Node* table, Node** out) {
+        Node* keys_node =
+            ops::SourceOp("Const", builder->opts()
+                                       .WithAttr("dtype", keys.dtype())
+                                       .WithAttr("value", keys));
+        Node* values_node =
+            ops::SourceOp("Const", builder->opts()
+                                       .WithAttr("dtype", values.dtype())
+                                       .WithAttr("value", values));
+        Node* import_table =
+            ops::TernaryOp("LookupTableImportV2", table, keys_node, values_node,
+                           builder->opts()
+                               .WithAttr("Tin", keys.dtype())
+                               .WithAttr("Tout", values.dtype()));
+        *out = ops::UnaryOp("Identity", table,
+                            builder->opts().WithControlInput(import_table));
+        return absl::OkStatus();
+      });
+
+  return Initialize(iter, std::move(serializer));
 }
 
-Status InitializableLookupTable::Initialize(InitTableIterator& iter) {
+absl::Status InitializableLookupTable::Initialize(InitTableIterator& iter) {
+  return Initialize(iter, /*serializer=*/nullptr);
+}
+
+absl::Status InitializableLookupTable::Initialize(
+    InitTableIterator& iter,
+    std::unique_ptr<InitializerSerializer> serializer) {
   if (!iter.Valid()) {
     return iter.status();
   }
@@ -52,11 +80,11 @@ Status InitializableLookupTable::Initialize(InitTableIterator& iter) {
     // If the table is already initialized, we make sure that the entries in the
     // table are the same that we want to initialize the table with.
     if (!result) {
-      return errors::FailedPrecondition(
+      return absl::FailedPreconditionError(
           "Table was already initialized with "
           "different data.");
     } else {
-      return Status::OK();
+      return absl::OkStatus();
     }
   }
   TF_RETURN_IF_ERROR(DoLazyPrepare([&iter]() { return iter.total_size(); }));
@@ -64,18 +92,19 @@ Status InitializableLookupTable::Initialize(InitTableIterator& iter) {
     TF_RETURN_IF_ERROR(DoInsert(iter.keys(), iter.values()));
     iter.Next();
   }
-  if (!errors::IsOutOfRange(iter.status())) {
+  if (!absl::IsOutOfRange(iter.status())) {
     return iter.status();
   }
 
+  initializer_serializer_ = std::move(serializer);
   is_initialized_.store(true, std::memory_order_release);
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status InitializableLookupTable::AreEntriesSame(const InitTableIterator& iter,
-                                                bool* result) {
-  *result = iter.total_size() == size();
-  return Status::OK();
+absl::Status InitializableLookupTable::AreEntriesSame(
+    const InitTableIterator& iter, bool* result) {
+  *result = static_cast<size_t>(iter.total_size()) == size();
+  return absl::OkStatus();
 }
 
 }  // namespace lookup

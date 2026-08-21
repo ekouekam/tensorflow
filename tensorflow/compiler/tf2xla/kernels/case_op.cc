@@ -15,19 +15,34 @@ limitations under the License.
 
 #include "tensorflow/compiler/tf2xla/kernels/case_op.h"
 
+#include <cstdint>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "absl/log/log.h"
+#include "absl/log/vlog_is_on.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "tensorflow/compiler/tf2xla/kernels/if_while_utils.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/side_effect_util.h"
 #include "tensorflow/compiler/tf2xla/xla_context.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "tensorflow/compiler/xla/client/xla_builder.h"
+#include "xla/hlo/builder/lib/constants.h"
+#include "xla/hlo/builder/lib/dynamic_shaped_ops.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "tensorflow/core/framework/attr_value.pb.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 
 namespace tensorflow {
 
 XlaCaseOp::XlaCaseOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
-  OP_REQUIRES_OK(ctx, ctx->GetAttr("branches", &branches_));
+  OP_REQUIRES_OK(ctx, ctx->GetAttr("branches", &unpruned_branches_));
   OP_REQUIRES_OK(ctx, ctx->GetAttr("Tin", &input_types_));
   OP_REQUIRES_OK(ctx, ctx->GetAttr("Tout", &output_types_));
   if (!ctx->GetAttr(kXlaTokenInputNodesAttrName, &token_input_nodes_).ok()) {
@@ -39,21 +54,55 @@ XlaCaseOp::XlaCaseOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
     OP_REQUIRES_OK(ctx, ctx->GetAttr(kPropagateCompileTimeConsts,
                                      &propagate_compile_time_consts_));
   }
+  if (!ctx->GetAttr(kXlaOriginalOutsideCompilationNodeName,
+                    &original_node_name_)
+           .ok())
+    original_node_name_ = name();
+}
+
+std::pair<std::vector<NameAttrList>, xla::XlaOp>
+XlaCaseOp::GetPrunedBranchesAndIndex(XlaOpKernelContext* ctx) {
+  xla::Literal branch_index_literal;
+  bool branch_index_is_constant =
+      ctx->ConstantInput(0, &branch_index_literal).ok();
+
+  if (!branch_index_is_constant) {
+    return {unpruned_branches_, ctx->Input(0)};
+  }
+
+  int32_t branch_index = branch_index_literal.Get<int32_t>({});
+  if (branch_index < 0 || branch_index >= unpruned_branches_.size()) {
+    branch_index = unpruned_branches_.size() - 1;
+  }
+
+  std::vector<NameAttrList> pruned_branch = {unpruned_branches_[branch_index]};
+  return {pruned_branch, xla::ZerosLike(ctx->Input(0))};
 }
 
 // TODO(b/35949885): There is duplication here with the handling of the
 // while_op/if_op. Refactor the common code out/rework.
 void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
-  xla::XlaBuilder* b = ctx->builder();
-  int num_branches = branches_.size();
-  OP_REQUIRES(ctx, num_branches >= 1,
-              errors::InvalidArgument("Must provide at least one case branch"));
+  OP_REQUIRES(
+      ctx, !unpruned_branches_.empty(),
+      absl::InvalidArgumentError("Must provide at least one case branch"));
   OP_REQUIRES(ctx, input_type(0) == DT_INT32,
-              errors::InvalidArgument(
+              absl::InvalidArgumentError(
                   "branch_index argument must be a int32 for XLA compilation"));
   OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(ctx->InputShape(0)),
-              errors::InvalidArgument(
+              absl::InvalidArgumentError(
                   "branch_index argument must be scalar for XLA compilation"));
+
+  xla::XlaBuilder* b = ctx->builder();
+
+  // We opportunistically prune out branches if the branch index is a
+  // compile-time constant.  This is important in the context of the DeviceIndex
+  // ops (and other such ops that may come later) since we may have a Case with
+  // trivially unselected branches that cannot be compiled into HLO.
+  std::vector<NameAttrList> branches;
+  xla::XlaOp branch_index;
+  std::tie(branches, branch_index) = GetPrunedBranchesAndIndex(ctx);
+
+  int num_branches = branches.size();
 
   VLOG(1) << "Building Case: " << input_types_.size() << " inputs";
 
@@ -68,7 +117,8 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
       OP_REQUIRES_OK(ctx, ctx->GetResourceInput(i + 1, &resource));
       XlaCompiler::PopulateArgumentFromResource(*resource, &arg);
       OP_REQUIRES(ctx, arg.initialized,
-                  errors::Unimplemented("Uninitialized arguments: ", arg.name));
+                  absl::UnimplementedError(
+                      absl::StrCat("Uninitialized arguments: ", arg.name)));
       VLOG(2) << "Resource " << resource->name()
               << " type: " << DataTypeString(arg.type)
               << " shape: " << arg.HumanString()
@@ -82,7 +132,7 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
       // necessary for forwarding shapes of DT_VARIANTs, e.g. TensorLists.
       auto shape_or = ctx->builder()->GetShape(ctx->Input(i + 1));
       OP_REQUIRES_OK(ctx, shape_or.status());
-      arg.shape = shape_or.ValueOrDie();
+      arg.shape = shape_or.value();
       VLOG(2) << "Arg type: " << DataTypeString(arg.type)
               << " shape: " << arg.HumanString();
     }
@@ -94,7 +144,7 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     std::vector<const FunctionBody*> case_bodies(num_branches);
     for (int branch_idx = 0; branch_idx < num_branches; branch_idx++) {
       OP_REQUIRES_OK(ctx, FindMustBeConstNodes(
-                              ctx, branches_[branch_idx],
+                              ctx, branches[branch_idx],
                               &case_branch_must_be_const_nodes[branch_idx],
                               &case_bodies[branch_idx]));
     }
@@ -106,13 +156,6 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     auto arg_is_parameter = [&](int arg_idx) {
       if (arguments[arg_idx].kind != XlaCompiler::Argument::kParameter) {
         return false;
-      }
-      for (int branch_idx = 0; branch_idx < num_branches; branch_idx++) {
-        if (!case_branch_must_be_const_nodes
-                [branch_idx]
-                [case_bodies[branch_idx]->arg_nodes[arg_idx]->id()]) {
-          return false;
-        }
       }
       return true;
     };
@@ -130,17 +173,19 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
   XlaCompiler* compiler = ctx->compiler();
 
   std::vector<XlaCompiler::CompilationResult> branch_results(num_branches);
-  std::vector<XlaCompiler::CompilationResult*> branch_results_p(num_branches);
   for (int j = 0; j < num_branches; ++j) {
     OP_REQUIRES_OK(ctx,
-                   compiler->CompileFunction(options, branches_[j], arguments,
+                   compiler->CompileFunction(options, branches[j], arguments,
                                              &branch_results[j]));
-    branch_results_p[j] = &branch_results[j];
+    OP_REQUIRES_OK(
+        ctx,
+        ctx->xla_context()->RecordCollectiveInfoFromNestedCompilationResult(
+            branch_results[j]));
   }
 
   bool has_tensor_array_gradients = false;
-  for (XlaCompiler::CompilationResult* result : branch_results_p) {
-    for (const XlaCompiler::ResourceUpdate& update : result->resource_updates) {
+  for (XlaCompiler::CompilationResult& result : branch_results) {
+    for (const XlaCompiler::ResourceUpdate& update : result.resource_updates) {
       XlaResource* resource;
       OP_REQUIRES_OK(ctx,
                      ctx->GetResourceInput(update.input_index + 1, &resource));
@@ -148,7 +193,8 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
 
       // Add any TensorArray gradients touched by the then/else computation to
       // the enclosing graph.
-      for (const string& grad_source : update.tensor_array_gradients_accessed) {
+      for (const std::string& grad_source :
+           update.tensor_array_gradients_accessed) {
         VLOG(5) << "TensorArray " << resource->name() << " accessed gradient "
                 << grad_source;
         XlaResource* gradient;
@@ -171,7 +217,7 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     for (int j = 0; j < num_branches; ++j) {
       branch_results[j] = {};
       OP_REQUIRES_OK(ctx,
-                     compiler->CompileFunction(options, branches_[j], arguments,
+                     compiler->CompileFunction(options, branches[j], arguments,
                                                &branch_results[j]));
     }
   }
@@ -181,31 +227,20 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
   for (int j = 0; j < num_branches; ++j) {
     // Check that all branches have identical input shapes.
     OP_REQUIRES(ctx, branch_results[j].xla_input_shapes.size() == 1,
-                errors::FailedPrecondition("Expected one input shape"));
+                absl::FailedPreconditionError("Expected one input shape"));
     xla::Shape branch_input_shape = branch_results[j].xla_input_shapes[0];
     if (j == 0) {
       branch0_input_shape = branch_input_shape;
     }
     OP_REQUIRES(ctx, branch_input_shape.IsTuple(),
-                errors::FailedPrecondition("Expected tuple shape"));
+                absl::FailedPreconditionError("Expected tuple shape"));
     OP_REQUIRES(
         ctx,
         xla::ShapeUtil::Compatible(branch0_input_shape, branch_input_shape),
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(absl::StrCat(
             "Input shapes of 0 and ", j, " branches do not match: ",
             xla::ShapeUtil::HumanString(branch0_input_shape), " vs. ",
-            xla::ShapeUtil::HumanString(branch_input_shape)));
-
-    // Check that all branches have identical output shapes.
-    OP_REQUIRES(
-        ctx,
-        xla::ShapeUtil::Compatible(branch_results[0].xla_output_shape,
-                                   branch_results[j].xla_output_shape),
-        errors::InvalidArgument(
-            "Output shapes of 0 and ", j, " branches do not match: ",
-            xla::ShapeUtil::HumanString(branch_results[0].xla_output_shape),
-            " vs. ",
-            xla::ShapeUtil::HumanString(branch_results[j].xla_output_shape)));
+            xla::ShapeUtil::HumanString(branch_input_shape))));
 
     if (j == 0) {
       VLOG(2) << "Input shape: "
@@ -222,13 +257,13 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
           branch_results[0].outputs[output_index].is_tensor_list;
       bool is_tensor_list_in_branch_j =
           branch_results[j].outputs[output_index].is_tensor_list;
-      OP_REQUIRES(
-          ctx, is_tensor_list_in_branch_0 == is_tensor_list_in_branch_j,
-          errors::FailedPrecondition("Output #", output_index, " is ",
-                                     (is_tensor_list_in_branch_0 ? "" : "not"),
-                                     " a TensorList in branch 0, but is ",
-                                     (is_tensor_list_in_branch_j ? "" : "not"),
-                                     " a TensorList in branch ", j));
+      OP_REQUIRES(ctx, is_tensor_list_in_branch_0 == is_tensor_list_in_branch_j,
+                  absl::FailedPreconditionError(
+                      absl::StrCat("Output #", output_index, " is ",
+                                   is_tensor_list_in_branch_0 ? "" : "not",
+                                   " a TensorList in branch 0, but is ",
+                                   is_tensor_list_in_branch_j ? "" : "not",
+                                   " a TensorList in branch ", j)));
     }
 
     // We set return_updated_values_for_all_resources=true and we pass the same
@@ -236,8 +271,8 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     OP_REQUIRES(ctx,
                 branch_results[0].resource_updates.size() ==
                     branch_results[j].resource_updates.size(),
-                errors::FailedPrecondition(
-                    "Different number of resources in 0 and ", j, " branch"));
+                absl::FailedPreconditionError(absl::StrCat(
+                    "Different number of resources in 0 and ", j, " branch")));
     for (int i = 0; i < branch_results[0].resource_updates.size(); ++i) {
       const auto& lhs = branch_results[0].resource_updates[i];
       const auto& rhs = branch_results[j].resource_updates[i];
@@ -246,8 +281,9 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
                    lhs.tensor_array_gradients_accessed ==
                        rhs.tensor_array_gradients_accessed;
       OP_REQUIRES(ctx, equal,
-                  errors::FailedPrecondition("Mismatch in resource of 0 and ",
-                                             j, " branch for resource ", i));
+                  absl::FailedPreconditionError(
+                      absl::StrCat("Mismatch in resource of 0 and ", j,
+                                   " branch for resource ", i)));
     }
     result_computations[j] = branch_results[j].computation.get();
   }
@@ -260,10 +296,11 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     if (has_token_input_output_ && i == num_inputs - 1) {
       // Set token input for this "case" op.
       std::vector<xla::XlaOp> token_inputs;
-      for (const string& node_name : token_input_nodes_) {
+      token_inputs.reserve(token_input_nodes_.size());
+      for (const std::string& node_name : token_input_nodes_) {
         auto token_or = compiler->GetNodeToken(node_name);
         OP_REQUIRES_OK(ctx, token_or.status());
-        token_inputs.push_back(token_or.ValueOrDie());
+        token_inputs.push_back(token_or.value());
       }
       inputs[i] = xla::AfterAll(b, token_inputs);
     } else if (ctx->input_type(input_num) == DT_RESOURCE) {
@@ -275,10 +312,9 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
     }
   }
   auto input_tuple = xla::Tuple(b, inputs);
-
-  xla::XlaOp outputs =
-      xla::Conditional(ctx->Input(0), absl::MakeSpan(result_computations),
-                       std::vector<xla::XlaOp>(num_branches, input_tuple));
+  xla::XlaOp outputs = xla::DynamicConditional(
+      ctx->builder(), branch_index, absl::MakeSpan(result_computations),
+      std::vector<xla::XlaOp>(num_branches, input_tuple));
   // Sets non-variable outputs.
   for (int i = 0; i < output_types_.size(); ++i) {
     xla::XlaOp output_handle = xla::GetTupleElement(outputs, i);
@@ -287,7 +323,7 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
       auto shape_or = b->GetShape(output_handle);
       if (shape_or.ok()) {
         LOG(INFO) << "Shape for output " << i << ": "
-                  << xla::ShapeUtil::HumanString(shape_or.ValueOrDie());
+                  << xla::ShapeUtil::HumanString(shape_or.value());
       } else {
         LOG(INFO) << "Shape unknown for output " << i;
       }
@@ -309,11 +345,12 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
         xla::GetTupleElement(outputs, output_types_.size() + num_resource_args);
     auto shape_or = b->GetShape(token_output);
     OP_REQUIRES_OK(ctx, shape_or.status());
-    OP_REQUIRES(ctx, shape_or.ValueOrDie().IsToken(),
-                errors::FailedPrecondition(
+    OP_REQUIRES(ctx, shape_or.value().IsToken(),
+                absl::FailedPreconditionError(absl::StrCat(
                     "Token output is not token type: ",
-                    xla::ShapeUtil::HumanString(shape_or.ValueOrDie())));
-    OP_REQUIRES_OK(ctx, compiler->SetNodeToken(name(), token_output));
+                    xla::ShapeUtil::HumanString(shape_or.value()))));
+    OP_REQUIRES_OK(ctx,
+                   compiler->SetNodeToken(original_node_name_, token_output));
   }
 
   // Updates the values of any resource variables modified by the conditional
@@ -342,6 +379,8 @@ void XlaCaseOp::Compile(XlaOpKernelContext* ctx) {
 }
 
 REGISTER_XLA_OP(Name("Case").AllowResourceTypes().AllowVariantTypes(),
+                XlaCaseOp);
+REGISTER_XLA_OP(Name("StatelessCase").AllowResourceTypes().AllowVariantTypes(),
                 XlaCaseOp);
 
 }  // namespace tensorflow

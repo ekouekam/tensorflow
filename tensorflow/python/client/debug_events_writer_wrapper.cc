@@ -13,9 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "absl/strings/string_view.h"
-#include "include/pybind11/pybind11.h"
-#include "include/pybind11/pytypes.h"
+#include <cstdint>
+#include <string>
+
+#include "absl/strings/str_format.h"
+#include "pybind11/pybind11.h"  // from @pybind11
+#include "pybind11/pytypes.h"  // from @pybind11
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
 #include "tensorflow/core/util/debug_events_writer.h"
@@ -29,11 +32,12 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   using namespace tensorflow::tfdbg;  // NOLINT(build/namespaces)
 
   m.def("Init",
-        [](const std::string& dump_root, const int64 circular_buffer_size) {
+        [](const std::string& dump_root, const std::string& tfdbg_run_id,
+           const int64_t circular_buffer_size) {
           DebugEventsWriter* writer = DebugEventsWriter::GetDebugEventsWriter(
-              dump_root, circular_buffer_size);
+              dump_root, tfdbg_run_id, circular_buffer_size);
           if (!writer->Init().ok()) {
-            throw py::value_error(tensorflow::strings::Printf(
+            throw py::value_error(absl::StrFormat(
                 "Failed to initialize debug events writer at: %s",
                 dump_root.c_str()));
           }
@@ -41,8 +45,9 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteSourceFile",
         [](const std::string& dump_root, const py::object obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedNonExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::SOURCE_FILES);
@@ -50,8 +55,9 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteStackFrameWithId",
         [](const std::string& dump_root, const py::object& obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedNonExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::STACK_FRAMES);
@@ -59,8 +65,9 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteGraphOpCreation",
         [](const std::string& dump_root, const py::object& obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedNonExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::GRAPHS);
@@ -68,8 +75,9 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteDebuggedGraph",
         [](const std::string& dump_root, const py::object& obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedNonExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::GRAPHS);
@@ -77,8 +85,9 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteExecution",
         [](const std::string& dump_root, const py::object& obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::EXECUTION);
@@ -86,31 +95,32 @@ PYBIND11_MODULE(_pywrap_debug_events_writer, m) {
   m.def("WriteGraphExecutionTrace",
         [](const std::string& dump_root, const py::object& obj) {
           CheckProtoType(obj, "tensorflow.DebugEvent");
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
+          DebugEventsWriter* writer = nullptr;
+          TF_CHECK_OK(
+              DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
           writer->WriteSerializedExecutionDebugEvent(
               obj.attr("SerializeToString")().cast<std::string>(),
               tfdbg::DebugEventFileType::GRAPH_EXECUTION_TRACES);
         });
-  m.def("RegisterDeviceAndGetId",
-        [](const std::string& dump_root, const std::string& device_name) {
-          DebugEventsWriter* writer =
-              DebugEventsWriter::GetDebugEventsWriter(dump_root);
-          return writer->RegisterDeviceAndGetId(device_name);
-        });
+  m.def("RegisterDeviceAndGetId", [](const std::string& dump_root,
+                                     const std::string& device_name) {
+    DebugEventsWriter* writer = nullptr;
+    TF_CHECK_OK(DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
+    return writer->RegisterDeviceAndGetId(device_name);
+  });
   m.def("FlushNonExecutionFiles", [](const std::string& dump_root) {
-    DebugEventsWriter* writer =
-        DebugEventsWriter::GetDebugEventsWriter(dump_root);
-    writer->FlushNonExecutionFiles();
+    DebugEventsWriter* writer = nullptr;
+    TF_CHECK_OK(DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
+    (void)writer->FlushNonExecutionFiles();
   });
   m.def("FlushExecutionFiles", [](const std::string& dump_root) {
-    DebugEventsWriter* writer =
-        DebugEventsWriter::GetDebugEventsWriter(dump_root);
-    writer->FlushExecutionFiles();
+    DebugEventsWriter* writer = nullptr;
+    TF_CHECK_OK(DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
+    (void)writer->FlushExecutionFiles();
   });
   m.def("Close", [](const std::string& dump_root) {
-    DebugEventsWriter* writer =
-        DebugEventsWriter::GetDebugEventsWriter(dump_root);
-    writer->Close();
+    DebugEventsWriter* writer = nullptr;
+    TF_CHECK_OK(DebugEventsWriter::LookUpDebugEventsWriter(dump_root, &writer));
+    (void)writer->Close();
   });
 };

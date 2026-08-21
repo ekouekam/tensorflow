@@ -13,14 +13,19 @@
 # limitations under the License.
 # ==============================================================================
 
+load("@com_google_protobuf//bazel:java_proto_library.bzl", "java_proto_library")
+load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@rules_python//python:proto.bzl", "py_proto_library")
 load(
     "//tensorflow/core/platform:build_config.bzl",
-    "tf_proto_library_py",
+    "tf_proto_library",
 )
+# copybara:uncomment load("//tools/build_defs/proto/cpp:cc_proto_library.bzl", "cc_proto_library")
 
 package(
+    # copybara:uncomment default_applicable_licenses = ["//tensorflow:LICENSE"],
     default_visibility = ["//visibility:public"],
-    licenses = ["notice"],  # Apache 2.0
+    licenses = ["notice"],
 )
 
 proto_library(
@@ -37,15 +42,19 @@ cc_proto_library(
     deps = ["evaluation_stages_proto"],
 )
 
-java_proto_library(
-    name = "evaluation_stages_java_proto",
-    deps = ["evaluation_stages_proto"],
-)
-
-tf_proto_library_py(
+tf_proto_library(
     name = "evaluation_stages",  # bzl adds _py
     srcs = [
         "evaluation_stages.proto",
+    ],
+    protodeps = [":preprocessing_steps"],
+    visibility = ["//visibility:public"],
+)
+
+tf_proto_library(
+    name = "preprocessing_steps",
+    srcs = [
+        "preprocessing_steps.proto",
     ],
     visibility = ["//visibility:public"],
 )
@@ -82,7 +91,10 @@ cc_proto_library(
     deps = ["preprocessing_steps_proto"],
 )
 
-java_proto_library(
-    name = "preprocessing_steps_java_proto",
-    deps = ["preprocessing_steps_proto"],
-)
+# copybara:uncomment_begin(google-only)
+# py_proto_library(
+#     name = "evaluation_stages_py_pb2",
+#     visibility = ["//visibility:public"],
+#     deps = [":evaluation_stages_proto"],
+# )
+# copybara:uncomment_end

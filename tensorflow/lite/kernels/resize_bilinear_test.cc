@@ -12,11 +12,17 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include "tensorflow/lite/kernels/internal/optimized/resize_bilinear.h"
+
+#include <stdint.h>
+
+#include <initializer_list>
+#include <vector>
+
 #include <gtest/gtest.h>
-#include "tensorflow/lite/interpreter.h"
-#include "tensorflow/lite/kernels/register.h"
+#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/model.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
 namespace {
@@ -25,8 +31,8 @@ using ::testing::ElementsAreArray;
 using uint8 = std::uint8_t;
 
 enum class TestType {
-  CONST = 0,
-  DYNAMIC = 1,
+  kConst = 0,
+  kDynamic = 1,
 };
 
 class ResizeBilinearOpModel : public SingleOpModel {
@@ -35,7 +41,7 @@ class ResizeBilinearOpModel : public SingleOpModel {
                                  std::initializer_list<int> size_data,
                                  TestType test_type,
                                  bool half_pixel_centers = false) {
-    bool const_size = (test_type == TestType::CONST);
+    bool const_size = (test_type == TestType::kConst);
 
     input_ = AddInput(input);
     if (const_size) {
@@ -79,7 +85,7 @@ TEST_P(ResizeBilinearOpTest, HorizontalResize) {
   ResizeBilinearOpModel m({TensorType_FLOAT32, {1, 1, 2, 1}}, {1, 3},
                           GetParam());
   m.SetInput<float>({3, 6});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 5, 6})));
 }
@@ -87,7 +93,7 @@ TEST_P(ResizeBilinearOpTest, HorizontalResize) {
 TEST_P(ResizeBilinearOpTest, HorizontalResizeUInt8) {
   ResizeBilinearOpModel m({TensorType_UINT8, {1, 1, 2, 1}}, {1, 3}, GetParam());
   m.SetInput<uint8>({3, 6});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(),
               ElementsAreArray(ArrayFloatNear({3, 5, 6})));
 }
@@ -95,8 +101,19 @@ TEST_P(ResizeBilinearOpTest, HorizontalResizeUInt8) {
 TEST_P(ResizeBilinearOpTest, HorizontalResizeInt8) {
   ResizeBilinearOpModel m({TensorType_INT8, {1, 1, 2, 1}}, {1, 3}, GetParam());
   m.SetInput<int8_t>({3, 6});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<int8_t>(),
+              ElementsAreArray(ArrayFloatNear({3, 5, 6})));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<int16_t>({3, 6});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(),
               ElementsAreArray(ArrayFloatNear({3, 5, 6})));
 }
 
@@ -104,7 +121,7 @@ TEST_P(ResizeBilinearOpTest, VerticalResize) {
   ResizeBilinearOpModel m({TensorType_FLOAT32, {1, 2, 1, 1}}, {3, 1},
                           GetParam());
   m.SetInput<float>({3, 9});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<float>(),
               ElementsAreArray(ArrayFloatNear({3, 7, 9})));
 }
@@ -112,7 +129,7 @@ TEST_P(ResizeBilinearOpTest, VerticalResize) {
 TEST_P(ResizeBilinearOpTest, VerticalResizeUInt8) {
   ResizeBilinearOpModel m({TensorType_UINT8, {1, 2, 1, 1}}, {3, 1}, GetParam());
   m.SetInput<uint8>({3, 9});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(),
               ElementsAreArray(ArrayFloatNear({3, 7, 9})));
 }
@@ -120,8 +137,19 @@ TEST_P(ResizeBilinearOpTest, VerticalResizeUInt8) {
 TEST_P(ResizeBilinearOpTest, VerticalResizeInt8) {
   ResizeBilinearOpModel m({TensorType_INT8, {1, 2, 1, 1}}, {3, 1}, GetParam());
   m.SetInput<int8_t>({3, 9});
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<int8_t>(),
+              ElementsAreArray(ArrayFloatNear({3, 7, 9})));
+}
+
+TEST_P(ResizeBilinearOpTest, VerticalResizeInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 2, 1, 1}}, {3, 1}, GetParam());
+  m.SetInput<int16_t>({3, 9});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(),
               ElementsAreArray(ArrayFloatNear({3, 7, 9})));
 }
 
@@ -132,7 +160,7 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResize) {
       3, 6,  //
       9, 12  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
                                         3, 5, 6,    //
                                         7, 9, 10,   //
@@ -146,7 +174,7 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeUInt8) {
       3, 6,  //
       9, 12  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(), ElementsAreArray(ArrayFloatNear({
                                         3, 5, 6,    //
                                         7, 9, 10,   //
@@ -160,12 +188,29 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeInt8) {
       3, 6,  //
       9, 12  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray(ArrayFloatNear({
                                          3, 5, 6,    //
                                          7, 9, 10,   //
                                          9, 11, 12,  //
                                      })));
+}
+
+TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 2, 2, 1}}, {3, 3}, GetParam());
+  m.SetInput<int16_t>({
+      3, 6,  //
+      9, 12  //
+  });
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(), ElementsAreArray(ArrayFloatNear({
+                                          3, 5, 6,    //
+                                          7, 9, 10,   //
+                                          9, 11, 12,  //
+                                      })));
 }
 
 TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatches) {
@@ -177,7 +222,7 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatches) {
       4, 10,  //
       10, 16  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
                                         3, 5, 6,     //
                                         7, 9, 10,    //
@@ -190,10 +235,6 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatches) {
 
 TEST_P(ResizeBilinearOpTest,
        TwoDimensionalResizeWithTwoBatches_HalfPixelCenters) {
-  // TODO(b/147696142): Update when NNAPI delegate can support TF2 behavior.
-  if (SingleOpModel::GetForceUseNnapi()) {
-    return;
-  }
   ResizeBilinearOpModel m({TensorType_FLOAT32, {2, 2, 2, 1}}, {3, 3},
                           GetParam(), /**half_pixel_centers**/ true);
   m.SetInput<float>({
@@ -202,7 +243,7 @@ TEST_P(ResizeBilinearOpTest,
       1, 2,  //
       3, 4   //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   // clang-format off
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
     1, 1.5, 2,  //
@@ -222,7 +263,7 @@ TEST_P(ResizeBilinearOpTest, ThreeDimensionalResize) {
       3, 4, 6, 10,    //
       9, 10, 12, 16,  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<float>(), ElementsAreArray(ArrayFloatNear({
                                         3, 4, 5, 8, 6, 10,      //
                                         7, 8, 9, 12, 10, 14,    //
@@ -238,7 +279,7 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesUInt8) {
       4, 10,  //
       12, 16  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(), ElementsAreArray(ArrayFloatNear(
                                         {
                                             3, 5, 6,     //
@@ -248,15 +289,11 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesUInt8) {
                                             9, 12, 14,   //
                                             12, 14, 16,  //
                                         },
-                                        /*max_abs_error=*/1)));
+                                        /*max_abs_err=*/1)));
 }
 
 TEST_P(ResizeBilinearOpTest,
        TwoDimensionalResizeWithTwoBatchesUInt8_HalfPixelCenters) {
-  // TODO(b/147696142): Update when NNAPI delegate can support TF2 behavior.
-  if (SingleOpModel::GetForceUseNnapi()) {
-    return;
-  }
   ResizeBilinearOpModel m({TensorType_UINT8, {2, 2, 2, 1}}, {3, 3}, GetParam(),
                           /**half_pixel_centers**/ true);
   m.SetInput<uint8>({
@@ -265,7 +302,7 @@ TEST_P(ResizeBilinearOpTest,
       4, 10,  //
       12, 16  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(), ElementsAreArray(ArrayFloatNear(
                                         {
                                             2, 4, 6,     //
@@ -275,7 +312,7 @@ TEST_P(ResizeBilinearOpTest,
                                             8, 10, 13,   //
                                             12, 14, 16,  //
                                         },
-                                        /*max_abs_error=*/1)));
+                                        /*max_abs_err=*/1)));
 }
 
 TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesInt8) {
@@ -286,7 +323,7 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesInt8) {
       4, 10,  //
       12, 16  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray(ArrayFloatNear(
                                          {
                                              3, 5, 6,     //
@@ -296,7 +333,31 @@ TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesInt8) {
                                              9, 12, 13,   //
                                              12, 14, 16,  //
                                          },
-                                         /*max_abs_error=*/1)));
+                                         /*max_abs_err=*/1)));
+}
+
+TEST_P(ResizeBilinearOpTest, TwoDimensionalResizeWithTwoBatchesInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {2, 2, 2, 1}}, {3, 3}, GetParam());
+  m.SetInput<int16_t>({
+      3, 6,   //
+      9, 12,  //
+      4, 10,  //
+      12, 16  //
+  });
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(), ElementsAreArray(ArrayFloatNear(
+                                          {
+                                              3, 5, 6,     //
+                                              7, 9, 10,    //
+                                              9, 11, 12,   //
+                                              4, 8, 10,    //
+                                              9, 12, 13,   //
+                                              12, 14, 16,  //
+                                          },
+                                          /*max_abs_err=*/1)));
 }
 
 TEST_P(ResizeBilinearOpTest, ThreeDimensionalResizeUInt8) {
@@ -305,14 +366,14 @@ TEST_P(ResizeBilinearOpTest, ThreeDimensionalResizeUInt8) {
       3, 4, 6, 10,     //
       10, 12, 14, 16,  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<uint8>(), ElementsAreArray(ArrayFloatNear(
                                         {
                                             3, 4, 5, 8, 6, 10,       //
                                             7, 9, 10, 12, 11, 14,    //
                                             10, 12, 12, 14, 14, 16,  //
                                         },
-                                        /*max_abs_error=*/1)));
+                                        /*max_abs_err=*/1)));
 }
 
 TEST_P(ResizeBilinearOpTest, ThreeDimensionalResizeInt8) {
@@ -321,18 +382,111 @@ TEST_P(ResizeBilinearOpTest, ThreeDimensionalResizeInt8) {
       3, 4, 6, 10,     //
       10, 12, 14, 16,  //
   });
-  m.Invoke();
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray(ArrayFloatNear(
                                          {
                                              3, 4, 5, 8, 6, 10,       //
                                              7, 9, 10, 12, 11, 13,    //
                                              10, 12, 12, 14, 14, 16,  //
                                          },
-                                         /*max_abs_error=*/1)));
+                                         /*max_abs_err=*/1)));
+}
+
+TEST_P(ResizeBilinearOpTest, ThreeDimensionalResizeInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 2, 2, 2}}, {3, 3}, GetParam());
+  m.SetInput<int16_t>({
+      3, 4, 6, 10,     //
+      10, 12, 14, 16,  //
+  });
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(), ElementsAreArray(ArrayFloatNear(
+                                          {
+                                              3, 4, 5, 8, 6, 10,       //
+                                              7, 9, 10, 12, 11, 13,    //
+                                              10, 12, 12, 14, 14, 16,  //
+                                          },
+                                          /*max_abs_err=*/1)));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeExtremeValuesUInt8) {
+  ResizeBilinearOpModel m({TensorType_UINT8, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<uint8_t>({253, 255});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<uint8>(),
+              ElementsAreArray(ArrayFloatNear({253, 254, 255})));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeExtremeValuesInt8) {
+  ResizeBilinearOpModel m({TensorType_INT8, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<int8_t>({125, 127});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int8_t>(),
+              ElementsAreArray(ArrayFloatNear({125, 126, 127})));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeExtremeValuesInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<int16_t>({32765, 32767});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear({32765, 32766, 32767})));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeExtremeNegativeValuesInt8) {
+  ResizeBilinearOpModel m({TensorType_INT8, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<int8_t>({-120, -128});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int8_t>(),
+              ElementsAreArray(ArrayFloatNear({-120, -125, -128})));
+}
+
+TEST_P(ResizeBilinearOpTest, HorizontalResizeExtremeNegativeValuesInt16) {
+  if (SingleOpModel::GetForceUseNnapi()) {
+    return;
+  }
+  ResizeBilinearOpModel m({TensorType_INT16, {1, 1, 2, 1}}, {1, 3}, GetParam());
+  m.SetInput<int16_t>({-32256, -32768});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+#if TFLITE_SINGLE_ROUNDING
+  EXPECT_THAT(m.GetOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear({-32256, -32597, -32768})));
+#else
+  EXPECT_THAT(m.GetOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear({-32256, -32598, -32768})));
+#endif  // TFLITE_SINGLE_ROUNDING
 }
 
 INSTANTIATE_TEST_SUITE_P(ResizeBilinearOpTest, ResizeBilinearOpTest,
-                         testing::Values(TestType::CONST, TestType::DYNAMIC));
+                         testing::Values(TestType::kConst, TestType::kDynamic));
+
+TEST(ResizeBilinearOpTest, ModelWithIncorrectSizeTensorShapeIsRejected) {
+#if GTEST_HAS_DEATH_TEST
+  class ResizeBilinearOpModelInvalidSize : public SingleOpModel {
+   public:
+    ResizeBilinearOpModelInvalidSize() {
+      input_ = AddInput({TensorType_FLOAT32, {1, 1, 2, 1}});
+      size_ = AddConstInput(TensorType_INT32, {3}, {1});
+      output_ = AddOutput(TensorType_FLOAT32);
+      SetBuiltinOp(BuiltinOperator_RESIZE_BILINEAR,
+                   BuiltinOptions_ResizeBilinearOptions,
+                   CreateResizeBilinearOptions(builder_, false, false).Union());
+      BuildInterpreter({GetShape(input_)});
+    }
+
+   private:
+    int input_;
+    int size_;
+    int output_;
+  };
+  EXPECT_DEATH(ResizeBilinearOpModelInvalidSize(), "Cannot allocate tensors");
+#endif
+}
 
 }  // namespace
 }  // namespace tflite

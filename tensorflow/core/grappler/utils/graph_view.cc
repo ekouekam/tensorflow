@@ -63,7 +63,7 @@ bool NodeView::HasFanout(const FaninView& fanout) const {
     return false;
   } else if (fanout.index() == Graph::kControlSlot) {
     return view->fanins_set_.contains({this->node(), Graph::kControlSlot});
-  } else if (fanout.index() >= view->regular_fanins_.size()) {
+  } else if (fanout.index() >= static_cast<int>(view->regular_fanins_.size())) {
     return false;
   }
   return view->regular_fanins_[fanout.index()].node_index_ == node_index_;
@@ -81,21 +81,21 @@ namespace {
 const char kGraphViewError[] = "GraphView::GraphView error: ";
 }  // namespace
 
-GraphView::GraphView(const GraphDef* graph, Status* status)
+GraphView::GraphView(const GraphDef* graph, absl::Status* status)
     : GraphViewInternal(graph) {
   const int num_nodes = graph->node_size();
   node_index_by_name_.reserve(num_nodes);
   nodes_.reserve(num_nodes);
   for (const NodeDef& node : graph->node()) {
     if (!AddUniqueNodeInternal(&node)) {
-      *status = errors::InvalidArgument(
+      *status = absl::InvalidArgumentError(absl::StrCat(
           kGraphViewError, "graph has multiple nodes with the name '",
-          node.name(), "'.");
+          node.name(), "'."));
       Reset();
       return;
     }
   }
-  Status s;
+  absl::Status s;
   for (NodeView& node_view : nodes_) {
     s = CheckAndAddFaninsInternal(&node_view);
     if (!s.ok()) {
@@ -104,7 +104,7 @@ GraphView::GraphView(const GraphDef* graph, Status* status)
       return;
     }
   }
-  *status = Status::OK();
+  *status = absl::OkStatus();
 }
 
 bool GraphView::AddUniqueNodeInternal(const NodeDef* node) {
@@ -117,28 +117,30 @@ bool GraphView::AddUniqueNodeInternal(const NodeDef* node) {
   return false;
 }
 
-Status GraphView::CheckAndAddFaninsInternal(NodeView* node_view) {
+absl::Status GraphView::CheckAndAddFaninsInternal(NodeView* node_view) {
   bool has_observed_control = false;
   const NodeDef* node = node_view->node();
-  const string& node_name = node->name();
+  const std::string& node_name = node->name();
   const int node_index = node_view->node_index_;
   node_view->fanins_set_.reserve(node->input_size());
-  for (const string& input : node->input()) {
+  for (const std::string& input : node->input()) {
     TensorId fanin_id = ParseTensorName(input);
     if (fanin_id.node() == node_name) {
-      return errors::InvalidArgument(kGraphViewError, "node '", node_name,
-                                     "' has self cycle fanin '", input, "'.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kGraphViewError, "node '", node_name,
+                       "' has self cycle fanin '", input, "'."));
     }
     bool is_control = IsTensorIdControl(fanin_id);
     if (!is_control && has_observed_control) {
-      return errors::InvalidArgument(kGraphViewError, "node '", node_name,
-                                     "' has regular fanin '", input,
-                                     "' after controlling fanins.");
+      return absl::InvalidArgumentError(absl::StrCat(
+          kGraphViewError, "node '", node_name, "' has regular fanin '", input,
+          "' after controlling fanins."));
     }
     auto it = node_index_by_name_.find(fanin_id.node());
     if (it == node_index_by_name_.end()) {
-      return errors::InvalidArgument(kGraphViewError, "node '", node_name,
-                                     "' has missing fanin '", input, "'.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kGraphViewError, "node '", node_name,
+                       "' has missing fanin '", input, "'."));
     }
     const int fanin_node_index = it->second;
     NodeView& fanin_node_view = nodes_[fanin_node_index];
@@ -152,8 +154,9 @@ Status GraphView::CheckAndAddFaninsInternal(NodeView* node_view) {
                                      Graph::kControlSlot);
       has_observed_control = true;
     } else {
-      if (fanin_node_view.regular_fanouts_by_port_.size() <
-          fanin_id.index() + 1) {
+      int fanin_node_view_regular_fanouts_by_port_size =
+          fanin_node_view.regular_fanouts_by_port_.size();
+      if (fanin_node_view_regular_fanouts_by_port_size < fanin_id.index() + 1) {
         fanin_node_view.regular_fanouts_by_port_.resize(fanin_id.index() + 1);
       }
       fanin_node_view.regular_fanouts_by_port_[fanin_id.index()].emplace_back(
@@ -164,7 +167,7 @@ Status GraphView::CheckAndAddFaninsInternal(NodeView* node_view) {
       node_view->fanins_set_.emplace(fanin_node_view.node(), fanin_id.index());
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 MutableFaninView::MutableFaninView(MutableNodeView* node_view, int index)
@@ -197,7 +200,7 @@ bool MutableNodeView::HasFanout(const MutableFaninView& fanout) const {
     return false;
   } else if (fanout.index() == Graph::kControlSlot) {
     return view->fanins_count_.contains({this->node(), Graph::kControlSlot});
-  } else if (fanout.index() >= view->regular_fanins_.size()) {
+  } else if (fanout.index() >= static_cast<int>(view->regular_fanins_.size())) {
     return false;
   }
   return view->regular_fanins_[fanout.index()].node_index_ == node_index_;
@@ -221,19 +224,19 @@ bool IsTensorIdRegular(const TensorId& tensor_id) {
 
 Mutation::Mutation(MutableGraphView* graph_view) : graph_view_(graph_view) {}
 
-MutationNewNode Mutation::AddNode(NodeDef&& node, Status* status) {
+MutationNewNode Mutation::AddNode(NodeDef&& node, absl::Status* status) {
   bool has_observed_control = false;
-  const string& node_name = node.name();
+  const std::string& node_name = node.name();
   std::vector<SafeTensorId> regular_fanins;
-  absl::flat_hash_set<string> controlling_fanins;
+  absl::flat_hash_set<std::string> controlling_fanins;
   const int num_fanins = node.input_size();
   for (int i = 0; i < num_fanins; ++i) {
-    const string& input = node.input(i);
+    const std::string& input = node.input(i);
     TensorId fanin_id = ParseTensorName(input);
     if (fanin_id.node() == node_name) {
-      *status =
-          errors::InvalidArgument(kMutationAddNodeError, "node '", node_name,
-                                  "' has self cycle fanin '", input, "'.");
+      *status = absl::InvalidArgumentError(
+          absl::StrCat(kMutationAddNodeError, "node '", node_name,
+                       "' has self cycle fanin '", input, "'."));
       return MutationNewNode(this, mutation_counter_, internal::kMissingIndex);
     }
     bool is_control = IsTensorIdControl(fanin_id);
@@ -241,9 +244,9 @@ MutationNewNode Mutation::AddNode(NodeDef&& node, Status* status) {
       has_observed_control = true;
       controlling_fanins.emplace(fanin_id.node());
     } else if (has_observed_control) {
-      *status = errors::InvalidArgument(kMutationAddNodeError, "node '",
-                                        node_name, "' has regular fanin '",
-                                        input, "' after controlling fanins.");
+      *status = absl::InvalidArgumentError(absl::StrCat(
+          kMutationAddNodeError, "node '", node_name, "' has regular fanin '",
+          input, "' after controlling fanins."));
       return MutationNewNode(this, mutation_counter_, internal::kMissingIndex);
     } else {
       regular_fanins.emplace_back(fanin_id);
@@ -256,7 +259,7 @@ MutationNewNode Mutation::AddNode(NodeDef&& node, Status* status) {
   mutation_node.regular_fanins = std::move(regular_fanins);
   mutation_node.num_regular_fanins = mutation_node.regular_fanins.size();
   mutation_node.controlling_fanins = std::move(controlling_fanins);
-  *status = Status::OK();
+  *status = absl::OkStatus();
   return MutationNewNode(this, mutation_counter_, new_nodes_.size() - 1);
 }
 
@@ -279,7 +282,8 @@ void Mutation::AddMutation(
 void Mutation::RemoveNode(MutableNodeView* node) {
   auto& update_index = node->update_index_;
   if (update_index != internal::kMissingIndex) {
-    if (update_index < updated_nodes_.size() - 1) {
+    int updated_nodes_size = updated_nodes_.size();
+    if (update_index < updated_nodes_size - 1) {
       graph_view_->nodes_[updated_nodes_.back().node_index].update_index_ =
           update_index;
       std::swap(updated_nodes_[update_index], updated_nodes_.back());
@@ -431,7 +435,7 @@ void Mutation::Reset() {
   ResetInternal();
 }
 
-Status Mutation::Apply() { return graph_view_->ApplyMutationInternal(); }
+absl::Status Mutation::Apply() { return graph_view_->ApplyMutationInternal(); }
 
 namespace {
 const char kMutableGraphViewError[] =
@@ -459,22 +463,22 @@ inline void DecrementFaninCount(
 }
 }  // namespace
 
-MutableGraphView::MutableGraphView(GraphDef* graph, Status* status)
+MutableGraphView::MutableGraphView(GraphDef* graph, absl::Status* status)
     : GraphViewInternal(graph), mutation_(Mutation(this)) {
   const int num_nodes = graph->node_size();
   node_index_by_name_.reserve(num_nodes);
   nodes_.reserve(num_nodes);
   for (NodeDef& node : *graph->mutable_node()) {
     if (!AddUniqueNodeInternal(&node)) {
-      *status = errors::InvalidArgument(
+      *status = absl::InvalidArgumentError(absl::StrCat(
           kMutableGraphViewError, "graph has multiple nodes with the name '",
-          node.name(), "'.");
+          node.name(), "'."));
       Reset();
       return;
     }
   }
   std::vector<std::vector<TensorId>> fanins;
-  Status s = CheckFaninsInternal(&fanins);
+  absl::Status s = CheckFaninsInternal(&fanins);
   if (!s.ok()) {
     *status = s;
     Reset();
@@ -482,7 +486,7 @@ MutableGraphView::MutableGraphView(GraphDef* graph, Status* status)
   }
   AddFaninsInternal(&fanins);
   mutation_.ResetInternal();
-  *status = Status::OK();
+  *status = absl::OkStatus();
 }
 
 Mutation* MutableGraphView::GetMutationBuilder() { return &mutation_; }
@@ -497,33 +501,33 @@ bool MutableGraphView::AddUniqueNodeInternal(NodeDef* node) {
   return false;
 }
 
-Status MutableGraphView::CheckFaninsInternal(
+absl::Status MutableGraphView::CheckFaninsInternal(
     std::vector<std::vector<TensorId>>* fanins) {
   const int num_nodes = nodes_.size();
   fanins->reserve(num_nodes);
   for (int i = 0; i < num_nodes; ++i) {
     bool has_observed_control = false;
     const NodeDef* node = nodes_[i].node();
-    const string& node_name = node->name();
+    const std::string& node_name = node->name();
     std::vector<TensorId> node_fanins;
     node_fanins.reserve(node->input_size());
-    for (const string& input : node->input()) {
+    for (const std::string& input : node->input()) {
       TensorId fanin_id = ParseTensorName(input);
       if (fanin_id.node() == node_name) {
-        return errors::InvalidArgument(kMutableGraphViewError, "node '",
-                                       node_name, "' has self cycle fanin '",
-                                       input, "'.");
+        return absl::InvalidArgumentError(
+            absl::StrCat(kMutableGraphViewError, "node '", node_name,
+                         "' has self cycle fanin '", input, "'."));
       }
       bool is_control = IsTensorIdControl(fanin_id);
       if (!is_control && has_observed_control) {
-        return errors::InvalidArgument(kMutableGraphViewError, "node '",
-                                       node_name, "' has regular fanin '",
-                                       input, "' after controlling fanins.");
+        return absl::InvalidArgumentError(absl::StrCat(
+            kMutableGraphViewError, "node '", node_name,
+            "' has regular fanin '", input, "' after controlling fanins."));
       }
       if (!node_index_by_name_.contains(fanin_id.node())) {
-        return errors::InvalidArgument(kMutableGraphViewError, "node '",
-                                       node_name, "' has missing fanin '",
-                                       input, "'.");
+        return absl::InvalidArgumentError(
+            absl::StrCat(kMutableGraphViewError, "node '", node_name,
+                         "' has missing fanin '", input, "'."));
       }
       if (is_control) {
         has_observed_control = true;
@@ -532,7 +536,7 @@ Status MutableGraphView::CheckFaninsInternal(
     }
     fanins->push_back(std::move(node_fanins));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 void MutableGraphView::AddFaninsInternal(
@@ -574,7 +578,9 @@ void MutableGraphView::AddFaninsInternal(
           --last_pos;
         }
       } else {
-        if (fanin_node_view.regular_fanouts_by_port_.size() <
+        int fanin_node_view_regular_fanouts_by_port_size =
+            fanin_node_view.regular_fanouts_by_port_.size();
+        if (fanin_node_view_regular_fanouts_by_port_size <
             fanin_id.index() + 1) {
           fanin_node_view.regular_fanouts_by_port_.resize(fanin_id.index() + 1);
         }
@@ -599,7 +605,7 @@ void MutableGraphView::AddFaninsInternal(
   }
 }
 
-Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
+absl::Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
     absl::flat_hash_map<absl::string_view, int>* node_names,
     std::vector<RenamedOrOverwrittenNode>* renamed_nodes,
     std::vector<int>* inplace_nodes,
@@ -609,20 +615,20 @@ Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
   for (const auto& diff : mutation_.updated_nodes_) {
     if (diff.update_name) {
       const int index = diff.node_index;
-      const string& node_name = nodes_[index].GetName();
+      const std::string& node_name = nodes_[index].GetName();
       node_names->emplace(node_name, index);
     }
   }
 
   for (int node_index : mutation_.removed_nodes_) {
-    const string& node_name = nodes_[node_index].GetName();
+    const std::string& node_name = nodes_[node_index].GetName();
     node_names->emplace(node_name, node_index);
   }
 
   auto name_conflict = [](const absl::string_view node_name) {
-    return errors::InvalidArgument(kMutableGraphViewApplyError,
-                                   "multiple nodes with the name: '", node_name,
-                                   "' exists in Mutation.");
+    return absl::InvalidArgumentError(absl::StrCat(
+        kMutableGraphViewApplyError, "multiple nodes with the name: '",
+        node_name, "' exists in Mutation."));
   };
 
   // Partition updated nodes by if they will be renamed or not.
@@ -637,7 +643,7 @@ Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
       continue;
     }
     // Get name of updated node after potential mutation.
-    const string& node_name =
+    const std::string& node_name =
         diff.update_name ? diff.name : nodes_[diff.node_index].GetName();
     auto it = node_names->insert({node_name, internal::kNodeNamePresent});
     if (!it.second) {
@@ -666,7 +672,7 @@ Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
 
   // Get names of new nodes after potential mutation.
   for (const auto& new_node : mutation_.new_nodes_) {
-    const string& node_name = new_node.node.name();
+    const std::string& node_name = new_node.node.name();
     auto it = node_names->insert({node_name, internal::kNodeNamePresent});
     if (it.second) {
       continue;
@@ -682,17 +688,17 @@ Status MutableGraphView::GetNodeNamesAndPartitionUpdatedNodes(
     }
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status MutableGraphView::RemovedOrMissingNodeFanoutsWellFormed(
+absl::Status MutableGraphView::RemovedOrMissingNodeFanoutsWellFormed(
     const absl::flat_hash_map<absl::string_view, int>& node_names,
     const std::vector<RenamedOrOverwrittenNode>& renamed_nodes) {
   auto bad_fanout = [](absl::string_view fanout_node_name,
                        absl::string_view node_name) {
-    return errors::InvalidArgument(
-        kMutableGraphViewApplyError, "fanout '", fanout_node_name,
-        "' exist for missing node '", node_name, "'.");
+    return absl::InvalidArgumentError(
+        absl::StrCat(kMutableGraphViewApplyError, "fanout '", fanout_node_name,
+                     "' exist for missing node '", node_name, "'."));
   };
 
   // Lookup nodes to be overwritten.
@@ -760,10 +766,10 @@ Status MutableGraphView::RemovedOrMissingNodeFanoutsWellFormed(
     }
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status MutableGraphView::CheckNodeNamesAndFanins(
+absl::Status MutableGraphView::CheckNodeNamesAndFanins(
     const absl::flat_hash_map<absl::string_view, int>& node_names,
     const std::vector<RenamedOrOverwrittenNode>& renamed_nodes,
     const std::vector<int>& inplace_nodes) {
@@ -775,33 +781,34 @@ Status MutableGraphView::CheckNodeNamesAndFanins(
   for (auto& inplace_node : inplace_nodes) {
     auto& diff = mutation_.updated_nodes_[inplace_node];
     if (!internal::IsWellFormed(&diff, node_names)) {
-      return errors::InvalidArgument(
-          kMutableGraphViewApplyError, "inplace updated node '",
-          nodes_[diff.node_index].GetName(), "' is ill-formed.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kMutableGraphViewApplyError, "inplace updated node '",
+                       nodes_[diff.node_index].GetName(), "' is ill-formed."));
     }
   }
   for (auto& renamed_node : renamed_nodes) {
     auto& diff = mutation_.updated_nodes_[renamed_node.renamed_update_index_];
     if (!internal::IsWellFormed(&diff, node_names)) {
-      return errors::InvalidArgument(
+      return absl::InvalidArgumentError(absl::StrCat(
           kMutableGraphViewApplyError, "renamed updated node '", diff.name,
-          "' ('", nodes_[diff.node_index].GetName(), "') is ill-formed.");
+          "' ('", nodes_[diff.node_index].GetName(), "') is ill-formed."));
     }
   }
 
   // Check if new nodes and their fanins are valid.
   for (auto& new_node : mutation_.new_nodes_) {
     if (!internal::IsWellFormed(&new_node, node_names)) {
-      return errors::InvalidArgument(kMutableGraphViewApplyError, "new node '",
-                                     new_node.node.name(), "' is ill-formed.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kMutableGraphViewApplyError, "new node '",
+                       new_node.node.name(), "' is ill-formed."));
     }
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status MutableGraphView::CheckKernelRegisteredForNodes() {
-  Status s;
+absl::Status MutableGraphView::CheckKernelRegisteredForNodes() {
+  absl::Status s;
   for (auto& diff : mutation_.updated_nodes_) {
     if (internal::IsEmpty(&diff)) {
       continue;
@@ -817,7 +824,8 @@ Status MutableGraphView::CheckKernelRegisteredForNodes() {
       gtl::InsertOrUpdate(&(*diff.processed_attrs), attr_to_add.first,
                           attr_to_add.second);
     }
-    const string& device = diff.update_device ? diff.device : node->device();
+    const std::string& device =
+        diff.update_device ? diff.device : node->device();
     DeviceNameUtils::ParsedName name;
     if (device.empty() || !DeviceNameUtils::ParseFullName(device, &name) ||
         !name.has_type) {
@@ -829,7 +837,7 @@ Status MutableGraphView::CheckKernelRegisteredForNodes() {
                                   diff.update_op ? diff.op : node->op(), device,
                                   AttrSlice(&(*diff.processed_attrs)));
     if (!s.ok()) {
-      LOG(WARNING) << s.error_message();
+      LOG(WARNING) << s.message();
     }
   }
   for (const auto& new_node_holder : mutation_.new_nodes_) {
@@ -842,18 +850,20 @@ Status MutableGraphView::CheckKernelRegisteredForNodes() {
     }
     s = IsKernelRegisteredForNode(new_node_def);
     if (!s.ok()) {
-      LOG(WARNING) << s.error_message();
+      LOG(WARNING) << s.message();
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename T>
 void MutableGraphView::ReplaceNodeFanouts(MutableNodeView* node, T* fanouts) {
   node->num_regular_fanouts_ = fanouts->num_regular_fanouts_;
   node->regular_fanouts_by_port_ = std::move(fanouts->regular_fanouts_by_port_);
-  for (int i = 0; i < node->regular_fanouts_by_port_.size(); ++i) {
-    for (int j = 0; j < node->regular_fanouts_by_port_[i].size(); ++j) {
+  for (int i = 0, i_max = node->regular_fanouts_by_port_.size(); i < i_max;
+       ++i) {
+    for (int j = 0, j_max = node->regular_fanouts_by_port_[i].size(); j < j_max;
+         ++j) {
       auto& fanout = node->regular_fanouts_by_port_[i][j];
       auto* fanout_node_view = fanout.node_view();
       auto& fanout_fanin = fanout_node_view->regular_fanins_[fanout.index()];
@@ -868,7 +878,7 @@ void MutableGraphView::ReplaceNodeFanouts(MutableNodeView* node, T* fanouts) {
     }
   }
   node->controlled_fanouts_ = std::move(fanouts->controlled_fanouts_);
-  for (int i = 0; i < node->controlled_fanouts_.size(); ++i) {
+  for (int i = 0, i_max = node->controlled_fanouts_.size(); i < i_max; ++i) {
     auto& fanout = node->controlled_fanouts_[i];
     auto* fanout_node_view = fanout.node_view();
     auto& fanout_fanin =
@@ -886,7 +896,7 @@ void MutableGraphView::ReplaceNodeFanouts(MutableNodeView* node, T* fanouts) {
 
 void MutableGraphView::FixRenamedNodes(
     std::vector<RenamedOrOverwrittenNode>* renamed_nodes,
-    absl::flat_hash_map<string, NodeViewFanouts>* renamed_fanouts,
+    absl::flat_hash_map<std::string, NodeViewFanouts>* renamed_fanouts,
     std::vector<bool>* overwritten_name_removed_nodes) {
   // Extract all renamed node fanouts.
   renamed_fanouts->reserve(renamed_nodes->size());
@@ -938,7 +948,7 @@ void MutableGraphView::FixRenamedNodes(
 }
 
 void MutableGraphView::AddNewNodes(
-    absl::flat_hash_map<string, NodeViewFanouts>* renamed_fanouts,
+    absl::flat_hash_map<std::string, NodeViewFanouts>* renamed_fanouts,
     std::vector<int>* new_node_indices) {
   new_node_indices->reserve(mutation_.new_nodes_.size());
   for (auto& new_node : mutation_.new_nodes_) {
@@ -976,13 +986,13 @@ void MutableGraphView::AddNewNodes(
 }
 
 void MutableGraphView::FixRenamedFanouts(
-    const absl::flat_hash_map<string, NodeViewFanouts>& renamed_fanouts) {
+    const absl::flat_hash_map<std::string, NodeViewFanouts>& renamed_fanouts) {
   // Leftover fanouts in renamed_fanouts are due to nodes not existing anymore
   // or a node being renamed without another node taking its place. For these
   // leftover fanouts, mark their respective fanin fanout_index_ to
   // internal::kMissingIndex as an indicator so when it comes to updating or
   // removing fanins inplace, nodes with the same index don't get affected and
-  // other fanouts are accidently removed.
+  // other fanouts are accidentally removed.
   for (auto& renamed_fanout : renamed_fanouts) {
     for (auto& regular_fanouts :
          renamed_fanout.second.regular_fanouts_by_port_) {
@@ -1017,7 +1027,8 @@ inline void MutableGraphView::RemoveRegularFaninFanoutInternal(
                       {&graph_->node(fanin.node_index_), fanin.index()});
   auto* fanin_node_view = fanin.node_view();
   auto& fanouts = fanin_node_view->regular_fanouts_by_port_[fanin.index()];
-  if (fanin.fanout_index_ < fanouts.size() - 1) {
+  int fanouts_size = fanouts.size();
+  if (fanin.fanout_index_ < fanouts_size - 1) {
     // Swap fanout with last fanout in vector, and update it's associated fanin
     // index.
     MutableFaninView& last_fanout = fanouts.back();
@@ -1043,7 +1054,9 @@ inline void MutableGraphView::RemoveRegularFaninFanoutInternal(
       break;
     }
   }
-  if (last_fanout_index < fanin_node_view->regular_fanouts_by_port_.size()) {
+  int fanin_node_view_regular_fanouts_by_port_size =
+      fanin_node_view->regular_fanouts_by_port_.size();
+  if (last_fanout_index < fanin_node_view_regular_fanouts_by_port_size) {
     fanin_node_view->regular_fanouts_by_port_.resize(last_fanout_index);
   }
 }
@@ -1052,7 +1065,9 @@ inline void MutableGraphView::AddRegularFaninInternal(
     MutableNodeView* node_view, const SafeTensorId& fanin_id) {
   MutableNodeView* fanin_node_view = GetNode(fanin_id.node());
   // Resize fanouts to include new output port index.
-  if (fanin_node_view->regular_fanouts_by_port_.size() < fanin_id.index() + 1) {
+  int fanin_node_view_regular_fanouts_by_port_size =
+      fanin_node_view->regular_fanouts_by_port_.size();
+  if (fanin_node_view_regular_fanouts_by_port_size < fanin_id.index() + 1) {
     fanin_node_view->regular_fanouts_by_port_.resize(fanin_id.index() + 1);
   }
 
@@ -1078,7 +1093,9 @@ inline void MutableGraphView::UpdateRegularFaninInternal(
 
   MutableNodeView* fanin_node_view = GetNode(fanin_id.node());
   // Resize fanouts to include new output port index.
-  if (fanin_node_view->regular_fanouts_by_port_.size() < fanin_id.index() + 1) {
+  int fanin_node_view_regular_fanouts_by_port_size =
+      fanin_node_view->regular_fanouts_by_port_.size();
+  if (fanin_node_view_regular_fanouts_by_port_size < fanin_id.index() + 1) {
     fanin_node_view->regular_fanouts_by_port_.resize(fanin_id.index() + 1);
   }
 
@@ -1110,8 +1127,10 @@ inline void MutableGraphView::RemoveControllingFaninFanoutInternal(
     // controlled fanout in controlling fanin with controlled fanout to be
     // removed.
     auto* control_to_remove_view = control_to_remove.node_view();
+    int control_to_remove_view_controlled_fanouts_size =
+        control_to_remove_view->controlled_fanouts_.size();
     if (control_to_remove.fanout_index_ <
-        control_to_remove_view->controlled_fanouts_.size() - 1) {
+        control_to_remove_view_controlled_fanouts_size - 1) {
       auto& control_to_remove_view_last_control =
           control_to_remove_view->controlled_fanouts_.back();
       control_to_remove_view_last_control.node_view()
@@ -1137,7 +1156,9 @@ inline void MutableGraphView::RemoveControllingFaninInternal(
     RemoveControllingFaninFanoutInternal(node_view, control_index);
 
     // Swap last controlling fanin in node with controlling fanin to be removed.
-    if (control_index < node_view->controlling_fanins_.size() - 1) {
+    int node_view_controlling_fanins_size =
+        node_view->controlling_fanins_.size();
+    if (control_index < node_view_controlling_fanins_size - 1) {
       auto& last_control = node_view->controlling_fanins_.back();
       auto* last_control_view = last_control.node_view();
       last_control_view->controlled_fanouts_[last_control.fanout_index_]
@@ -1158,7 +1179,7 @@ inline void MutableGraphView::AddControllingFaninInternal(
     MutableNodeView* node_view, absl::string_view fanin_node_name) {
   NodeDef* node = node_view->node();
   // Add controlling fanin to NodeDef.
-  node->add_input(AsControlDependency(string(fanin_node_name)));
+  node->add_input(AsControlDependency(std::string(fanin_node_name)));
   MutableNodeView* fanin_node_view = GetNode(fanin_node_name);
   const int index = node_view->controlling_fanins_.size();
   fanin_node_view->controlled_fanouts_.emplace_back(
@@ -1266,7 +1287,7 @@ void MutableGraphView::SetNewNodesFanins(
       AddRegularFaninInternal(&new_node_view, fanin);
       new_node_def->add_input(SafeTensorIdToString(fanin));
     }
-    for (const string& control_to_add : new_node->controlling_fanins) {
+    for (const std::string& control_to_add : new_node->controlling_fanins) {
       AddControllingFaninInternal(&new_node_view, control_to_add);
     }
     ++new_node;
@@ -1406,14 +1427,14 @@ struct Edge {
 };
 }  // namespace
 
-Status MutableGraphView::SortTopologically(
+absl::Status MutableGraphView::SortTopologically(
     bool ignore_cycles,
     absl::Span<const TopologicalDependency> extra_dependencies) {
   if (!mutation_.updated_nodes_.empty() || !mutation_.new_nodes_.empty()) {
     // Cannot sort when there is an active mutation due to indices possibly
     // being changed or invalidated.
-    return errors::InvalidArgument(kMutableGraphViewSortTopologicallyError,
-                                   "active mutation exists.");
+    return absl::InvalidArgumentError(absl::StrCat(
+        kMutableGraphViewSortTopologicallyError, "active mutation exists."));
   }
 
   const int num_nodes = nodes_.size();
@@ -1425,8 +1446,9 @@ Status MutableGraphView::SortTopologically(
         extra_dependency.from_ == extra_dependency.to_ ||
         extra_dependency.from_ < 0 || extra_dependency.from_ >= num_nodes ||
         extra_dependency.to_ < 0 || extra_dependency.to_ >= num_nodes) {
-      return errors::InvalidArgument(kMutableGraphViewSortTopologicallyError,
-                                     "invalid extra dependencies.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kMutableGraphViewSortTopologicallyError,
+                       "invalid extra dependencies."));
     }
     extra_dependencies_by_parent[extra_dependency.from_].push_back(
         extra_dependency.to_);
@@ -1538,25 +1560,25 @@ Status MutableGraphView::SortTopologically(
   }
 
   if (!ignore_cycles && !edges_in_cycle.empty()) {
-    std::vector<string> edges_formatted;
+    std::vector<std::string> edges_formatted;
     edges_formatted.reserve(edges_in_cycle.size());
     for (const auto& edge : edges_in_cycle) {
       edges_formatted.push_back(
           absl::StrCat("'", graph_->node(edge.from).name(), "' -> '",
                        graph_->node(edge.to).name(), "'"));
     }
-    const string edges_str =
+    const std::string edges_str =
         absl::StrCat("{", absl::StrJoin(edges_formatted, ", "), "}");
-    return errors::InvalidArgument(kMutableGraphViewSortTopologicallyError,
-                                   "detected edge(s) creating cycle(s) ",
-                                   edges_str, ".");
+    return absl::InvalidArgumentError(
+        absl::StrCat(kMutableGraphViewSortTopologicallyError,
+                     "detected edge(s) creating cycle(s) ", edges_str, "."));
   }
   if (curr_pos != kTopologicalSortDone) {
     // Not all nodes were processed.
     if (!ignore_cycles) {
-      return errors::InvalidArgument(
-          kMutableGraphViewSortTopologicallyError,
-          "was not able to sort all nodes topologically.");
+      return absl::InvalidArgumentError(
+          absl::StrCat(kMutableGraphViewSortTopologicallyError,
+                       "was not able to sort all nodes topologically."));
     }
     // Otherwise process all nodes regardless of cycles.
     for (const auto& node : nodes_) {
@@ -1576,7 +1598,7 @@ Status MutableGraphView::SortTopologically(
   for (MutableNodeView& node_view : nodes_) {
     const int prev_node_index = node_view.node_index_;
     if (prev_node_index != order[prev_node_index]) {
-      const string& node_name = graph_->node(prev_node_index).name();
+      const std::string& node_name = graph_->node(prev_node_index).name();
       node_view.node_index_ = order[prev_node_index];
       node_index_by_name_.find(node_name)->second = node_view.node_index_;
     }
@@ -1600,10 +1622,10 @@ Status MutableGraphView::SortTopologically(
   // Permute graph NodeDefs.
   PermuteNodesInPlace(graph_, &order, /*invert_permutation=*/false);
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-inline Status MutableGraphView::ValidateInternal(
+inline absl::Status MutableGraphView::ValidateInternal(
     absl::flat_hash_map<absl::string_view, int>* node_names,
     std::vector<RenamedOrOverwrittenNode>* renamed_nodes,
     std::vector<int>* inplace_nodes,
@@ -1620,10 +1642,10 @@ inline Status MutableGraphView::ValidateInternal(
   // Check if nodes after mutation have kernels registered.
   TF_RETURN_IF_ERROR(CheckKernelRegisteredForNodes());
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status MutableGraphView::ApplyMutationInternal() {
+absl::Status MutableGraphView::ApplyMutationInternal() {
   // Node name -> node index mapping. If a node index is -1, the associated node
   // with key node name exists. Otherwise the node index is the node's index in
   // the graph.
@@ -1651,7 +1673,7 @@ Status MutableGraphView::ApplyMutationInternal() {
   }
 
   // Node name and associated fanouts.
-  absl::flat_hash_map<string, NodeViewFanouts> renamed_fanouts;
+  absl::flat_hash_map<std::string, NodeViewFanouts> renamed_fanouts;
   // Removed nodes where name was overwritten by a renamed node.
   std::vector<bool> overwritten_name_removed_nodes(nodes_.size());
   // Fix renaming of existing nodes by swapping fanouts and rehashing names.
@@ -1684,7 +1706,7 @@ Status MutableGraphView::ApplyMutationInternal() {
 
   mutation_.mutation_counter_++;
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace utils

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -30,10 +31,11 @@ limitations under the License.
 #include "tensorflow/core/framework/variant_encode_decode.h"
 #include "tensorflow/core/kernels/reshape_util.h"
 #include "tensorflow/core/lib/gtl/inlined_vector.h"
-#include "tensorflow/core/lib/gtl/optional.h"
 #include "tensorflow/core/util/sparse/sparse_tensor.h"
 
 namespace tensorflow {
+
+using CPUDevice = Eigen::ThreadPoolDevice;
 
 namespace {
 
@@ -50,15 +52,15 @@ class DeserializeSparseOp : public OpKernel {
     const Tensor& serialized_sparse = context->input(0);
     const int ndims = serialized_sparse.shape().dims();
 
-    OP_REQUIRES(
-        context, ndims > 0,
-        errors::InvalidArgument("Serialized sparse should have non-zero rank ",
-                                serialized_sparse.shape().DebugString()));
+    OP_REQUIRES(context, ndims > 0,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Serialized sparse should have non-zero rank ",
+                                 serialized_sparse.shape().DebugString())));
 
     OP_REQUIRES(context, serialized_sparse.shape().dim_size(ndims - 1) == 3,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Serialized sparse should have 3 as the last dimension ",
-                    serialized_sparse.shape().DebugString()));
+                    serialized_sparse.shape().DebugString())));
 
     int num_sparse_tensors = 1;
     for (int i = 0; i < ndims - 1; ++i) {
@@ -67,10 +69,10 @@ class DeserializeSparseOp : public OpKernel {
 
     OP_REQUIRES(
         context, num_sparse_tensors > 0,
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(absl::StrCat(
             "Serialized sparse should have at least 1 serialized tensor, "
             "but has a zero dimension ",
-            serialized_sparse.shape().DebugString()));
+            serialized_sparse.shape().DebugString())));
 
     if (num_sparse_tensors == 1 && ndims == 1) {
       // Special case with a single sparse tensor. We can avoid data
@@ -108,14 +110,14 @@ class DeserializeSparseOp : public OpKernel {
                          serialized_sparse_t(i, 0), serialized_sparse_t(i, 1),
                          serialized_sparse_t(i, 2), dtype_, i, &output_indices,
                          &output_values, &output_shape));
-      int64 num_entries = output_indices.dim_size(0);
+      int64_t num_entries = output_indices.dim_size(0);
       int rank = output_indices.dim_size(1);
 
       // Now we expand each SparseTensors' indices and shape by
       // prefixing a dimension
       Tensor expanded_indices(DT_INT64, TensorShape({num_entries, 1 + rank}));
-      const auto& output_indices_t = output_indices.matrix<int64>();
-      auto expanded_indices_t = expanded_indices.matrix<int64>();
+      const auto& output_indices_t = output_indices.matrix<int64_t>();
+      auto expanded_indices_t = expanded_indices.matrix<int64_t>();
       expanded_indices_t.chip<1>(0).setZero();
       if (rank > 0) {
         Eigen::DSizes<Eigen::DenseIndex, 2> indices_start(0, 1);
@@ -124,12 +126,12 @@ class DeserializeSparseOp : public OpKernel {
             output_indices_t;
       }
       Tensor expanded_shape(DT_INT64, TensorShape({1 + rank}));
-      const auto& output_shape_t = output_shape.vec<int64>();
-      auto expanded_shape_t = expanded_shape.vec<int64>();
+      const auto& output_shape_t = output_shape.vec<int64_t>();
+      auto expanded_shape_t = expanded_shape.vec<int64_t>();
       expanded_shape_t(0) = 1;
       std::copy_n(&output_shape_t(0), rank, &expanded_shape_t(1));
 
-      TensorShape expanded_tensor_shape(expanded_shape.vec<int64>());
+      TensorShape expanded_tensor_shape(expanded_shape.vec<int64_t>());
 
       indices.push_back(expanded_indices);
       values.push_back(output_values);
@@ -138,11 +140,11 @@ class DeserializeSparseOp : public OpKernel {
       } else {
         OP_REQUIRES(
             context, shape.dims() == expanded_tensor_shape.dims(),
-            errors::InvalidArgument(
+            absl::InvalidArgumentError(absl::StrCat(
                 "Inconsistent shape across SparseTensors: rank prior to "
                 "SparseTensor[",
                 i, "] was: ", shape.dims() - 1, " but rank of SparseTensor[", i,
-                "] is: ", expanded_tensor_shape.dims() - 1));
+                "] is: ", expanded_tensor_shape.dims() - 1)));
         for (int j = 1; j < shape.dims(); ++j) {
           // NOTE(mrry): For compatibility with the implementations of
           // DeserializeManySparse, and many ops that generate
@@ -159,7 +161,7 @@ class DeserializeSparseOp : public OpKernel {
 
     // Dimension 0 is the primary dimension.
     int rank = shape.dims();
-    gtl::InlinedVector<int64, 8> std_order(rank);
+    absl::InlinedVector<int64_t, 8UL> std_order(rank);
     std::iota(std_order.begin(), std_order.end(), 0);
 
     std::vector<SparseTensor> tensors;
@@ -171,7 +173,7 @@ class DeserializeSparseOp : public OpKernel {
       tensors.push_back(std::move(tensor));
     }
 
-    gtl::optional<SparseTensor> maybe_output;
+    std::optional<SparseTensor> maybe_output;
 #define HANDLE_TYPE(T)                               \
   case DataTypeToEnum<T>::value: {                   \
     maybe_output = SparseTensor::Concat<T>(tensors); \
@@ -184,8 +186,8 @@ class DeserializeSparseOp : public OpKernel {
 #undef HANDLE_TYPE
       default:
         OP_REQUIRES(context, false,
-                    errors::Unimplemented(
-                        "DeserializeSparse Unhandled data type: ", dtype_));
+                    absl::UnimplementedError(absl::StrCat(
+                        "DeserializeSparse Unhandled data type: ", dtype_)));
     }
     DCHECK(maybe_output);
     SparseTensor& output = maybe_output.value();
@@ -193,89 +195,91 @@ class DeserializeSparseOp : public OpKernel {
     // Compute the input shape for the reshape operation.
     Tensor input_shape(DT_INT64, TensorShape({output.dims()}));
     std::copy_n(output.shape().data(), output.dims(),
-                input_shape.vec<int64>().data());
+                input_shape.vec<int64_t>().data());
 
     // Compute the target shape for the reshape operation.
     Tensor target_shape(DT_INT64, TensorShape({ndims + output.dims() - 2}));
     for (int i = 0; i < ndims - 1; ++i) {
-      target_shape.vec<int64>()(i) = serialized_sparse.shape().dim_size(i);
+      target_shape.vec<int64_t>()(i) = serialized_sparse.shape().dim_size(i);
     }
     for (int i = 0; i < output.dims() - 1; ++i) {
-      target_shape.vec<int64>()(i + ndims - 1) = output.shape().data()[i + 1];
+      target_shape.vec<int64_t>()(i + ndims - 1) = output.shape().data()[i + 1];
     }
 
-    Reshape(context, output.indices(), input_shape, target_shape,
-            0 /* output indices index */, 2 /* output shape index */);
+    ReshapeSparseTensor<CPUDevice>(context, output.indices(), input_shape,
+                                   target_shape, 0 /* output indices index */,
+                                   2 /* output shape index */);
     context->set_output(1, output.values());
   }
 
  private:
-  Status Deserialize(const tstring& serialized, Tensor* result) {
+  absl::Status Deserialize(const tstring& serialized, Tensor* result) {
     TensorProto proto;
     if (!ParseProtoUnlimited(&proto, serialized)) {
-      return errors::InvalidArgument("Could not parse serialized proto");
+      return absl::InvalidArgumentError("Could not parse serialized proto");
     }
     Tensor tensor;
     if (!tensor.FromProto(proto)) {
-      return errors::InvalidArgument("Could not construct tensor from proto");
+      return absl::InvalidArgumentError(
+          "Could not construct tensor from proto");
     }
     *result = tensor;
-    return Status::OK();
+    return absl::OkStatus();
   }
 
-  Status GetAndValidateSparseTensor(
+  absl::Status GetAndValidateSparseTensor(
       const tstring& serialized_indices, const tstring& serialized_values,
       const tstring& serialized_shape, DataType values_dtype, int index,
       Tensor* output_indices, Tensor* output_values, Tensor* output_shape) {
     // Deserialize and validate the indices.
     TF_RETURN_IF_ERROR(this->Deserialize(serialized_indices, output_indices));
     if (!TensorShapeUtils::IsMatrix(output_indices->shape())) {
-      return errors::InvalidArgument(
-          "Expected serialized_sparse[", index,
-          ", 0] to represent an index matrix but received shape ",
-          output_indices->shape().DebugString());
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected serialized_sparse[", index,
+                       ", 0] to represent an index matrix but received shape ",
+                       output_indices->shape().DebugString()));
     }
-    int64 num_entries = output_indices->dim_size(0);
+    int64_t num_entries = output_indices->dim_size(0);
     int rank = output_indices->dim_size(1);
 
     // Deserialize and validate the values.
     TF_RETURN_IF_ERROR(this->Deserialize(serialized_values, output_values));
     if (!TensorShapeUtils::IsVector(output_values->shape())) {
-      return errors::InvalidArgument(
-          "Expected serialized_sparse[", index,
-          ", 1] to represent a values vector but received shape ",
-          output_values->shape().DebugString());
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected serialized_sparse[", index,
+                       ", 1] to represent a values vector but received shape ",
+                       output_values->shape().DebugString()));
     }
     if (values_dtype != output_values->dtype()) {
-      return errors::InvalidArgument(
+      return absl::InvalidArgumentError(absl::StrCat(
           "Requested SparseTensor of type ", DataTypeString(values_dtype),
           " but SparseTensor[", index,
-          "].values.dtype() == ", DataTypeString(output_values->dtype()));
+          "].values.dtype() == ", DataTypeString(output_values->dtype())));
     }
     if (num_entries != output_values->dim_size(0)) {
-      return errors::InvalidArgument(
-          "Expected row counts of SparseTensor[", index,
-          "].indices and SparseTensor[", index,
-          "].values to match but they do not: ", num_entries, " vs. ",
-          output_values->dim_size(0));
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected row counts of SparseTensor[", index,
+                       "].indices and SparseTensor[", index,
+                       "].values to match but they do not: ", num_entries,
+                       " vs. ", output_values->dim_size(0)));
     }
 
     // Deserialize and validate the shape.
     TF_RETURN_IF_ERROR(this->Deserialize(serialized_shape, output_shape));
     if (!TensorShapeUtils::IsVector(output_shape->shape())) {
-      return errors::InvalidArgument(
-          "Expected serialized_sparse[", index,
-          ", 1] to be a shape vector but its shape is ",
-          output_shape->shape().DebugString());
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected serialized_sparse[", index,
+                       ", 1] to be a shape vector but its shape is ",
+                       output_shape->shape().DebugString()));
     }
     if (rank != output_shape->dim_size(0)) {
-      return errors::InvalidArgument("Expected column counts of SparseTensor[",
-                                     index,
-                                     "].indices to match size of SparseTensor[",
-                                     index, "].shape but they do not: ", rank,
-                                     " vs. ", output_shape->dim_size(0));
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected column counts of SparseTensor[", index,
+                       "].indices to match size of SparseTensor[", index,
+                       "].shape but they do not: ", rank, " vs. ",
+                       output_shape->dim_size(0)));
     }
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   DataType dtype_;

@@ -33,13 +33,13 @@ class RaggedGatherOpTest : public ::tensorflow::OpsTestBase {
   template <typename VALUE_TYPE, typename INDEX_TYPE>
   void BuildRaggedGatherGraph(
       const TensorShape& indices_shape, const std::vector<INDEX_TYPE>& indices,
-      const std::vector<std::vector<int64>>& params_nested_splits,
+      const std::vector<std::vector<int64_t>>& params_nested_splits,
       const TensorShape& params_dense_values_shape,
       const gtl::ArraySlice<VALUE_TYPE> params_dense_values) {
     const auto& value_dtype = DataTypeToEnum<VALUE_TYPE>::v();
     const auto& index_dtype = DataTypeToEnum<INDEX_TYPE>::v();
-    int64 PARAMS_RAGGED_RANK = params_nested_splits.size();
-    int64 num_splits = PARAMS_RAGGED_RANK + indices_shape.dims() - 1;
+    int64_t PARAMS_RAGGED_RANK = params_nested_splits.size();
+    int64_t num_splits = PARAMS_RAGGED_RANK + indices_shape.dims() - 1;
     TF_ASSERT_OK(
         NodeDefBuilder("tested_op", "RaggedGather")
             .Input(FakeInput(PARAMS_RAGGED_RANK))  // params_nested_splits
@@ -52,8 +52,8 @@ class RaggedGatherOpTest : public ::tensorflow::OpsTestBase {
             .Finalize(node_def()));
     TF_ASSERT_OK(InitOp());
     for (const auto& splits : params_nested_splits) {
-      int64 splits_size = splits.size();
-      AddInputFromArray<int64>(TensorShape({splits_size}), splits);
+      int64_t splits_size = splits.size();
+      AddInputFromArray<int64_t>(TensorShape({splits_size}), splits);
     }
     AddInputFromArray<VALUE_TYPE>(params_dense_values_shape,
                                   params_dense_values);
@@ -65,7 +65,7 @@ TEST_F(RaggedGatherOpTest, RaggedGather) {
   // indices = [2, 1, 0, 3]
   // params = [[.1, .2, .3], [], [.4, .5, .6, .7], [.8, .9]]
   // params.shape = [4, None]
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({4}),                     // indices.shape
       {2, 1, 0, 3},                         // indices
       {{0, 3, 3, 7, 9}},                    // params_nested_splits
@@ -76,8 +76,8 @@ TEST_F(RaggedGatherOpTest, RaggedGather) {
   TF_ASSERT_OK(RunOpKernel());
 
   // Expected: [[.4, .5, .6, .7], [.1, .2, .3], [], [.8, .9]]
-  test::ExpectTensorEqual<int64>(*GetOutput(0),
-                                 test::AsTensor<int64>({0, 4, 4, 7, 9}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(0),
+                                   test::AsTensor<int64_t>({0, 4, 4, 7, 9}));
   test::ExpectTensorNear<float>(
       *GetOutput(1),
       test::AsTensor<float>({.4, .5, .6, .7, .1, .2, .3, .8, .9}), 0.1);
@@ -87,7 +87,7 @@ TEST_F(RaggedGatherOpTest, RaggedGather_3DParams) {
   // indices = [2, 1, 0, 2, 3]
   // params = [[[]], [[.1, 2], [.3]], [], [[.4, .5], [.6, .7, .8]], [[.9]]]
   // params.shape = [5, None, None]
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({5}),                             // indices.shape
       {2, 1, 0, 2, 3},                              // indices
       {{0, 1, 3, 3, 5, 6}, {0, 0, 2, 3, 5, 8, 9}},  // params_nested_splits
@@ -98,10 +98,10 @@ TEST_F(RaggedGatherOpTest, RaggedGather_3DParams) {
   TF_ASSERT_OK(RunOpKernel());
 
   // Expected: [[], [[.1, 2], [.3]], [[]], [], [[.4, .5], [.6, .7, .8]]]
-  test::ExpectTensorEqual<int64>(*GetOutput(0),
-                                 test::AsTensor<int64>({0, 0, 2, 3, 3, 5}));
-  test::ExpectTensorEqual<int64>(*GetOutput(1),
-                                 test::AsTensor<int64>({0, 2, 3, 3, 5, 8}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(0),
+                                   test::AsTensor<int64_t>({0, 0, 2, 3, 3, 5}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(1),
+                                   test::AsTensor<int64_t>({0, 2, 3, 3, 5, 8}));
   test::ExpectTensorNear<float>(
       *GetOutput(2), test::AsTensor<float>({.1, .2, .3, .4, .5, .6, .7, .8}),
       0.1);
@@ -111,7 +111,7 @@ TEST_F(RaggedGatherOpTest, RaggedGather_4DParams) {
   // indices = [2, 1, 0, 2]
   // params = [[[]], [[[1, 2], [3, 4], [5, 6]], [[7, 8]]], []]
   // params.shape = [4, None, None, 2]
-  BuildRaggedGatherGraph<int32, int32>(
+  BuildRaggedGatherGraph<int32_t, int32_t>(
       TensorShape({4}),              // indices.shape
       {2, 1, 0, 2},                  // indices
       {{0, 1, 3, 3}, {0, 0, 3, 4}},  // params_nested_splits
@@ -125,19 +125,19 @@ TEST_F(RaggedGatherOpTest, RaggedGather_4DParams) {
   //            [[[1, 2], [3, 4], [5, 6]], [[7, 8]]],
   //            [[]],
   //            []]
-  test::ExpectTensorEqual<int64>(*GetOutput(0),
-                                 test::AsTensor<int64>({0, 0, 2, 3, 3}));
-  test::ExpectTensorEqual<int64>(*GetOutput(1),
-                                 test::AsTensor<int64>({0, 3, 4, 4}));
-  test::ExpectTensorEqual<int32>(
+  test::ExpectTensorEqual<int64_t>(*GetOutput(0),
+                                   test::AsTensor<int64_t>({0, 0, 2, 3, 3}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(1),
+                                   test::AsTensor<int64_t>({0, 3, 4, 4}));
+  test::ExpectTensorEqual<int32_t>(
       *GetOutput(2),
-      test::AsTensor<int32>({1, 2, 3, 4, 5, 6, 7, 8}, TensorShape({4, 2})));
+      test::AsTensor<int32_t>({1, 2, 3, 4, 5, 6, 7, 8}, TensorShape({4, 2})));
 }
 
 TEST_F(RaggedGatherOpTest, RaggedGather_2DIndices) {
   // indices = [[2, 1], [0, 3]]
   // params = [[.1, .2, .3], [], [.4, .5, .6, .7], [.8, .9]]
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({2, 2}),                  // indices.shape
       {2, 1, 0, 3},                         // indices
       {{0, 3, 3, 7, 9}},                    // params_nested_splits
@@ -149,10 +149,10 @@ TEST_F(RaggedGatherOpTest, RaggedGather_2DIndices) {
 
   // Expected: [ [ [.4, .5, .6, .7], [.1, .2, .3] ],
   //             [ [],               [.8, .9]     ] ]
-  test::ExpectTensorEqual<int64>(*GetOutput(0),
-                                 test::AsTensor<int64>({0, 2, 4}));
-  test::ExpectTensorEqual<int64>(*GetOutput(1),
-                                 test::AsTensor<int64>({0, 4, 4, 7, 9}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(0),
+                                   test::AsTensor<int64_t>({0, 2, 4}));
+  test::ExpectTensorEqual<int64_t>(*GetOutput(1),
+                                   test::AsTensor<int64_t>({0, 4, 4, 7, 9}));
   test::ExpectTensorNear<float>(
       *GetOutput(2),
       test::AsTensor<float>({.4, .5, .6, .7, .1, .2, .3, .8, .9}), 0.1);
@@ -161,7 +161,7 @@ TEST_F(RaggedGatherOpTest, RaggedGather_2DIndices) {
 TEST_F(RaggedGatherOpTest, RaggedGather_ScalarIndices) {
   // indices = 2
   // params = [[.1, .2, .3], [], [.4, .5, .6, .7], [.8, .9]]
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({}),                      // indices.shape
       {2},                                  // indices
       {{0, 3, 3, 7, 9}},                    // params_nested_splits
@@ -178,52 +178,51 @@ TEST_F(RaggedGatherOpTest, RaggedGather_ScalarIndices) {
 TEST_F(RaggedGatherOpTest, RaggedGather_OutOfBounds) {
   // indices = [2, 10]
   // params = [[.1, .2, .3], [], [.4, .5, .6, .7], [.8, .9]]
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({2}),                     // indices.shape
       {2, 10},                              // indices
       {{0, 3, 3, 7, 9}},                    // params_nested_splits
       TensorShape({9}),                     // params_dense_values.shape
       {.1, .2, .3, .4, .5, .6, .7, .8, .9}  // params_dense_values
   );
-  EXPECT_EQ("indices[1] = 10 is not in [0, 4)", RunOpKernel().error_message());
+  EXPECT_EQ("indices[1] = 10 is not in [0, 4)", RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, InvalidSplitsNotSorted) {
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({2}),                     // indices.shape
       {0, 2},                               // indices
       {{0, 3, 5, 2, 9}},                    // params_nested_splits
       TensorShape({9}),                     // params_dense_values.shape
       {.1, .2, .3, .4, .5, .6, .7, .8, .9}  // params_dense_values
   );
-  EXPECT_EQ("Ragged splits must be sorted", RunOpKernel().error_message());
+  EXPECT_EQ("Ragged splits must be sorted", RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, InvalidSplitsNegative) {
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({2}),                     // indices.shape
       {0, 2},                               // indices
       {{-1, 3, 2, 7, 9}},                   // params_nested_splits
       TensorShape({9}),                     // params_dense_values.shape
       {.1, .2, .3, .4, .5, .6, .7, .8, .9}  // params_dense_values
   );
-  EXPECT_EQ("Ragged splits must be non-negative",
-            RunOpKernel().error_message());
+  EXPECT_EQ("Ragged splits must be non-negative", RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, InvalidSplitsEmpty) {
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({0}),  // indices.shape
       {},                // indices
       {{}},              // params_nested_splits
       TensorShape({0}),  // params_dense_values.shape
       {}                 // params_dense_values
   );
-  EXPECT_EQ("Ragged splits may not be empty", RunOpKernel().error_message());
+  EXPECT_EQ("Ragged splits may not be empty", RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, InvalidSplitsTooBig) {
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({2}),                     // indices.shape
       {0, 2},                               // indices
       {{0, 20, 40, 80, 100}},               // params_nested_splits
@@ -231,18 +230,18 @@ TEST_F(RaggedGatherOpTest, InvalidSplitsTooBig) {
       {.1, .2, .3, .4, .5, .6, .7, .8, .9}  // params_dense_values
   );
   EXPECT_EQ("Ragged splits must not point past values",
-            RunOpKernel().error_message());
+            RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, BadValuesShape) {
-  BuildRaggedGatherGraph<float, int32>(
+  BuildRaggedGatherGraph<float, int32_t>(
       TensorShape({0}),  // indices.shape
       {},                // indices
       {{0}},             // params_nested_splits
       TensorShape({}),   // params_dense_values.shape
       {.1}               // params_dense_values
   );
-  EXPECT_EQ("params.rank must be nonzero", RunOpKernel().error_message());
+  EXPECT_EQ("params.rank must be nonzero", RunOpKernel().message());
 }
 
 TEST_F(RaggedGatherOpTest, ShapeFn) {

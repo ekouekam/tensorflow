@@ -16,151 +16,68 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PROFILER_UTILS_XPLANE_SCHEMA_H_
 #define TENSORFLOW_CORE_PROFILER_UTILS_XPLANE_SCHEMA_H_
 
-#include "absl/strings/match.h"
-#include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
-#include "absl/types/span.h"
-#include "tensorflow/core/platform/logging.h"
+#include "xla/tsl/profiler/utils/xplane_schema.h"
 
 namespace tensorflow {
 namespace profiler {
 
-// Name of XPlane that contains TraceMe events.
-ABSL_CONST_INIT extern const absl::string_view kHostThreads;
-// Name prefix of XPlane that contains GPU events.
-ABSL_CONST_INIT extern const absl::string_view kGpuPlanePrefix;
-// Name of XPlane that contains CUPTI driver API generated events.
-ABSL_CONST_INIT extern const absl::string_view kCuptiDriverApiPlaneName;
-
-// Id of XPlane that contains TraceMe events.
-ABSL_CONST_INIT extern const int32 kHostPlaneId;
-// Ids prefix of XPlane that contains GPU events.
-ABSL_CONST_INIT extern const int32 kGpuPlaneBaseId;
-// Id of XPlane that contains CUPTI driver API generated events which happens
-// on CPU host threads, e.g. Kernel launch.
-ABSL_CONST_INIT extern const int32 kCuptiDriverApiPlaneId;
-
-// Interesting event types (i.e., TraceMe names).
-enum HostEventType {
-  kFirstHostEventType = 0,
-  kUnknownHostEventType = kFirstHostEventType,
-  kTraceContext,
-  kSessionRun,
-  kFunctionRun,
-  kRunGraph,
-  kEagerKernelExecute,
-  kExecutorStateProcess,
-  kExecutorDoneCallback,
-  kMemoryAllocation,
-  kMemoryDeallocation,
-  // Performance counter related.
-  kRemotePerf,
-  // tf.data captured function events.
-  kTfDataCapturedFunctionRun,
-  kTfDataCapturedFunctionRunWithBorrowedArgs,
-  kTfDataCapturedFunctionRunInstantiated,
-  kTfDataCapturedFunctionRunAsync,
-  // Functional ops.
-  kCallOp,
-  kParallelForOp,
-  kForeverOp,
-  kNumericalGradientOpEvalRight,
-  kNumericalGradientOpEvalLeft,
-  kSymbolicGradientOp,
-  kRemoteCallOp,
-  kIfOp,
-  kCaseOp,
-  kWhileOpEvalCond,
-  kWhileOpStartBody,
-  kForOp,
-  kPartitionedCallOp,
-  // tf.data related.
-  kIteratorGetNextOp,
-  // GPU related.
-  kKernelLaunch,
-  kKernelExecute,
-  kLastHostEventType = kKernelExecute,
-};
-
-enum StatType {
-  kFirstStatType = 0,
-  kUnknownStatType = kFirstStatType,
-  // TraceMe arguments.
-  kStepId,
-  kParentStepId,
-  kFunctionStepId,
-  kDeviceOrdinal,
-  kChipOrdinal,
-  kNodeOrdinal,
-  kModelId,
-  kQueueAddr,
-  kRequestId,
-  kRunId,
-  kGraphType,
-  kStepNum,
-  kIterNum,
-  kIndexOnHost,
-  kAllocatorName,
-  kBytesReserved,
-  kBytesAllocated,
-  kBytesAvailable,
-  kFragmentation,
-  kPeakBytesInUse,
-  kRequestedBytes,
-  kTensorShapes,
-  // Device trace arguments.
-  kDeviceId,
-  kContextId,
-  kCorrelationId,
-  kMemcpyDetails,
-  kMemallocDetails,
-  kKernelAnnotation,
-  kKernelDetails,
-  kStream,
-  // Stats added when processing traces.
-  kGroupId,
-  kStepName,
-  kLevel0,
-  kTfOp,
-  kHloOp,
-  kHloModule,
-  // Performance counter related.
-  kRawValue,
-  kScaledValue,
-  kThreadId,
-  // XLA metadata map related.
-  kSelfDurationPs,
-  kMinDurationPs,
-  // Device capability related.
-  kDevCapClockRateKHz,
-  kDevCapCoreCount,
-  kDevCapMemoryBandwidth,
-  kDevCapMemorySize,
-  kDevCapComputeCapMajor,
-  kDevCapComputeCapMinor,
-  kLastStatType = kDevCapComputeCapMinor,
-};
-
-absl::string_view GetHostEventTypeStr(HostEventType event_type);
-
-bool IsHostEventType(HostEventType event_type, absl::string_view event_name);
-
-inline bool IsHostEventType(HostEventType event_type,
-                            absl::string_view event_name) {
-  return GetHostEventTypeStr(event_type) == event_name;
-}
-
-absl::optional<int64> FindHostEventType(absl::string_view event_name);
-
-absl::string_view GetStatTypeStr(StatType stat_type);
-
-bool IsStatType(StatType stat_type, absl::string_view stat_name);
-
-inline bool IsStatType(StatType stat_type, absl::string_view stat_name) {
-  return GetStatTypeStr(stat_type) == stat_name;
-}
-
-absl::optional<int64> FindStatType(absl::string_view stat_name);
+using tsl::profiler::FindHostEventType;             // NOLINT
+using tsl::profiler::FindStatType;                  // NOLINT
+using tsl::profiler::FindTaskEnvStatType;           // NOLINT
+using tsl::profiler::FindTfOpEventType;             // NOLINT
+using tsl::profiler::GetHostEventTypeStr;           // NOLINT
+using tsl::profiler::GetStatTypeStr;                // NOLINT
+using tsl::profiler::GpuPlaneName;                  // NOLINT
+using tsl::profiler::HostEventType;                 // NOLINT
+using tsl::profiler::IsHostEventType;               // NOLINT
+using tsl::profiler::IsInternalEvent;               // NOLINT
+using tsl::profiler::IsInternalStat;                // NOLINT
+using tsl::profiler::IsStatType;                    // NOLINT
+using tsl::profiler::kCuptiDriverApiPlaneName;      // NOLINT
+using tsl::profiler::kCustomPlanePrefix;            // NOLINT
+using tsl::profiler::kDeviceVendorAMD;              // NOLINT
+using tsl::profiler::kDeviceVendorNvidia;           // NOLINT
+using tsl::profiler::kGpuPlanePrefix;               // NOLINT
+using tsl::profiler::kHostOffloadOpLineName;        // NOLINT
+using tsl::profiler::kHostThreadsPlaneName;         // NOLINT
+using tsl::profiler::kKernelLaunchLineName;         // NOLINT
+using tsl::profiler::kMegaScaleBarrier;             // NOLINT
+using tsl::profiler::kMegaScaleD2HTransferFinished;  // NOLINT
+using tsl::profiler::kMegaScaleD2HTransferStart;     // NOLINT
+using tsl::profiler::kMegaScaleDcnReceive;           // NOLINT
+using tsl::profiler::kMegaScaleDcnSend;              // NOLINT
+using tsl::profiler::kMegaScaleDcnSendFinished;      // NOLINT
+using tsl::profiler::kMegaScaleH2DTransferFinished;  // NOLINT
+using tsl::profiler::kMegaScaleH2DTransferStart;     // NOLINT
+using tsl::profiler::kMegaScaleHostCommand;          // NOLINT
+using tsl::profiler::kMegaScaleTopologyDiscovery;    // NOLINT
+using tsl::profiler::kMetadataPlaneName;             // NOLINT
+using tsl::profiler::kPythonTracerPlaneName;         // NOLINT
+using tsl::profiler::kRoctracerApiPlaneName;         // NOLINT
+using tsl::profiler::kSourceLineName;                // NOLINT
+using tsl::profiler::kSparseCoreModuleLineName;      // NOLINT
+using tsl::profiler::kSparseCoreOpLineName;          // NOLINT
+using tsl::profiler::kSparseCorePlaneRegex;          // NOLINT
+using tsl::profiler::kSparseCoreStepLineName;        // NOLINT
+using tsl::profiler::kStepLineName;                  // NOLINT
+using tsl::profiler::kTaskEnvPlaneName;              // NOLINT
+using tsl::profiler::kTensorFlowNameScopeLineName;   // NOLINT
+using tsl::profiler::kTensorFlowOpLineName;          // NOLINT
+using tsl::profiler::kTFStreamzPlaneName;            // NOLINT
+using tsl::profiler::kTpuPlanePrefix;                // NOLINT
+using tsl::profiler::kTpuPlaneRegex;                 // NOLINT
+using tsl::profiler::kTpuRuntimePlaneName;           // NOLINT
+using tsl::profiler::kXlaAsyncOpLineName;            // NOLINT
+using tsl::profiler::kXlaModuleLineName;             // NOLINT
+using tsl::profiler::kXlaOpLineName;                 // NOLINT
+using tsl::profiler::kXProfMetadataBufferSize;       // NOLINT
+using tsl::profiler::kXProfMetadataFlow;             // NOLINT
+using tsl::profiler::kXProfMetadataKey;              // NOLINT
+using tsl::profiler::kXProfMetadataTransfers;        // NOLINT
+using tsl::profiler::StatType;                       // NOLINT
+using tsl::profiler::TaskEnvStatType;                // NOLINT
+using tsl::profiler::TpuPlaneName;                   // NOLINT
+using tsl::profiler::XFlow;                          // NOLINT
 
 }  // namespace profiler
 }  // namespace tensorflow

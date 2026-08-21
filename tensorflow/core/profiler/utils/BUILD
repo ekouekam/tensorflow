@@ -1,8 +1,26 @@
-load("//tensorflow:tensorflow.bzl", "tf_cc_test")
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+load("@xla//xla/tsl:tsl.bzl", "internal_visibility")
+load("//tensorflow/core/platform:rules_cc.bzl", "cc_library")
+load("//tensorflow/core/profiler/builds:build_config.bzl", "tf_profiler_copts")
 
 package(
+    # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
     default_visibility = ["//tensorflow/core/profiler:internal"],
-    licenses = ["notice"],  # Apache 2.0
+    licenses = ["notice"],
 )
 
 package_group(
@@ -12,293 +30,266 @@ package_group(
     ],
 )
 
+# DO NOT ADD NEW DEPENDENCIES TO ANY TARGET IN THIS FILE.
+# Instead, use //third_party/xprof/utils.
+
+cc_library(
+    name = "diagnostics",
+    hdrs = ["diagnostics.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:diagnostics",
+    ],
+)
+
 cc_library(
     name = "event_span",
-    srcs = ["event_span.cc"],
     hdrs = ["event_span.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        ":timespan",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core/profiler/protobuf:op_metrics_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:event_span",
     ],
 )
 
 cc_library(
     name = "hardware_type_utils",
-    srcs = ["hardware_type_utils.cc"],
     hdrs = ["hardware_type_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        "//tensorflow/core:lib",
-        "//tensorflow/core/profiler/protobuf:hardware_types_proto_cc",
+        "@org_xprof//xprof/utils:hardware_type_utils",
     ],
 )
 
 cc_library(
     name = "math_utils",
     hdrs = ["math_utils.h"],
+    visibility = internal_visibility([
+        "//tensorflow/core/profiler/rpc:__pkg__",
+    ]),
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@xla//xla/tsl/profiler/utils:math_utils",
+    ],
+)
+
+cc_library(
+    name = "html_utils",
+    hdrs = ["html_utils.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:html_utils",
+    ],
 )
 
 cc_library(
     name = "op_metrics_db_utils",
-    srcs = ["op_metrics_db_utils.cc"],
     hdrs = ["op_metrics_db_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        ":math_utils",
-        ":tf_op_utils",
-        "//tensorflow/core:lib",
-        "//tensorflow/core/profiler/protobuf:op_metrics_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:op_metrics_db_utils",
     ],
 )
 
 cc_library(
     name = "op_utils",
-    srcs = ["op_utils.cc"],
     hdrs = ["op_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        ":op_metrics_db_utils",
-        ":tf_op_utils",
-        "//tensorflow/core:lib",
-        "//tensorflow/core/profiler/protobuf:op_metrics_proto_cc",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_library(
-    name = "tf_op_utils",
-    srcs = ["tf_op_utils.cc"],
-    hdrs = ["tf_op_utils.h"],
-    deps = [
-        "//tensorflow/core:regexp_internal",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-tf_cc_test(
-    name = "tf_op_utils_test",
-    size = "small",
-    srcs = ["tf_op_utils_test.cc"],
-    deps = [
-        ":tf_op_utils",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-    ],
-)
-
-cc_library(
-    name = "timespan",
-    hdrs = ["timespan.h"],
-    deps = [
-        ":time_utils",
-        "//tensorflow/core:lib",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-tf_cc_test(
-    name = "timespan_test",
-    srcs = ["timespan_test.cc"],
-    deps = [
-        ":timespan",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-    ],
-)
-
-cc_library(
-    name = "time_utils",
-    hdrs = ["time_utils.h"],
-    deps = [
-        "//tensorflow/core:lib",
+        "@org_xprof//xprof/utils:op_utils",
     ],
 )
 
 cc_library(
     name = "trace_utils",
     hdrs = ["trace_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = [
+        "@xla//xla/tsl/profiler/utils:trace_utils",
+    ],
 )
 
 cc_library(
     name = "xplane_builder",
-    srcs = ["xplane_builder.cc"],
     hdrs = ["xplane_builder.h"],
+    copts = tf_profiler_copts(),
     visibility = [":friends"],
     deps = [
-        ":time_utils",
-        "//tensorflow/core:lib",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
+        "@xla//xla/tsl/profiler/utils:xplane_builder",
     ],
 )
 
 cc_library(
     name = "xplane_schema",
-    srcs = ["xplane_schema.cc"],
     hdrs = ["xplane_schema.h"],
+    copts = tf_profiler_copts(),
     visibility = [":friends"],
-    deps = [
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-        "@com_google_absl//absl/types:span",
-    ],
+    deps = ["@xla//xla/tsl/profiler/utils:xplane_schema"],
 )
 
 cc_library(
     name = "xplane_utils",
-    srcs = ["xplane_utils.cc"],
     hdrs = ["xplane_utils.h"],
+    copts = tf_profiler_copts(),
     visibility = [":friends"],
     deps = [
-        ":timespan",
-        ":xplane_builder",
-        ":xplane_schema",
-        ":xplane_visitor",
-        "//tensorflow/core:platform_base",
-        "//tensorflow/core/platform:types",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
+        "@xla//xla/tsl/profiler/utils:xplane_utils",
     ],
 )
 
-tf_cc_test(
-    name = "xplane_utils_test",
-    srcs = ["xplane_utils_test.cc"],
-    deps = [
-        ":time_utils",
-        ":xplane_builder",
-        ":xplane_utils",
-        ":xplane_visitor",
-        "//tensorflow/core:platform_base",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-    ],
+cc_library(
+    name = "xplane_test_utils",
+    testonly = True,
+    hdrs = ["xplane_test_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = ["@xla//xla/tsl/profiler/utils:xplane_test_utils"],
 )
 
 cc_library(
     name = "xplane_visitor",
-    srcs = ["xplane_visitor.cc"],
     hdrs = ["xplane_visitor.h"],
+    copts = tf_profiler_copts(),
     visibility = [":friends"],
     deps = [
-        ":time_utils",
-        ":timespan",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-    ],
-)
-
-cc_library(
-    name = "tf_xplane_visitor",
-    hdrs = ["tf_xplane_visitor.h"],
-    visibility = [":friends"],
-    deps = [
-        ":xplane_schema",
-        ":xplane_visitor",
-    ],
-)
-
-cc_library(
-    name = "group_events",
-    srcs = ["group_events.cc"],
-    hdrs = ["group_events.h"],
-    visibility = [":friends"],
-    deps = [
-        ":tf_xplane_visitor",
-        ":xplane_schema",
-        ":xplane_utils",
-        ":xplane_visitor",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
-    ],
-)
-
-tf_cc_test(
-    name = "group_events_test",
-    srcs = ["group_events_test.cc"],
-    deps = [
-        ":group_events",
-        ":tf_xplane_visitor",
-        ":xplane_builder",
-        ":xplane_schema",
-        ":xplane_utils",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/container:flat_hash_map",
+        "@xla//xla/tsl/profiler/utils:xplane_visitor",
     ],
 )
 
 cc_library(
     name = "cost_utils",
-    srcs = ["cost_utils.cc"],
     hdrs = ["cost_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = ["//visibility:private"],
     deps = [
-        ":tf_op_utils",
-        ":xplane_schema",
-        ":xplane_visitor",
-        "//tensorflow/core:framework",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:protos_all_cc",
-        "//tensorflow/core/grappler/costs:op_level_cost_estimator",
-        "//tensorflow/core/grappler/costs:op_performance_data_cc",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:cost_utils",
     ],
 )
 
 cc_library(
     name = "derived_timeline",
-    srcs = ["derived_timeline.cc"],
     hdrs = ["derived_timeline.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        ":group_events",
-        ":tf_op_utils",
-        ":tf_xplane_visitor",
-        ":trace_utils",
-        ":xplane_builder",
-        ":xplane_schema",
-        ":xplane_utils",
-        ":xplane_visitor",
-        "//tensorflow/core:lib",
-        "//tensorflow/core:lib_internal",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:derived_timeline",
     ],
 )
 
-tf_cc_test(
-    name = "derived_timeline_test",
-    srcs = ["derived_timeline_test.cc"],
+cc_library(
+    name = "kernel_stats_utils",
+    hdrs = ["kernel_stats_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = ["@org_xprof//xprof/utils:kernel_stats_utils"],
+)
+
+cc_library(
+    name = "tfstreamz_utils",
+    hdrs = ["tfstreamz_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
     deps = [
-        ":derived_timeline",
-        ":group_events",
-        ":tf_xplane_visitor",
-        ":trace_utils",
-        ":xplane_builder",
-        ":xplane_schema",
-        ":xplane_utils",
-        "//tensorflow/core:test",
-        "//tensorflow/core:test_main",
-        "//tensorflow/core/profiler/protobuf:xplane_proto_cc",
-        "@com_google_absl//absl/strings",
+        "@org_xprof//xprof/utils:tfstreamz_utils",
+    ],
+)
+
+cc_library(
+    name = "step_intersection",
+    hdrs = ["step_intersection.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:step_intersection",
+    ],
+)
+
+cc_library(
+    name = "device_caps_utils",
+    hdrs = ["device_caps_utils.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([]),
+    deps = ["@org_xprof//xprof/utils:device_caps_utils"],
+)
+
+cc_library(
+    name = "gpu_event_stats",
+    hdrs = ["gpu_event_stats.h"],
+    copts = tf_profiler_copts(),
+    visibility = internal_visibility([
+        "//tensorflow/core/profiler/convert:__pkg__",
+    ]),
+    deps = [
+        "@org_xprof//xprof/utils:gpu_event_stats",
+    ],
+)
+
+cc_library(
+    name = "hlo_proto_map",
+    hdrs = ["hlo_proto_map.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:hlo_proto_map",
+    ],
+)
+
+cc_library(
+    name = "hlo_proto_to_module",
+    hdrs = ["hlo_proto_to_module.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:hlo_proto_to_module",
+    ],
+)
+
+cc_library(
+    name = "hlo_module_map",
+    hdrs = ["hlo_module_map.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:hlo_module_map",
+    ],
+)
+
+cc_library(
+    name = "hlo_module_utils",
+    hdrs = ["hlo_module_utils.h"],
+    visibility = internal_visibility([
+        "//tensorflow/compiler/mlir/lite/experimental/google/tooling/hlo_adapter:__pkg__",
+    ]),
+    deps = [
+        "@org_xprof//xprof/utils:hlo_module_utils",
+    ],
+)
+
+cc_library(
+    name = "xprof_gpu_cost_analysis",
+    hdrs = ["xprof_gpu_cost_analysis.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@org_xprof//xprof/utils:xprof_gpu_cost_analysis",
+    ],
+)
+
+cc_library(
+    name = "tpu_step_breakdown_utils",
+    hdrs = ["tpu_step_breakdown_utils.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:tpu_step_breakdown_utils",
+    ],
+)
+
+cc_library(
+    name = "tpu_step_details_utils",
+    hdrs = ["tpu_step_details_utils.h"],
+    visibility = internal_visibility([]),
+    deps = [
+        "@org_xprof//xprof/utils:tpu_step_details_utils",
     ],
 )

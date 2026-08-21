@@ -18,11 +18,19 @@ limitations under the License.
 // clang-format off
 // Required for IS_MOBILE_PLATFORM
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include "absl/container/flat_hash_map.h"
+#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/platform.h"
 // clang-format on
 
+#include "absl/container/inlined_vector.h"
 #include "absl/memory/memory.h"
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/eager/context.h"
@@ -34,7 +42,6 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/status.h"
-#include "tensorflow/core/lib/gtl/inlined_vector.h"
 #include "tensorflow/core/lib/strings/strcat.h"
 #if !defined(IS_MOBILE_PLATFORM)
 #include "tensorflow/core/distributed_runtime/eager/remote_mgr.h"
@@ -46,112 +53,198 @@ namespace tensorflow {
 class ExecuteNodeArgs : public EagerKernelArgs {
  public:
   explicit ExecuteNodeArgs(int count) : EagerKernelArgs(count) {}
-  ~ExecuteNodeArgs() override;
 
-  Status Init(EagerContext* ctx,
-              const gtl::InlinedVector<TensorHandle*, 4>& op_inputs,
-              const core::RefCountPtr<KernelAndDevice>& kernel);
+  absl::Status Init(EagerContext* ctx,
+                    const absl::InlinedVector<TensorHandle*, 4>& op_inputs,
+                    const core::RefCountPtr<KernelAndDevice>& kernel);
 
-  bool HasRemoteInputs() const override { return has_remote_inputs_; };
+  absl::Status GetLocalArg(const FunctionArgIndex& index,
+                           Tensor* val) const override;
+
+  bool HasRemoteOrPackedInputs() const override {
+    return has_remote_inputs_ || has_packed_inputs_;
+  };
 
 #if !defined(IS_MOBILE_PLATFORM)
-  Status GetRemoteArg(const int index,
-                      eager::RemoteTensorHandle* val) const override {
+  absl::Status GetRemoteArg(const FunctionArgIndex& index,
+                            eager::RemoteTensorHandle* val) const override {
     return serialize_remote_handle_(index, val);
   }
 #endif  // IS_MOBILE_PLATFORM
 
  private:
-  bool has_remote_inputs_ = false;
-  TensorReferenceVector protected_tensors_;
 #if !defined(IS_MOBILE_PLATFORM)
-  std::function<Status(const int, eager::RemoteTensorHandle*)>
+  // Returns whether `handle` is a remote handle or has a remote mirror on
+  // `input_device`
+  bool IsRemote(EagerContext* ctx, Device* input_device, TensorHandle* handle);
+#endif  // IS_MOBILE_PLATFORM
+
+  // Initialize a packed TensorHandle which is the `index`-th argument.
+  absl::Status InitPackedHandle(int index, EagerContext* ctx,
+                                Device* input_device,
+                                TensorHandle* packed_handle);
+
+  bool has_remote_inputs_ = false;
+  bool has_packed_inputs_ = false;
+  // Maps from the index of a packed arg to a list of sub-args.
+  absl::flat_hash_map<int, absl::InlinedVector<TensorValue, 4UL>> packed_args_;
+#if !defined(IS_MOBILE_PLATFORM)
+  std::function<absl::Status(const FunctionArgIndex&,
+                             eager::RemoteTensorHandle*)>
       serialize_remote_handle_;
 #endif  // IS_MOBILE_PLATFORM
 };
 
 class ExecuteNode : public EagerNode {
  public:
-  ExecuteNode(
-      EagerContext* ctx, const gtl::InlinedVector<TensorHandle*, 4>& inputs,
-      const absl::optional<EagerRemoteFunctionParams>& remote_func_params,
-      core::RefCountPtr<KernelAndDevice> kernel,
-      GraphCollector* graph_collector, const DataTypeVector& output_dtypes,
-      CancellationManager* cancellation_manager, bool async,
-      absl::Span<TensorHandle*> retvals)
+  ExecuteNode(EagerContext* ctx,
+              const absl::InlinedVector<TensorHandle*, 4>& inputs,
+              const absl::optional<EagerFunctionParams>& eager_func_params,
+              const core::RefCountPtr<KernelAndDevice>& kernel,
+              GraphCollector* graph_collector,
+              CancellationManager* cancellation_manager,
+              absl::Span<TensorHandle*> retvals,
+              std::optional<ManagedStackTrace> stack_trace)
       : EagerNode(),
         ctx_(ctx),
         inputs_(inputs),
-        remote_func_params_(remote_func_params),
-        kernel_(std::move(kernel)),
+        eager_func_params_(eager_func_params),
+        kernel_(kernel),
         graph_collector_(graph_collector),
         cancellation_manager_(cancellation_manager),
-        async_(async) {
-    // Copy the output handles, since the container for them might get
-    // destroyed.
-    for (auto handle : retvals) {
-      retvals_.push_back(handle);
-    }
+        retvals_(retvals),
+        stack_trace_(stack_trace) {}
 
-    if (async_) {
-      // This is required to ensure that the tensor handles stay alive across
-      // the execution.
-      for (auto handle : inputs_) {
-        handle->Ref();
+  absl::Status Run() override {
+    int i = 0;
+    for (TensorHandle* h : inputs_) {
+      if (h->RefCountIsOne()) {
+        const Device* d = ctx_->CanonicalDevice(kernel_->InputDevice(i));
+        absl::Status s = h->Unprotect(d);
+        if (!s.ok()) {
+          VLOG(1) << "Unable to unprotect tensor: " << s;
+        }
       }
-
-      for (auto handle : retvals_) {
-        handle->Ref();
-      }
+      ++i;
     }
+    return EagerKernelExecute(ctx_, inputs_, eager_func_params_, kernel_,
+                              graph_collector_, cancellation_manager_, retvals_,
+                              stack_trace_);
   }
 
-  ~ExecuteNode() override {
-    if (async_) {
-      for (auto handle : retvals_) {
-        handle->Unref();
-      }
+  void Abort(absl::Status status) override {}
 
-      for (auto handle : inputs_) {
-        handle->Unref();
-      }
-    }
-  }
-
-  Status Run() override {
-    const Status status = EagerKernelExecute(
-        ctx_, inputs_, remote_func_params_, kernel_, graph_collector_,
-        cancellation_manager_, absl::MakeSpan(retvals_));
-    if (!status.ok()) {
-      Abort(status);
-      return status;
-    }
-    // If status is ok, EagerKernelExecute would have called SetTensor on
-    // all the output handles.
-    return Status::OK();
-  }
-
-  void Abort(Status status) override {
-    for (auto handle : retvals_) {
-      handle->Poison(status);
-    }
-  }
-
-  string DebugString() const override {
-    string out = "[ExecuteNode]";
-    strings::StrAppend(&out, " kernel: ", kernel_->name());
+  std::string DebugString() const override {
+    std::string out = "[ExecuteNode]";
+    absl::StrAppend(&out, " kernel: ", kernel_->name());
     return out;
   }
 
  private:
   EagerContext* ctx_;
-  gtl::InlinedVector<TensorHandle*, 4> inputs_;
-  const absl::optional<EagerRemoteFunctionParams> remote_func_params_;
+  const absl::InlinedVector<TensorHandle*, 4>& inputs_;
+  const absl::optional<EagerFunctionParams>& eager_func_params_;
+  const core::RefCountPtr<KernelAndDevice>& kernel_;
+  GraphCollector* graph_collector_;
+  CancellationManager* const cancellation_manager_;
+  absl::Span<TensorHandle*> retvals_;
+  std::optional<ManagedStackTrace> stack_trace_;
+};
+
+class AsyncExecuteNode : public EagerNode {
+ public:
+  AsyncExecuteNode(EagerContext* ctx,
+                   const absl::InlinedVector<TensorHandle*, 4>& inputs,
+                   const absl::optional<EagerFunctionParams>& eager_func_params,
+                   core::RefCountPtr<KernelAndDevice> kernel,
+                   GraphCollector* graph_collector,
+                   CancellationManager* cancellation_manager,
+                   absl::Span<TensorHandle*> retvals,
+                   std::optional<ManagedStackTrace> stack_trace)
+      : EagerNode(),
+        ctx_(ctx),
+        inputs_(inputs),
+        eager_func_params_(eager_func_params),
+        kernel_(std::move(kernel)),
+        graph_collector_(graph_collector),
+        cancellation_manager_(cancellation_manager),
+        stack_trace_(stack_trace) {
+    // Copy the output handles, since the container for them might get
+    // destroyed.
+    for (auto handle : retvals) {
+      handle->Ref();
+      retvals_.push_back(handle);
+    }
+
+    // This is required to ensure that the tensor handles stay alive across
+    // the execution.
+    for (auto handle : inputs_) {
+      handle->Ref();
+    }
+  }
+
+  ~AsyncExecuteNode() override {
+    for (auto handle : retvals_) {
+      handle->Unref();
+    }
+
+    for (auto handle : inputs_) {
+      handle->Unref();
+    }
+  }
+
+  absl::Status Run() override {
+    int i = 0;
+    for (TensorHandle* h : inputs_) {
+      if (h->RefCountIsOne()) {
+        const Device* d = ctx_->CanonicalDevice(kernel_->InputDevice(i));
+        absl::Status s = h->Unprotect(d);
+        if (!s.ok()) {
+          VLOG(1) << "Unable to unprotect tensor: " << s;
+        }
+      }
+      ++i;
+    }
+    absl::Status status = EagerKernelExecute(
+        ctx_, inputs_, eager_func_params_, kernel_, graph_collector_,
+        cancellation_manager_, absl::MakeSpan(retvals_), stack_trace_);
+    if (!status.ok()) {
+      if (stack_trace_.has_value()) {
+        errors::SetStackTrace(
+            status, stack_trace_->ToStackFrames(
+                        {}, {}, /*reverse_traversal=*/false, /*limit=*/-1));
+      }
+      Abort(status);
+      return status;
+    }
+    // If status is ok, EagerKernelExecute would have called SetTensor on
+    // all the output handles.
+    return absl::OkStatus();
+  }
+
+  void Abort(absl::Status status) override {
+    int i = 0;
+    for (auto handle : retvals_) {
+      handle->Poison(status, ctx_->CanonicalDevice(kernel_->OutputDevice(i)));
+      ++i;
+    }
+  }
+
+  std::string DebugString() const override {
+    std::string out = "[AsyncExecuteNode]";
+    absl::StrAppend(&out, " kernel: ", kernel_->name());
+    return out;
+  }
+
+ private:
+  EagerContext* ctx_;
+  absl::InlinedVector<TensorHandle*, 4> inputs_;
+  const absl::optional<EagerFunctionParams> eager_func_params_;
   core::RefCountPtr<KernelAndDevice> kernel_;
   GraphCollector* graph_collector_;
   CancellationManager* const cancellation_manager_;
-  const bool async_;
-  gtl::InlinedVector<TensorHandle*, 2> retvals_;
+  std::optional<ManagedStackTrace> stack_trace_;
+  absl::InlinedVector<TensorHandle*, 2> retvals_;
 };
 
 }  // namespace tensorflow

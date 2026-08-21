@@ -31,16 +31,16 @@ namespace {
 // Returns a vector of StringPieces which are valid as long as input `str`
 // is valid.
 // Note: The single character delimiter is a common case and is implemented as
-// a series of finds in the input string, making it much more effcient than
+// a series of finds in the input string, making it much more efficient than
 // SplitOnCharSet.
 template <typename Predicate>
-std::vector<StringPiece> SplitOnChar(const tstring& str, const char delim,
-                                     Predicate p) {
-  std::vector<StringPiece> result;
-  StringPiece text(str);
+std::vector<absl::string_view> SplitOnChar(const tstring& str, const char delim,
+                                           Predicate p) {
+  std::vector<absl::string_view> result;
+  absl::string_view text(str);
   auto f = text.find(delim);
-  while (f != StringPiece::npos) {
-    StringPiece token = text.substr(0, f);
+  while (f != absl::string_view::npos) {
+    absl::string_view token = text.substr(0, f);
     if (p(token)) {
       result.emplace_back(token);
     }
@@ -58,15 +58,17 @@ std::vector<StringPiece> SplitOnChar(const tstring& str, const char delim,
 // is valid.
 // Based on str_util::Split.
 template <typename Predicate>
-std::vector<StringPiece> SplitOnCharSet(const tstring& str,
-                                        const tstring& delim_set, Predicate p) {
-  std::vector<StringPiece> result;
-  StringPiece text(str);
-  StringPiece delims(delim_set);
+std::vector<absl::string_view> SplitOnCharSet(const tstring& str,
+                                              const tstring& delim_set,
+                                              Predicate p) {
+  std::vector<absl::string_view> result;
+  absl::string_view text(str);
+  absl::string_view delims(delim_set);
   size_t token_start = 0;
   for (size_t i = 0; i < text.size() + 1; i++) {
-    if ((i == text.size()) || (delims.find(text[i]) != StringPiece::npos)) {
-      StringPiece token(text.data() + token_start, i - token_start);
+    if ((i == text.size()) ||
+        (delims.find(text[i]) != absl::string_view::npos)) {
+      absl::string_view token(text.data() + token_start, i - token_start);
       if (p(token)) {
         result.emplace_back(token);
       }
@@ -80,16 +82,17 @@ std::vector<StringPiece> SplitOnCharSet(const tstring& str,
 // Returns a vector of StringPieces which are valid as long as input `str`
 // is valid.
 template <typename Predicate>
-std::vector<StringPiece> Split(const tstring& str, const tstring& delimiter,
-                               Predicate predicate) {
+std::vector<absl::string_view> Split(const tstring& str,
+                                     const tstring& delimiter,
+                                     Predicate predicate) {
   if (str.empty()) {
-    return std::vector<StringPiece>();
+    return std::vector<absl::string_view>();
   }
   if (delimiter.empty()) {
-    std::vector<StringPiece> result;
+    std::vector<absl::string_view> result;
     result.resize(str.size());
     for (size_t i = 0; i < str.size(); ++i) {
-      result[i] = StringPiece(str.data() + i, 1);
+      result[i] = absl::string_view(str.data() + i, 1);
     }
     return result;
   }
@@ -99,8 +102,8 @@ std::vector<StringPiece> Split(const tstring& str, const tstring& delimiter,
   return SplitOnCharSet(str, delimiter, predicate);
 }
 
-std::vector<StringPiece> SplitV2(const tstring& str, StringPiece sep,
-                                 int maxsplit) {
+std::vector<absl::string_view> SplitV2(const tstring& str,
+                                       absl::string_view sep, int maxsplit) {
   // This SplitV2 method matches the behavior of python's str.split:
   //   If sep is given, consecutive delimiters are not grouped together
   //   and are deemed to delimit empty strings (for example, '1,,2'.split(',')
@@ -115,16 +118,16 @@ std::vector<StringPiece> SplitV2(const tstring& str, StringPiece sep,
   //   splitting an empty string or a string consisting of just whitespace
   //   with a None separator returns [].
 
-  std::vector<StringPiece> result;
+  std::vector<absl::string_view> result;
 
-  StringPiece text(str);
+  absl::string_view text(str);
   if (maxsplit == 0) {
     result.emplace_back(text);
     return result;
   }
 
   if (sep.empty()) {
-    StringPiece token;
+    absl::string_view token;
     // Remove leading whitespaces.
     str_util::RemoveLeadingWhitespace(&text);
     int split = 0;
@@ -142,13 +145,13 @@ std::vector<StringPiece> SplitV2(const tstring& str, StringPiece sep,
   auto p = std::search(text.begin(), text.end(), sep.begin(), sep.end());
   int split = 0;
   while (p != text.end()) {
-    StringPiece token = text.substr(0, p - text.begin());
+    absl::string_view token = text.substr(0, p - text.begin());
     result.push_back(token);
     text.remove_prefix(token.size());
     text.remove_prefix(sep.size());
     ++split;
     if (maxsplit > 0 && split == maxsplit) {
-      result.push_back(StringPiece(text));
+      result.push_back(absl::string_view(text));
       return result;
     }
     p = std::search(text.begin(), text.end(), sep.begin(), sep.end());
@@ -175,34 +178,35 @@ class StringSplitOp : public OpKernel {
     const Tensor* input_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("input", &input_tensor));
     OP_REQUIRES(ctx, TensorShapeUtils::IsVector(input_tensor->shape()),
-                errors::InvalidArgument("input must be a vector, got shape: ",
-                                        input_tensor->shape().DebugString()));
+                absl::InvalidArgumentError(
+                    absl::StrCat("input must be a vector, got shape: ",
+                                 input_tensor->shape().DebugString())));
 
     const auto input_vec = input_tensor->vec<tstring>();
-    const int64 batch_size = input_vec.dimension(0);
+    const int64_t batch_size = input_vec.dimension(0);
 
     const Tensor* delimiter_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("delimiter", &delimiter_tensor));
-    OP_REQUIRES(
-        ctx, TensorShapeUtils::IsScalar(delimiter_tensor->shape()),
-        errors::InvalidArgument("delimiter must be a scalar, got shape: ",
-                                delimiter_tensor->shape().DebugString()));
+    OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(delimiter_tensor->shape()),
+                absl::InvalidArgumentError(
+                    absl::StrCat("delimiter must be a scalar, got shape: ",
+                                 delimiter_tensor->shape().DebugString())));
     const auto delimiter_vec = delimiter_tensor->flat<tstring>();
     const tstring& delimiter = delimiter_vec(0);
     // Empty delimiter means split the input character by character.
-    std::vector<StringPiece> tokens;
+    std::vector<absl::string_view> tokens;
     // Guess that we'll be unpacking a handful of tokens per example.
     static constexpr int kReserveSize = 4;
     tokens.reserve(batch_size * kReserveSize);
 
-    int64 output_size = 0;
-    int64 max_num_entries = 0;
-    std::vector<int64> num_indices(batch_size);
-    for (int64 i = 0; i < batch_size; ++i) {
-      std::vector<StringPiece> parts =
+    int64_t output_size = 0;
+    int64_t max_num_entries = 0;
+    std::vector<int64_t> num_indices(batch_size);
+    for (int64_t i = 0; i < batch_size; ++i) {
+      std::vector<absl::string_view> parts =
           skip_empty_ ? Split(input_vec(i), delimiter, str_util::SkipEmpty())
                       : Split(input_vec(i), delimiter, str_util::AllowEmpty());
-      int64 n_entries = parts.size();
+      int64_t n_entries = parts.size();
       num_indices[i] = n_entries;
       output_size += n_entries;
       max_num_entries = std::max(max_num_entries, n_entries);
@@ -219,9 +223,9 @@ class StringSplitOp : public OpKernel {
     Tensor* sp_shape_t;
     OP_REQUIRES_OK(ctx, ctx->allocate_output(2, TensorShape({2}), &sp_shape_t));
 
-    auto sp_indices = sp_indices_t->matrix<int64>();
+    auto sp_indices = sp_indices_t->matrix<int64_t>();
     auto sp_tokens = sp_tokens_t->vec<tstring>();
-    auto sp_shape = sp_shape_t->vec<int64>();
+    auto sp_shape = sp_shape_t->vec<int64_t>();
     sp_shape(0) = batch_size;
     sp_shape(1) = max_num_entries;
     size_t c = 0;
@@ -250,30 +254,33 @@ class StringSplitV2Op : public OpKernel {
     const Tensor* input_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("input", &input_tensor));
     OP_REQUIRES(ctx, TensorShapeUtils::IsVector(input_tensor->shape()),
-                errors::InvalidArgument("input must be a vector, got shape: ",
-                                        input_tensor->shape().DebugString()));
+                absl::InvalidArgumentError(
+                    absl::StrCat("input must be a vector, got shape: ",
+                                 input_tensor->shape().DebugString())));
 
     const auto input_vec = input_tensor->vec<tstring>();
-    const int64 batch_size = input_vec.dimension(0);
+    const int64_t batch_size = input_vec.dimension(0);
 
     const Tensor* sep_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("sep", &sep_tensor));
     OP_REQUIRES(ctx, TensorShapeUtils::IsScalar(sep_tensor->shape()),
-                errors::InvalidArgument("sep must be a scalar, got shape: ",
-                                        sep_tensor->shape().DebugString()));
+                absl::InvalidArgumentError(
+                    absl::StrCat("sep must be a scalar, got shape: ",
+                                 sep_tensor->shape().DebugString())));
     const auto sep_vec = sep_tensor->flat<tstring>();
-    StringPiece sep(sep_vec(0));
-    std::vector<StringPiece> tokens;
+    absl::string_view sep(sep_vec(0));
+    std::vector<absl::string_view> tokens;
     // Guess that we'll be unpacking a handful of tokens per example.
     static constexpr int kReserveSize = 4;
     tokens.reserve(batch_size * kReserveSize);
 
-    int64 output_size = 0;
-    int64 max_num_entries = 0;
-    std::vector<int64> num_indices(batch_size);
-    for (int64 i = 0; i < batch_size; ++i) {
-      std::vector<StringPiece> parts = SplitV2(input_vec(i), sep, maxsplit_);
-      int64 n_entries = parts.size();
+    int64_t output_size = 0;
+    int64_t max_num_entries = 0;
+    std::vector<int64_t> num_indices(batch_size);
+    for (int64_t i = 0; i < batch_size; ++i) {
+      std::vector<absl::string_view> parts =
+          SplitV2(input_vec(i), sep, maxsplit_);
+      int64_t n_entries = parts.size();
       num_indices[i] = n_entries;
       output_size += n_entries;
       max_num_entries = std::max(max_num_entries, n_entries);
@@ -289,9 +296,9 @@ class StringSplitV2Op : public OpKernel {
     Tensor* sp_shape_t;
     OP_REQUIRES_OK(ctx, ctx->allocate_output(2, TensorShape({2}), &sp_shape_t));
 
-    auto sp_indices = sp_indices_t->matrix<int64>();
+    auto sp_indices = sp_indices_t->matrix<int64_t>();
     auto sp_tokens = sp_tokens_t->vec<tstring>();
-    auto sp_shape = sp_shape_t->vec<int64>();
+    auto sp_shape = sp_shape_t->vec<int64_t>();
     sp_shape(0) = batch_size;
     sp_shape(1) = max_num_entries;
     size_t c = 0;

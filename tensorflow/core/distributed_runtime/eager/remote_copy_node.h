@@ -16,13 +16,15 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_REMOTE_COPY_NODE_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_REMOTE_COPY_NODE_H_
 
-#include "tensorflow/core/common_runtime/device.h"
+#include <memory>
+#include <vector>
+
+#include "absl/synchronization/notification.h"
 #include "tensorflow/core/common_runtime/eager/eager_executor.h"
 #include "tensorflow/core/common_runtime/eager/eager_operation.h"
 #include "tensorflow/core/common_runtime/eager/tensor_handle.h"
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/tensor.h"
-#include "tensorflow/core/lib/core/status.h"
 
 namespace tensorflow {
 namespace eager {
@@ -61,23 +63,23 @@ namespace eager {
 class RemoteCopyNode : public AsyncEagerNode {
  public:
   RemoteCopyNode(EagerContext* ctx, EagerExecutor* executor, TensorHandle* src,
-                 TensorHandle* dst, Device* recv_device, uint64 recv_op_id);
+                 TensorHandle* dst, Device* recv_device, uint64_t recv_op_id);
 
   ~RemoteCopyNode() override;
 
-  Status Prepare() override;
+  absl::Status Prepare() override;
 
   void RunAsync(StatusCallback done) override;
 
-  void Abort(Status status) override;
+  void Abort(absl::Status status) override;
 
-  string DebugString() const override {
-    string out = "[RemoteCopyNode]";
-    strings::StrAppend(&out, " send_device: ", send_device_->name());
-    strings::StrAppend(&out, ", recv_device: ", recv_device_->name());
-    strings::StrAppend(&out, ", send_tensor: ", src_->DebugString());
-    strings::StrAppend(
-        &out, ", recv_tensor: ", captured_state_->dst()->DebugString());
+  std::string DebugString() const override {
+    std::string out = "[RemoteCopyNode]";
+    absl::StrAppend(&out, " send_device: ", send_device_->name());
+    absl::StrAppend(&out, ", recv_device: ", recv_device_->name());
+    absl::StrAppend(&out, ", send_tensor: ", src_->DebugString());
+    absl::StrAppend(&out,
+                    ", recv_tensor: ", captured_state_->dst()->DebugString());
     return out;
   }
 
@@ -89,7 +91,7 @@ class RemoteCopyNode : public AsyncEagerNode {
   void StartSend();
 
   // Synchronously runs local send `op` and returns its status.
-  Status RunLocalSend(EagerOperation* op);
+  absl::Status RunLocalSend(EagerOperation* op);
 
   // Runs the _Recv operation locally or remotely.
   // An error return value indicates that _Recv did not run successfully. It
@@ -105,7 +107,7 @@ class RemoteCopyNode : public AsyncEagerNode {
 
   // Synchronously runs local receive `op` and returns its status.
   // Does not wait for the send to complete before running receive.
-  Status RunLocalRecv(EagerOperation* op, std::vector<Tensor>* outputs);
+  absl::Status RunLocalRecv(EagerOperation* op, std::vector<Tensor>* outputs);
 
   // Waits for send to complete, then issues remote receive `op` and
   // returns its status.
@@ -121,6 +123,9 @@ class RemoteCopyNode : public AsyncEagerNode {
   // SendTensor RPC *on the receiver*.
   void StartRemoteSendTensor(StatusCallback done);
 
+  // Send a local packed TensorHandle to a remote device.
+  void StartSendPackedHandle(StatusCallback done);
+
   // State that is captured by Send and/or Recv callbacks (depending on which
   // one(s) is remote) and outlives this node in the case of remote->remote
   // copy.
@@ -129,12 +134,12 @@ class RemoteCopyNode : public AsyncEagerNode {
     explicit CapturedSharedState(TensorHandle* d) : dst_(d) { dst_->Ref(); }
     ~CapturedSharedState() { dst_->Unref(); }
 
-    void SetSendStatus(Status status) {
+    void SetSendStatus(absl::Status status) {
       send_status_.Update(status);
       send_done_.Notify();
     }
 
-    Status GetSendStatus() {
+    absl::Status GetSendStatus() {
       send_done_.WaitForNotification();
       return send_status_;
     }
@@ -152,8 +157,8 @@ class RemoteCopyNode : public AsyncEagerNode {
     CancellationManager recv_cancellation_;
     // send_status_ is safe to read only after send_done_.WaitForNotification()
     // has returned.
-    Status send_status_;
-    Notification send_done_;
+    absl::Status send_status_;
+    absl::Notification send_done_;
     TensorShape src_shape_;
   };
 
@@ -162,8 +167,8 @@ class RemoteCopyNode : public AsyncEagerNode {
   EagerExecutor* const executor_;
   Device* const send_device_;
   Device* const recv_device_;
-  const string wire_id_;
-  const uint64 recv_op_id_;
+  const std::string wire_id_;
+  const uint64_t recv_op_id_;
 
   std::shared_ptr<CapturedSharedState> captured_state_;
   bool started_;

@@ -14,40 +14,51 @@ limitations under the License.
 ==============================================================================*/
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <variant>
 
-#include "absl/memory/memory.h"
-#include "include/pybind11/pybind11.h"
-#include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/profiler_session.h"
-#include "tensorflow/core/profiler/rpc/client/capture_profile.h"
+#include "absl/status/status.h"
+#include "pybind11/pybind11.h"  // from @pybind11
 #include "tensorflow/core/profiler/rpc/profiler_server.h"
 #include "tensorflow/python/lib/core/pybind11_status.h"
+#include "tensorflow/python/profiler/internal/profiler_pywrap_impl.h"
+#include "xprof/convert/repository.h"  // from @org_xprof
+#include "xprof/convert/tool_options.h"  // from @org_xprof
+#include "xprof/convert/xplane_to_tools_data.h"  // from @org_xprof
 
 namespace py = ::pybind11;
 
 namespace {
 
-class ProfilerSessionWrapper {
- public:
-  void Start() {
-    session_ = tensorflow::ProfilerSession::Create();
-    tensorflow::MaybeRaiseRegisteredFromStatus(session_->Status());
-  }
+using ::tensorflow::profiler::ToolOptions;
+using ::tensorflow::profiler::pywrap::ProfilerSessionWrapper;
 
-  py::bytes Stop() {
-    tensorflow::string content;
-    if (session_ != nullptr) {
-      tensorflow::Status status = session_->SerializeToString(&content);
-      session_.reset();
-      tensorflow::MaybeRaiseRegisteredFromStatus(status);
+// These must be called under GIL because it reads Python objects. Reading
+// Python objects require GIL because the objects can be mutated by other Python
+// threads. In addition, Python objects are reference counted; reading py::dict
+// will increase its reference count.
+ToolOptions ToolOptionsFromPythonDict(const py::dict& dictionary) {
+  ToolOptions map;
+  for (const auto& item : dictionary) {
+    std::variant<bool, int, std::string> value;
+    try {
+      value = item.second.cast<bool>();
+    } catch (...) {
+      try {
+        value = item.second.cast<int>();
+      } catch (...) {
+        try {
+          value = item.second.cast<std::string>();
+        } catch (...) {
+          continue;
+        }
+      }
     }
-    // The content is not valid UTF-8, so it must be converted to bytes.
-    return py::bytes(content);
+    map.emplace(item.first.cast<std::string>(), value);
   }
-
- private:
-  std::unique_ptr<tensorflow::ProfilerSession> session_;
-};
+  return map;
+}
 
 }  // namespace
 
@@ -55,39 +66,46 @@ PYBIND11_MODULE(_pywrap_profiler, m) {
   py::class_<ProfilerSessionWrapper> profiler_session_class(m,
                                                             "ProfilerSession");
   profiler_session_class.def(py::init<>())
-      .def("start", &ProfilerSessionWrapper::Start)
-      .def("stop", &ProfilerSessionWrapper::Stop);
+      .def("start",
+           [](ProfilerSessionWrapper& wrapper, const char* logdir,
+              const py::dict& options) {
+             absl::Status status;
+             ToolOptions tool_options = ToolOptionsFromPythonDict(options);
+             {
+               py::gil_scoped_release release;
+               status = wrapper.Start(logdir, tool_options);
+             }
+             // Py_INCREF and Py_DECREF must be called holding the GIL.
+             tensorflow::MaybeRaiseRegisteredFromStatus(status);
+           })
+      .def("stop",
+           [](ProfilerSessionWrapper& wrapper) {
+             std::string content;
+             absl::Status status;
+             {
+               py::gil_scoped_release release;
+               status = wrapper.Stop(&content);
+             }
+             // Py_INCREF and Py_DECREF must be called holding the GIL.
+             tensorflow::MaybeRaiseRegisteredFromStatus(status);
+             // The content is not valid UTF-8. It must be converted to bytes.
+             return py::bytes(content);
+           })
+      .def("export_to_tb", [](ProfilerSessionWrapper& wrapper) {
+        absl::Status status;
+        {
+          py::gil_scoped_release release;
+          status = wrapper.ExportToTensorBoard();
+        }
+        // Py_INCREF and Py_DECREF must be called holding the GIL.
+        tensorflow::MaybeRaiseRegisteredFromStatus(status);
+      });
 
-  m.def("start_profiler_server", [](int port) {
-    auto profiler_server = absl::make_unique<tensorflow::ProfilerServer>();
+  m.def("start_server", [](int port) {
+    auto profiler_server = std::make_unique<tsl::profiler::ProfilerServer>();
     profiler_server->StartProfilerServer(port);
     // Intentionally release profiler server. Should transfer ownership to
     // caller instead.
     profiler_server.release();
-  });
-
-  m.def("trace", [](const char* service_addr, const char* logdir,
-                    const char* worker_list, bool include_dataset_ops,
-                    int duration_ms, int num_tracing_attempts) {
-    tensorflow::Status status =
-        tensorflow::profiler::ValidateHostPortPair(service_addr);
-    tensorflow::MaybeRaiseRegisteredFromStatus(status);
-    status = tensorflow::profiler::Trace(service_addr, logdir, worker_list,
-                                         include_dataset_ops, duration_ms,
-                                         num_tracing_attempts);
-    tensorflow::MaybeRaiseRegisteredFromStatus(status);
-  });
-
-  m.def("monitor", [](const char* service_addr, int duration_ms,
-                      int monitoring_level, bool display_timestamp) {
-    tensorflow::Status status =
-        tensorflow::profiler::ValidateHostPortPair(service_addr);
-    tensorflow::MaybeRaiseRegisteredFromStatus(status);
-    tensorflow::string content;
-    status = tensorflow::profiler::Monitor(service_addr, duration_ms,
-                                           monitoring_level, display_timestamp,
-                                           &content);
-    tensorflow::MaybeRaiseRegisteredFromStatus(status);
-    return content;
   });
 };

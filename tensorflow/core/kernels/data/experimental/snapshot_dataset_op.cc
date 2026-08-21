@@ -1,4 +1,4 @@
-/* Copyright 2019 The TensorFlow Authors. All Rights Reserved.
+/* Copyright 2020 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -12,75 +12,805 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <random>
+#include "tensorflow/core/kernels/data/experimental/snapshot_dataset_op.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
+#include "absl/time/time.h"
+#include "tensorflow/core/data/hash_utils.h"
+#include "tensorflow/core/data/serialization_utils.h"
+#include "tensorflow/core/data/snapshot_utils.h"
+#include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/dataset.h"
+#include "tensorflow/core/framework/dataset_options.pb.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/stats_aggregator.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor.pb.h"  // NOLINT
-#include "tensorflow/core/grappler/graph_view.h"
-#include "tensorflow/core/kernels/data/dataset_utils.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/coding.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/raw_coding.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
-#include "tensorflow/core/lib/hash/hash.h"
-#include "tensorflow/core/lib/io/buffered_inputstream.h"
 #include "tensorflow/core/lib/io/compression.h"
-#include "tensorflow/core/lib/io/path.h"
-#include "tensorflow/core/lib/io/random_inputstream.h"
-#include "tensorflow/core/platform/file_system.h"
-#if !defined(IS_SLIM_BUILD)
-#include "tensorflow/core/lib/io/snappy/snappy_inputbuffer.h"
-#include "tensorflow/core/lib/io/snappy/snappy_outputbuffer.h"
-#include "tensorflow/core/lib/io/zlib_compression_options.h"
-#include "tensorflow/core/lib/io/zlib_inputstream.h"
-#include "tensorflow/core/lib/io/zlib_outputbuffer.h"
-#endif  // IS_SLIM_BUILD
-#include "tensorflow/core/lib/random/random.h"
-#include "tensorflow/core/lib/strings/base64.h"
-#include "tensorflow/core/lib/strings/proto_serialization.h"
-#include "tensorflow/core/lib/strings/strcat.h"
-#include "tensorflow/core/lib/strings/stringprintf.h"
 #include "tensorflow/core/platform/cord.h"
-#include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/stringprintf.h"
 #include "tensorflow/core/profiler/lib/traceme.h"
-#include "tensorflow/core/protobuf/data/experimental/snapshot.pb.h"
-#include "tensorflow/core/util/batch_util.h"
-#include "tensorflow/core/util/ptr_util.h"
+#include "tensorflow/core/protobuf/snapshot.pb.h"
 
 namespace tensorflow {
 namespace data {
 namespace experimental {
+
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kDatasetType;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kOutputTypes;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kOutputShapes;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kCompression;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kReaderPrefix;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kWriterPrefix;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kHashValid;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kHash;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kCompressionAuto;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kReaderFunc;
+/* static */ constexpr const char* const SnapshotDatasetV2Op::kShardFunc;
+/* static */ constexpr const char* const
+    SnapshotDatasetV2Op::kReaderFuncOtherArgs;
+/* static */ constexpr const char* const
+    SnapshotDatasetV2Op::kShardFuncOtherArgs;
+/* static */ constexpr const char* const
+    SnapshotDatasetV2Op::kReaderFuncTarguments;
+/* static */ constexpr const char* const
+    SnapshotDatasetV2Op::kShardFuncTarguments;
+/* static */ constexpr const int SnapshotDatasetV2Op::kFileFormatVersion;
+
+// ==== Snapshot Implementation ====
+
+/* The current snapshot on-disk layout is as follows:
+ *   /user/specified/path/
+ *     - graphhash1/
+ *       - snapshot.metadata  // metadata file
+ *       - run1/
+ *         - 00000000.shard/  // shard index
+ *           // new checkpoint files are created on all threads at once, either
+ *           // when a file gets too big, or when a TF checkpoint happens.
+ *           - 00000000.snapshot  // checkpoint file 0
+ *           - 00000001.snapshot  // checkpoint file 1
+ *           - ...
+ *         - 00000001.shard/
+ *           - 00000000.snapshot
+ *           - 00000001.snapshot
+ *           - ...
+ *         - 00000002.shard/
+ *           - 00000000.snapshot
+ *           - 00000001.snapshot
+ *           - ...
+ *           ...
+ *       - run2/
+ *           ...
+ *     - graphhash2/
+ *       ...
+ *     - graphhash3/
+ *       ...
+ */
+
+class SnapshotDatasetV2Op::Dataset : public DatasetBase {
+ public:
+  Dataset(OpKernelContext* ctx, const DatasetBase* input, uint64_t hash,
+          const std::string& path, const std::string& compression,
+          const std::string& reader_prefix, const std::string& writer_prefix,
+          std::unique_ptr<CapturedFunction> reader_func,
+          std::unique_ptr<CapturedFunction> shard_func)
+      : DatasetBase(DatasetContext(ctx)),
+        input_(input),
+        hash_(hash),
+        path_(path),
+        compression_(compression),
+        reader_prefix_(reader_prefix),
+        writer_prefix_(writer_prefix),
+        reader_func_(std::move(reader_func)),
+        shard_func_(std::move(shard_func)) {
+    input_->Ref();
+  }
+
+  ~Dataset() override { input_->Unref(); }
+
+  std::unique_ptr<IteratorBase> MakeIteratorInternal(
+      const std::string& prefix) const override {
+    return std::make_unique<Iterator>(
+        Iterator::Params{this, absl::StrCat(prefix, "::Snapshot")});
+  }
+
+  absl::Status MakeSplitProviders(std::vector<std::unique_ptr<SplitProvider>>*
+                                      split_providers) const override {
+    return absl::UnimplementedError(
+        "Splitting is not implemented for snapshot datasets.");
+  }
+
+  const DataTypeVector& output_dtypes() const override {
+    return input_->output_dtypes();
+  }
+
+  const std::vector<PartialTensorShape>& output_shapes() const override {
+    return input_->output_shapes();
+  }
+
+  std::string DebugString() const override {
+    return name_utils::DatasetDebugString(kDatasetType);
+  }
+
+  int64_t CardinalityInternal(CardinalityOptions options) const override {
+    return input_->Cardinality();
+  }
+
+  absl::Status InputDatasets(
+      std::vector<const DatasetBase*>* inputs) const override {
+    inputs->push_back(input_);
+    return absl::OkStatus();
+  }
+
+  absl::Status CheckExternalState() const override {
+    return input_->CheckExternalState();
+  }
+
+ protected:
+  absl::Status AsGraphDefInternal(SerializationContext* ctx,
+                                  DatasetGraphDefBuilder* b,
+                                  Node** output) const override {
+    Node* input_graph_node = nullptr;
+    TF_RETURN_IF_ERROR(b->AddInputDataset(ctx, input_, &input_graph_node));
+
+    Node* path = nullptr;
+    TF_RETURN_IF_ERROR(b->AddScalar(path_, &path));
+
+    std::vector<Node*> reader_func_other_args;
+    DataTypeVector reader_func_other_args_types;
+    TF_RETURN_IF_ERROR(reader_func_->AddToGraph(ctx, b, &reader_func_other_args,
+                                                &reader_func_other_args_types));
+
+    std::vector<Node*> shard_func_other_args;
+    DataTypeVector shard_func_other_args_types;
+    TF_RETURN_IF_ERROR(shard_func_->AddToGraph(ctx, b, &shard_func_other_args,
+                                               &shard_func_other_args_types));
+
+    AttrValue compression_attr;
+    b->BuildAttrValue(compression_, &compression_attr);
+
+    AttrValue reader_prefix_attr;
+    b->BuildAttrValue(reader_prefix_, &reader_prefix_attr);
+
+    AttrValue writer_prefix_attr;
+    b->BuildAttrValue(writer_prefix_, &writer_prefix_attr);
+
+    AttrValue hash_valid_attr;
+    b->BuildAttrValue(true, &hash_valid_attr);
+
+    AttrValue hash_attr;
+    b->BuildAttrValue(static_cast<int64_t>(hash_), &hash_attr);
+
+    AttrValue reader_func_attr;
+    b->BuildAttrValue(reader_func_->func(), &reader_func_attr);
+
+    AttrValue shard_func_attr;
+    b->BuildAttrValue(shard_func_->func(), &shard_func_attr);
+
+    AttrValue reader_func_arguments_types_attr;
+    b->BuildAttrValue(reader_func_other_args_types,
+                      &reader_func_arguments_types_attr);
+
+    AttrValue shard_func_arguments_types_attr;
+    b->BuildAttrValue(shard_func_other_args_types,
+                      &shard_func_arguments_types_attr);
+
+    return b->AddDataset(
+        this,
+        /*inputs=*/
+        {std::make_pair(0, input_graph_node), std::make_pair(1, path)},
+        /*list_inputs=*/
+        {std::make_pair(2, reader_func_other_args),
+         std::make_pair(3, shard_func_other_args)},
+        /*attrs=*/
+        {{kCompression, compression_attr},
+         {kReaderPrefix, reader_prefix_attr},
+         {kWriterPrefix, writer_prefix_attr},
+         {kHashValid, hash_valid_attr},
+         {kHash, hash_attr},
+         {kReaderFunc, reader_func_attr},
+         {kShardFunc, shard_func_attr},
+         {kReaderFuncTarguments, reader_func_arguments_types_attr},
+         {kShardFuncTarguments, shard_func_arguments_types_attr}},
+        output);
+  }
+
+ private:
+  const DatasetBase* input_;
+  const uint64_t hash_;
+  const tstring path_;
+  const std::string compression_;
+  const std::string reader_prefix_;
+  const std::string writer_prefix_;
+
+  std::unique_ptr<CapturedFunction> reader_func_;
+  std::unique_ptr<CapturedFunction> shard_func_;
+
+  class Reader : public DatasetIterator<Dataset> {
+   public:
+    static constexpr const char* const kIteratorName = "Reader";
+
+    Reader(const Params& params, int64_t start_index)
+        : DatasetIterator<Dataset>(params), start_index_(start_index) {}
+
+    absl::Status Initialize(IteratorContext* ctx) override {
+      mutex_lock l(mu_);
+
+      TF_RETURN_IF_ERROR(dataset()->reader_func_->Instantiate(
+          ctx, &instantiated_reader_func_));
+
+      auto hash_dir = snapshot_util::HashDirectory(
+          io::JoinPath(dataset()->reader_prefix_, dataset()->path_),
+          dataset()->hash_);
+      bool metadata_file_exists;
+      experimental::SnapshotMetadataRecord metadata;
+      TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+          ctx->env(), hash_dir, &metadata, &metadata_file_exists));
+
+      auto run_dir = snapshot_util::RunDirectory(hash_dir, metadata.run_id());
+
+      std::vector<std::string> snapshot_shard_dirs;
+      TF_RETURN_IF_ERROR(ctx->env()->GetMatchingPaths(
+          io::JoinPath(run_dir,
+                       absl::StrFormat("%s%s", "*",
+                                       snapshot_util::kShardDirectorySuffix)),
+          &snapshot_shard_dirs));
+      std::sort(snapshot_shard_dirs.begin(), snapshot_shard_dirs.end());
+
+      DatasetBase* dataset_of_snapshot_files;
+      TF_RETURN_IF_ERROR(snapshot_util::Reader::MakeNestedDataset(
+          ctx->env(), snapshot_shard_dirs, dataset()->compression_,
+          metadata.version(), dataset()->output_dtypes(),
+          dataset()->output_shapes(), start_index_,
+          &dataset_of_snapshot_files));
+
+      Tensor input_dataset_tensor(DT_VARIANT, TensorShape({}));
+      TF_RETURN_IF_ERROR(StoreDatasetInVariantTensor(dataset_of_snapshot_files,
+                                                     &input_dataset_tensor));
+
+      std::vector<Tensor> reader_input;
+      std::vector<Tensor> reader_output;
+      reader_input.push_back(std::move(input_dataset_tensor));
+
+      // NOTE: We intentionally ignore resource modeling outside GetNext().
+      TF_RETURN_IF_ERROR(instantiated_reader_func_->Run(
+          ctx, std::move(reader_input), &reader_output, /*node=*/nullptr));
+      if (reader_output.size() != 1) {
+        return absl::InvalidArgumentError(
+            "reader_func returns more than one argument.");
+      }
+      TF_RETURN_IF_ERROR(
+          GetDatasetFromVariantTensor(reader_output[0], &input_));
+      return input_->MakeIterator(ctx, this, prefix(), &input_impl_);
+    }
+
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
+      mutex_lock l(mu_);
+      return input_impl_->GetNext(ctx, out_tensors, end_of_sequence);
+    }
+
+   protected:
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
+      // We do not need to checkpoint the reader as we are rebuilding the
+      // reader datasets from information that is already saved by the main
+      // iterator.
+      return absl::OkStatus();
+    }
+
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
+      return absl::OkStatus();
+    }
+
+   private:
+    const int64_t start_index_;
+
+    mutex mu_;
+
+    std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
+
+    DatasetBase* input_ TF_GUARDED_BY(mu_) = nullptr;
+
+    std::unique_ptr<InstantiatedCapturedFunction> instantiated_reader_func_
+        TF_GUARDED_BY(mu_);
+  };
+
+  class Writer : public DatasetIterator<Dataset> {
+   public:
+    static constexpr const char* const kIteratorName = "Writer";
+    static constexpr const char* const kRunId = "run_id";
+    static constexpr const char* const kCurrentCheckpointId =
+        "current_checkpoint_id";
+
+    explicit Writer(const Params& params)
+        : DatasetIterator<Dataset>(params),
+          writers_closed_(false),
+          run_id_(0),
+          current_checkpoint_id_(0) {}
+
+    ~Writer() override {
+      mutex_lock l(mu_);
+      SignalEOF(true);
+    }
+
+    absl::Status Initialize(IteratorContext* ctx) override {
+      mutex_lock l(mu_);
+      TF_RETURN_IF_ERROR(
+          dataset()->shard_func_->Instantiate(ctx, &instantiated_shard_func_));
+
+      return dataset()->input_->MakeIterator(
+          ctx, this, absl::StrCat(prefix(), "::WriterIterator"), &input_impl_);
+    }
+
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
+      *end_of_sequence = false;
+      snapshot_util::AsyncWriter* current_writer;
+
+      {
+        std::vector<Tensor> output_tensors;
+        mutex_lock l(mu_);
+
+        // We initialize late here because restoring from checkpoint comes
+        // after the Initialize call. We cannot initialize within
+        // Initialize() because we cannot determine whether we should
+        // overwrite an existing metadata file or not before `RestoreInternal`
+        // is potentially called.
+        if (run_dir_.empty()) {
+          run_id_ = random::New64();
+
+          // Creates the run directory.
+          run_dir_ = snapshot_util::RunDirectory(
+              snapshot_util::HashDirectory(
+                  io::JoinPath(dataset()->writer_prefix_, dataset()->path_),
+                  dataset()->hash_),
+              run_id_);
+          TF_RETURN_IF_ERROR(ctx->env()->RecursivelyCreateDir(run_dir_));
+          TF_RETURN_IF_ERROR(
+              WriteMetadataFile(ctx->env(), /*finalized=*/false));
+        }
+
+        // Writers have either encountered an error or are closed.
+        {
+          mutex_lock wsl(writer_status_mu_);
+          if (!writer_status_.ok() || writers_closed_) {
+            *end_of_sequence = true;
+            return writer_status_;
+          }
+        }
+
+        TF_RETURN_IF_ERROR(
+            input_impl_->GetNext(ctx, out_tensors, end_of_sequence));
+
+        // Finalize metadata file when we are at the end of the iterator.
+        if (*end_of_sequence) {
+          SignalEOF(/*mark_closed=*/true);
+          {
+            mutex_lock wsl(writer_status_mu_);
+            TF_RETURN_IF_ERROR(writer_status_);
+          }
+          return WriteMetadataFile(ctx->env(), /*finalized=*/true);
+        }
+
+        int64_t shard_index = 0;
+        TF_RETURN_IF_ERROR(GetShardIndex(ctx, *out_tensors, &shard_index));
+
+        // If the index does not exist, we will start a new thread.
+        if (writers_.count(shard_index) == 0) {
+          auto snapshot_shard_directory =
+              snapshot_util::ShardDirectory(run_dir_, shard_index);
+          auto writer = std::make_unique<snapshot_util::AsyncWriter>(
+              ctx->env(), shard_index, snapshot_shard_directory,
+              current_checkpoint_id_, dataset()->compression_,
+              kFileFormatVersion, dataset()->output_dtypes(),
+              [this](absl::Status s) {
+                if (!s.ok()) {
+                  LOG(ERROR) << "AsyncWriter in snapshot writer failed: " << s;
+                  mutex_lock l(writer_status_mu_);
+                  writer_status_ = s;
+                }
+              });
+          writers_.insert({shard_index, std::move(writer)});
+        }
+        current_writer = writers_[shard_index].get();
+      }
+
+      current_writer->Write(*out_tensors);
+      return absl::OkStatus();
+    }
+
+   protected:
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
+      mutex_lock l(mu_);
+      TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kRunId),
+                                             static_cast<int64_t>(run_id_)));
+      TF_RETURN_IF_ERROR(
+          writer->WriteScalar(full_name(kCurrentCheckpointId),
+                              static_cast<int64_t>(current_checkpoint_id_)));
+      SignalEOF(/*mark_closed=*/false);
+      writers_.clear();
+      current_checkpoint_id_++;
+      return SaveInput(ctx, writer, input_impl_);
+    }
+
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
+      mutex_lock l(mu_);
+      int64_t run_id_signed;
+      int64_t current_checkpoint_id;
+
+      TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kRunId), &run_id_signed));
+      TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kCurrentCheckpointId),
+                                            &current_checkpoint_id));
+
+      run_id_ = static_cast<uint64_t>(run_id_signed);
+      run_dir_ = snapshot_util::RunDirectory(
+          snapshot_util::HashDirectory(
+              io::JoinPath(dataset()->writer_prefix_, dataset()->path_),
+              dataset()->hash_),
+          run_id_);
+      current_checkpoint_id_ = static_cast<uint64_t>(current_checkpoint_id);
+
+      return RestoreInput(ctx, reader, input_impl_);
+    }
+
+   private:
+    absl::Status GetShardIndex(IteratorContext* ctx,
+                               const std::vector<Tensor>& tensors,
+                               int64_t* shard_index)
+        TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      std::vector<Tensor> output_tensors;
+
+      // Run the shard function
+      TF_RETURN_IF_ERROR(instantiated_shard_func_->RunWithBorrowedArgs(
+          ctx, tensors, &output_tensors, model_node()));
+
+      if (output_tensors.size() != 1 || output_tensors[0].dtype() != DT_INT64 ||
+          output_tensors[0].NumElements() != 1) {
+        return absl::InvalidArgumentError(
+            "`shard_func` must return a scalar int64.");
+      }
+
+      // Create writable files if we see an index bigger than our current
+      // files.
+      *shard_index = output_tensors[0].flat<int64_t>()(0);
+      return absl::OkStatus();
+    }
+
+    absl::Status WriteMetadataFile(Env* env, bool finalized)
+        TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      DCHECK(!run_dir_.empty());
+
+      experimental::SnapshotMetadataRecord metadata;
+      metadata.set_creation_timestamp(EnvTime::NowMicros());
+      metadata.set_graph_hash(absl::StrCat(dataset()->hash_));
+      metadata.set_run_id(absl::StrCat(run_id_));
+      metadata.set_version(kFileFormatVersion);
+      for (const auto& output_dtype : dataset()->output_dtypes()) {
+        metadata.add_dtype(output_dtype);
+      }
+      metadata.set_finalized(finalized);
+      tstring hash_directory = io::JoinPath(
+          dataset()->writer_prefix_,
+          snapshot_util::HashDirectory(dataset()->path_, dataset()->hash_));
+
+      return snapshot_util::WriteMetadataFile(env, hash_directory, &metadata);
+    }
+
+    void SignalEOF(bool mark_closed) TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      if (!writers_closed_) {
+        // Push the end of sequence signal to each of the threads to close
+        // files.
+        for (auto& writer : writers_) {
+          writer.second->SignalEOF();
+        }
+
+        writers_.clear();
+        writers_closed_ = mark_closed;
+      }
+    }
+
+    mutex mu_;
+    mutex writer_status_mu_;
+    std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
+
+    absl::flat_hash_map<int64_t, std::unique_ptr<snapshot_util::AsyncWriter>>
+        writers_ TF_GUARDED_BY(mu_);
+    absl::Status writer_status_ TF_GUARDED_BY(writer_status_mu_);
+    bool writers_closed_ TF_GUARDED_BY(mu_);
+
+    uint64_t run_id_ TF_GUARDED_BY(mu_);
+    tstring run_dir_ TF_GUARDED_BY(mu_);
+
+    // Stores the ID of the current checkpoint .snapshot file being read. See
+    // top of this file for the directory layout.
+    uint64_t current_checkpoint_id_ TF_GUARDED_BY(mu_);
+
+    std::unique_ptr<InstantiatedCapturedFunction> instantiated_shard_func_
+        TF_GUARDED_BY(mu_);
+  };
+
+  class Passthrough : public DatasetIterator<Dataset> {
+   public:
+    static constexpr const char* const kIteratorName = "Passthrough";
+
+    explicit Passthrough(const Params& params)
+        : DatasetIterator<Dataset>(params) {}
+
+    absl::Status Initialize(IteratorContext* ctx) override {
+      return dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_);
+    }
+
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
+      return input_impl_->GetNext(ctx, out_tensors, end_of_sequence);
+    }
+
+   protected:
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
+      return SaveInput(ctx, writer, input_impl_);
+    }
+
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
+      return RestoreInput(ctx, reader, input_impl_);
+    }
+
+   private:
+    std::unique_ptr<IteratorBase> input_impl_;
+  };
+
+  class Iterator : public DatasetIterator<Dataset> {
+   public:
+    static constexpr const char* const kIteratorMode = "iterator_mode";
+    static constexpr const char* const kIndex = "index";
+    static constexpr const char* const kGraphHashDirectory =
+        "graph_hash_directory";
+
+    explicit Iterator(const Params& params)
+        : DatasetIterator<Dataset>(params),
+          index_(0),
+          hash_dir_(snapshot_util::HashDirectory(dataset()->path_,
+                                                 dataset()->hash_)) {}
+
+    absl::Status Initialize(IteratorContext* ctx) override {
+      return ctx->env()->RecursivelyCreateDir(
+          io::JoinPath(dataset()->writer_prefix_, hash_dir_));
+    }
+
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
+      mutex_lock l(mu_);
+      if (iterator_ == nullptr) {
+        absl::Status s = InitializeIterator(ctx, /*reader=*/nullptr);
+        if (!s.ok()) {
+          iterator_.reset();
+          return s;
+        }
+      }
+      index_++;
+      return iterator_->GetNext(ctx, out_tensors, end_of_sequence);
+    }
+
+   protected:
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
+      mutex_lock l(mu_);
+      if (iterator_ != nullptr) {
+        TF_RETURN_IF_ERROR(SaveInput(ctx, writer, iterator_));
+        TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kIteratorMode),
+                                               static_cast<int64_t>(mode_)));
+        TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kIndex), index_));
+        TF_RETURN_IF_ERROR(
+            writer->WriteScalar(full_name(kGraphHashDirectory), hash_dir_));
+      }
+      return absl::OkStatus();
+    }
+
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
+      mutex_lock l(mu_);
+      if (reader->Contains(full_name(kIteratorMode))) {
+        TF_RETURN_IF_ERROR(InitializeIterator(ctx, reader));
+        return RestoreInput(ctx, reader, iterator_);
+      }
+      return absl::OkStatus();
+    }
+
+   private:
+    absl::Status InitializeIterator(IteratorContext* ctx,
+                                    IteratorStateReader* reader)
+        TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      if (reader != nullptr) {
+        // Check whether the computed hash directory is the same.
+        tstring hash_dir;
+        TF_RETURN_IF_ERROR(
+            reader->ReadScalar(full_name(kGraphHashDirectory), &hash_dir));
+        if (hash_dir != hash_dir_) {
+          return absl::DataLossError(absl::StrCat(
+              "Dataset has changed while restoring from the checkpoint. Old "
+              "hash "
+              "directory: ",
+              hash_dir, "; new hash directory: ", hash_dir_));
+        }
+
+        experimental::SnapshotMetadataRecord metadata;
+        bool file_exists;
+        TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+            ctx->env(), io::JoinPath(dataset()->reader_prefix_, hash_dir_),
+            &metadata, &file_exists));
+        if (!file_exists) {
+          return absl::DataLossError(absl::StrCat("Snapshot metadata file in ",
+                                                  hash_dir_,
+                                                  " does not exist any more."));
+        }
+
+        int64_t iterator_mode;
+        TF_RETURN_IF_ERROR(
+            reader->ReadScalar(full_name(kIteratorMode), &iterator_mode));
+        mode_ = snapshot_util::Mode(iterator_mode);
+
+        TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kIndex), &index_));
+      } else {
+        experimental::SnapshotMetadataRecord metadata;
+        bool file_exists;
+        TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+            ctx->env(), io::JoinPath(dataset()->reader_prefix_, hash_dir_),
+            &metadata, &file_exists));
+
+        // `pending_snapshot_expiry_seconds` is a legacy option where we would
+        // not write snapshots that we think were still on-going. We decided
+        // that this would not be necessary as a feature for SnapshotV2, and we
+        // would always write a new snapshot regardless of whether someone else
+        // is currently writing one. Setting this to 0 ensures that all previous
+        // snapshots will be ignored and we will proceed to writing.
+        TF_RETURN_IF_ERROR(snapshot_util::DetermineOpState(
+            /*mode_string=*/"", file_exists, &metadata,
+            /*pending_snapshot_expiry_seconds=*/0, &mode_));
+      }
+
+      switch (mode_) {
+        case snapshot_util::READER:
+          iterator_ = std::make_unique<Reader>(
+              Reader::Params{dataset(),
+                             absl::StrCat(prefix(), Reader::kIteratorName)},
+              index_);
+          break;
+        case snapshot_util::WRITER:
+          iterator_ = std::make_unique<Writer>(Writer::Params{
+              dataset(), absl::StrCat(prefix(), Writer::kIteratorName)});
+          break;
+        case snapshot_util::PASSTHROUGH:
+          iterator_ = std::make_unique<Passthrough>(Passthrough::Params{
+              dataset(), absl::StrCat(prefix(), Passthrough::kIteratorName)});
+          break;
+      }
+      TF_RETURN_IF_ERROR(iterator_->InitializeBase(ctx, this));
+      return iterator_->Initialize(ctx);
+    }
+
+    mutex mu_;
+    int64_t index_ TF_GUARDED_BY(mu_);
+    std::unique_ptr<IteratorBase> iterator_ TF_GUARDED_BY(mu_);
+    snapshot_util::Mode mode_ TF_GUARDED_BY(mu_);
+    const std::string hash_dir_;
+  };
+};
+
+SnapshotDatasetV2Op::SnapshotDatasetV2Op(OpKernelConstruction* ctx)
+    : UnaryDatasetOpKernel(ctx), graph_def_version_(ctx->graph_def_version()) {
+  FunctionMetadata::Params reader_params;
+  FunctionMetadata::Params shard_params;
+
+  OP_REQUIRES_OK(ctx, ctx->GetAttr(kOutputTypes, &output_types_));
+  OP_REQUIRES_OK(ctx, ctx->GetAttr(kOutputShapes, &output_shapes_));
+  OP_REQUIRES_OK(ctx, ctx->GetAttr(kCompression, &compression_));
+
+  if (ctx->HasAttr(kReaderPrefix)) {
+    OP_REQUIRES_OK(ctx, ctx->GetAttr(kReaderPrefix, &reader_prefix_));
+  }
+
+  if (ctx->HasAttr(kWriterPrefix)) {
+    OP_REQUIRES_OK(ctx, ctx->GetAttr(kWriterPrefix, &writer_prefix_));
+  }
+  OP_REQUIRES_OK(ctx, ctx->GetAttr(kHashValid, &hash_valid_));
+  int64_t hash;
+  OP_REQUIRES_OK(ctx, ctx->GetAttr(kHash, &hash));
+  hash_ = static_cast<uint64_t>(hash);
+
+  OP_REQUIRES_OK(ctx, FunctionMetadata::Create(ctx, kReaderFunc, reader_params,
+                                               &reader_func_metadata_));
+  OP_REQUIRES_OK(ctx, FunctionMetadata::Create(ctx, kShardFunc, shard_params,
+                                               &shard_func_metadata_));
+}
+
+void SnapshotDatasetV2Op::MakeDataset(OpKernelContext* ctx, DatasetBase* input,
+                                      DatasetBase** output) {
+  tstring path;
+  OP_REQUIRES_OK(ctx, ParseScalarArgument(ctx, "path", &path));
+
+  std::string compression = compression_ == kCompressionAuto
+                                ? io::compression::kSnappy
+                                : compression_;
+  uint64_t hash;
+  if (hash_valid_) {
+    hash = hash_;
+  } else {
+    // Computes the hash of the preceding items in the graph.
+    GraphDef graph_def;
+    SerializationContext::Params params(ctx);
+    std::vector<std::pair<std::string, Tensor>> input_list;
+    params.input_list = &input_list;
+    params.external_state_policy = ExternalStatePolicy::POLICY_IGNORE;
+    OP_REQUIRES_OK(ctx,
+                   AsGraphDef(input, SerializationContext(params), &graph_def));
+    OP_REQUIRES_OK(ctx, HashGraph(graph_def, &hash));
+    // Different compression modes should result in different graph hashes.
+    hash = Hash64Combine(hash, Hash64(compression));
+  }
+
+  std::unique_ptr<CapturedFunction> reader_func;
+  OP_REQUIRES_OK(ctx,
+                 CapturedFunction::Create(ctx, reader_func_metadata_,
+                                          kReaderFuncOtherArgs, &reader_func));
+  std::unique_ptr<CapturedFunction> shard_func;
+  OP_REQUIRES_OK(ctx,
+                 CapturedFunction::Create(ctx, shard_func_metadata_,
+                                          kShardFuncOtherArgs, &shard_func));
+
+  *output = new SnapshotDatasetV2Op::Dataset(
+      ctx, input, hash, path, compression, reader_prefix_, writer_prefix_,
+      std::move(reader_func), std::move(shard_func));
+}
+
+namespace {
+REGISTER_KERNEL_BUILDER(Name("SnapshotDatasetV2").Device(DEVICE_CPU),
+                        SnapshotDatasetV2Op);
+}  // namespace
+
+// ==== Legacy Snapshot Implementation (Deprecated) ====
+
 namespace {
 
-enum SnapshotMode { READER = 0, WRITER = 1, PASSTHROUGH = 2 };
-
 // Defaults to 10 GiB per shard.
-const int64 kDefaultShardSizeBytes = 10LL * 1024 * 1024 * 1024;
+const int64_t kDefaultShardSizeBytes = 10LL * 1024 * 1024 * 1024;
 
-const int64 kSnappyWriterInputBufferSizeBytes = 16 << 20;   // 16 MiB
-const int64 kSnappyWriterOutputBufferSizeBytes = 16 << 20;  // 16 MiB
+const int64_t kCurrentVersion = 1;
 
-// The reader input buffer size is deliberately large because the input reader
-// will throw an error if the compressed block length cannot fit in the input
-// buffer.
-const int64 kSnappyReaderInputBufferSizeBytes = 1 << 30;    // 1 GiB
-// TODO(b/148804377): Set this in a smarter fashion.
-const int64 kSnappyReaderOutputBufferSizeBytes = 32 << 20;  // 32 MiB
-
-const size_t kHeaderSize = sizeof(uint64);
-
-constexpr char kModeAuto[] = "auto";
-constexpr char kModeWrite[] = "write";
-constexpr char kModeRead[] = "read";
-constexpr char kModePassthrough[] = "passthrough";
-
-constexpr char kSnapshotFilename[] = "snapshot.metadata";
 constexpr char kSnapshotReaderWorkerPool[] = "snapshot_reader_worker_pool";
 constexpr char kSnapshotWriterWorkerPool[] = "snapshot_writer_worker_pool";
 constexpr char kSeparator[] = "::";
@@ -95,6 +825,7 @@ constexpr char kState[] = "state";
 constexpr char kHashDir[] = "hash_dir";
 constexpr char kRunId[] = "run_id";
 constexpr char kRunDir[] = "run_dir";
+constexpr char kVersionStr[] = "version";
 constexpr char kFilenames[] = "filenames";
 constexpr char kCurrentFilenames[] = "current_filenames";
 constexpr char kElementsProduced[] = "elements_produced";
@@ -108,274 +839,6 @@ constexpr char kEndOfSequence[] = "end_of_sequence";
 constexpr char kBuffer[] = "buffer";
 constexpr char kNumElementsWritten[] = "num_elements_written";
 constexpr char kNextElem[] = "next_elem";
-
-class SnapshotWriter {
- public:
-  static constexpr const char* const kClassName = "SnapshotWriter";
-  static constexpr const char* const kWriteStringPiece = "WriteStringPiece";
-  static constexpr const char* const kWriteCord = "WriteCord";
-
-  explicit SnapshotWriter(WritableFile* dest, const string& compression_type =
-                                                  io::compression::kNone)
-      : dest_(dest), compression_type_(compression_type) {
-#if defined(IS_SLIM_BUILD)
-    if (compression_type != io::compression::kNone) {
-      LOG(ERROR) << "Compression is unsupported on mobile platforms. Turning "
-                 << "off compression.";
-    }
-#else   // IS_SLIM_BUILD
-    if (compression_type == io::compression::kGzip) {
-      io::ZlibCompressionOptions zlib_options;
-      zlib_options = io::ZlibCompressionOptions::GZIP();
-
-      io::ZlibOutputBuffer* zlib_output_buffer = new io::ZlibOutputBuffer(
-          dest, zlib_options.input_buffer_size, zlib_options.output_buffer_size,
-          zlib_options);
-      TF_CHECK_OK(zlib_output_buffer->Init());
-      dest_ = zlib_output_buffer;
-      dest_is_owned_ = true;
-    } else if (compression_type == io::compression::kSnappy) {
-      io::SnappyOutputBuffer* snappy_output_buffer = new io::SnappyOutputBuffer(
-          dest, /*input_buffer_bytes=*/kSnappyWriterInputBufferSizeBytes,
-          /*output_buffer_bytes=*/kSnappyWriterOutputBufferSizeBytes);
-      dest_ = snappy_output_buffer;
-      dest_is_owned_ = true;
-    }
-#endif  // IS_SLIM_BUILD
-  }
-
-  Status WriteRecord(const StringPiece& data) {
-    profiler::TraceMe activity(
-        [&]() {
-          return absl::StrCat(kClassName, kSeparator, kWriteStringPiece);
-        },
-        profiler::TraceMeLevel::kInfo);
-    char header[kHeaderSize];
-    core::EncodeFixed64(header, data.size());
-    TF_RETURN_IF_ERROR(dest_->Append(StringPiece(header, sizeof(header))));
-    return dest_->Append(data);
-  }
-
-#if defined(PLATFORM_GOOGLE)
-  Status WriteRecord(const absl::Cord& data) {
-    profiler::TraceMe activity(
-        [&]() { return absl::StrCat(kClassName, kSeparator, kWriteCord); },
-        profiler::TraceMeLevel::kInfo);
-    char header[kHeaderSize];
-    core::EncodeFixed64(header, data.size());
-
-    TF_RETURN_IF_ERROR(dest_->Append(StringPiece(header, sizeof(header))));
-
-    return dest_->Append(data);
-  }
-#endif  // PLATFORM_GOOGLE
-
-  Status Sync() { return dest_->Sync(); }
-
-  Status Close() {
-    if (dest_is_owned_) {
-      Status s = dest_->Close();
-      delete dest_;
-      dest_ = nullptr;
-      return s;
-    }
-    return Status::OK();
-  }
-
-  ~SnapshotWriter() {
-    if (dest_ != nullptr) {
-      Status s = Close();
-      if (!s.ok()) {
-        LOG(ERROR) << "Could not finish writing file: " << s;
-      }
-    }
-  }
-
- private:
-  WritableFile* dest_;
-  bool dest_is_owned_ = false;
-  const string compression_type_;
-};
-
-class SnapshotReader {
- public:
-  static constexpr const char* const kClassName = "SnapshotReader";
-  static constexpr const char* const kReadString = "ReadString";
-  static constexpr const char* const kReadCord = "ReadCord";
-
-  explicit SnapshotReader(
-      RandomAccessFile* file,
-      const string& compression_type = io::compression::kNone)
-      : file_(file),
-        input_stream_(new io::RandomAccessInputStream(file)),
-        compression_type_(compression_type) {
-#if defined(IS_SLIM_BUILD)
-    if (compression_type_ != io::compression::kNone) {
-      LOG(ERROR) << "Compression is unsupported on mobile platforms. Turning "
-                 << "off compression.";
-    }
-#else   // IS_SLIM_BUILD
-    if (compression_type_ == io::compression::kGzip) {
-      io::ZlibCompressionOptions zlib_options;
-      zlib_options = io::ZlibCompressionOptions::GZIP();
-
-      input_stream_ = absl::make_unique<io::ZlibInputStream>(
-          input_stream_.release(), zlib_options.input_buffer_size,
-          zlib_options.output_buffer_size, zlib_options, true);
-    } else if (compression_type_ == io::compression::kSnappy) {
-      input_stream_ = absl::make_unique<io::SnappyInputBuffer>(
-          file_, /*input_buffer_bytes=*/kSnappyReaderInputBufferSizeBytes,
-          /*output_buffer_bytes=*/kSnappyReaderOutputBufferSizeBytes);
-    }
-#endif  // IS_SLIM_BUILD
-  }
-
-  Status ReadRecord(tstring* record) {
-    profiler::TraceMe activity(
-        [&]() { return absl::StrCat(kClassName, kSeparator, kReadString); },
-        profiler::TraceMeLevel::kInfo);
-    tstring header;
-    TF_RETURN_IF_ERROR(input_stream_->ReadNBytes(kHeaderSize, &header));
-    uint64 length = core::DecodeFixed64(header.data());
-    return input_stream_->ReadNBytes(length, record);
-  }
-
-#if defined(PLATFORM_GOOGLE)
-  Status ReadRecord(absl::Cord* record) {
-    tstring header;
-    TF_RETURN_IF_ERROR(input_stream_->ReadNBytes(kHeaderSize, &header));
-    uint64 length = core::DecodeFixed64(header.data());
-    profiler::TraceMe activity(
-        [&]() {
-          return absl::StrCat(kClassName, kSeparator, kReadCord,
-                              "#length=", length, "#");
-        },
-        profiler::TraceMeLevel::kInfo);
-
-    if (compression_type_ == io::compression::kNone) {
-      return input_stream_->ReadNBytes(length, record);
-    } else {
-      auto tmp_str = absl::make_unique<tstring>();
-      TF_RETURN_IF_ERROR(input_stream_->ReadNBytes(length, tmp_str.get()));
-      tstring* tmp_str_raw = tmp_str.release();
-      record->AppendExternalMemory(
-          *tmp_str_raw, tmp_str_raw,
-          [](absl::string_view unused_data, void* arg) {
-            delete static_cast<tstring*>(arg);
-          });
-      return Status::OK();
-    }
-  }
-#endif
-
- private:
-  RandomAccessFile* file_;
-  std::unique_ptr<io::InputStreamInterface> input_stream_;
-  const string compression_type_;
-};
-
-Status WriteMetadataFile(const string& hash_dir,
-                         const experimental::SnapshotMetadataRecord& metadata) {
-  string metadata_filename = io::JoinPath(hash_dir, kSnapshotFilename);
-  TF_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(hash_dir));
-
-  std::string tmp_filename =
-      absl::StrCat(metadata_filename, "-tmp-", random::New64());
-
-  std::unique_ptr<WritableFile> file;
-  TF_RETURN_IF_ERROR(Env::Default()->NewWritableFile(tmp_filename, &file));
-
-  auto writer = absl::make_unique<SnapshotWriter>(file.get());
-  TF_RETURN_IF_ERROR(writer->WriteRecord(metadata.SerializeAsString()));
-  TF_RETURN_IF_ERROR(writer->Close());
-  TF_RETURN_IF_ERROR(file->Sync());
-  TF_RETURN_IF_ERROR(file->Close());
-
-  TF_RETURN_IF_ERROR(
-      Env::Default()->RenameFile(tmp_filename, metadata_filename));
-
-  return Status::OK();
-}
-
-Status ReadMetadataFile(const string& hash_dir,
-                        experimental::SnapshotMetadataRecord* metadata) {
-  string metadata_filename = io::JoinPath(hash_dir, kSnapshotFilename);
-  TF_RETURN_IF_ERROR(Env::Default()->FileExists(metadata_filename));
-
-  std::unique_ptr<RandomAccessFile> file;
-  TF_RETURN_IF_ERROR(
-      Env::Default()->NewRandomAccessFile(metadata_filename, &file));
-
-  tstring record_bytes;
-  SnapshotReader reader(file.get());
-  TF_RETURN_IF_ERROR(reader.ReadRecord(&record_bytes));
-
-  metadata->ParseFromArray(record_bytes.data(), record_bytes.size());
-  return Status::OK();
-}
-
-Status DumpDatasetGraph(const std::string& path, uint64 hash,
-                        const GraphDef& graph) {
-  std::string hash_hex =
-      strings::StrCat(strings::Hex(hash, strings::kZeroPad16));
-  std::string graph_file =
-      io::JoinPath(path, absl::StrCat(hash_hex, "-graph.pbtxt"));
-
-  LOG(INFO) << "Graph hash is " << hash_hex << ", writing to " << graph_file;
-  TF_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(path));
-  return WriteTextProto(Env::Default(), graph_file, graph);
-}
-
-Status DetermineOpState(const std::string& mode_string,
-                        const Status& file_status,
-                        const experimental::SnapshotMetadataRecord& metadata,
-                        const uint64 pending_snapshot_expiry_seconds,
-                        SnapshotMode* mode) {
-  if (mode_string == kModeRead) {
-    LOG(INFO) << "Overriding mode to reader.";
-    *mode = READER;
-    return Status::OK();
-  }
-
-  if (mode_string == kModeWrite) {
-    LOG(INFO) << "Overriding mode to writer.";
-    *mode = WRITER;
-    return Status::OK();
-  }
-
-  if (mode_string == kModePassthrough) {
-    LOG(INFO) << "Overriding mode to passthrough.";
-    *mode = PASSTHROUGH;
-    return Status::OK();
-  }
-
-  if (errors::IsNotFound(file_status)) {
-    *mode = WRITER;
-    return Status::OK();
-  }
-
-  if (!file_status.ok()) {
-    return file_status;
-  }
-
-  if (metadata.finalized()) {
-    // File found, snapshot has been finalized.
-    *mode = READER;
-    return Status::OK();
-  }
-
-  if (metadata.creation_timestamp() >=
-      (static_cast<int64>(EnvTime::NowMicros()) -
-       pending_snapshot_expiry_seconds * 1000000)) {
-    // Someone else is already writing and time has not expired.
-    *mode = PASSTHROUGH;
-    return Status::OK();
-  } else {
-    // Time has expired, we write regardless.
-    *mode = WRITER;
-    return Status::OK();
-  }
-}
 
 class SnapshotDatasetOp : public UnaryDatasetOpKernel {
  public:
@@ -406,7 +869,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
     OP_REQUIRES_OK(ctx, ctx->GetAttr("seed", &seed_));
     OP_REQUIRES_OK(ctx, ctx->GetAttr("seed2", &seed2_));
 
-    mode_ = kModeAuto;
+    mode_ = snapshot_util::kModeAuto;
     if (ctx->HasAttr("mode")) {
       OP_REQUIRES_OK(ctx, ctx->GetAttr("mode", &mode_));
     }
@@ -433,20 +896,23 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         compression_ == io::compression::kNone ||
             compression_ == io::compression::kGzip ||
             compression_ == io::compression::kSnappy,
-        errors::InvalidArgument("compression must be either '', 'GZIP' or "
-                                "'SNAPPY'."));
+        absl::InvalidArgumentError("compression must be either '', 'GZIP' or "
+                                   "'SNAPPY'."));
 
     OP_REQUIRES(
         ctx, pending_snapshot_expiry_seconds_ >= 1,
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(
             "pending_snapshot_expiry_seconds must be at least 1 second."));
 
     OP_REQUIRES(ctx,
-                mode_ == kModeAuto || mode_ == kModeRead ||
-                    mode_ == kModeWrite || mode_ == kModePassthrough,
-                errors::InvalidArgument("mode must be either '", kModeAuto,
-                                        "', '", kModeRead, "', '", kModeWrite,
-                                        "', or '", kModePassthrough, "'."));
+                mode_ == snapshot_util::kModeAuto ||
+                    mode_ == snapshot_util::kModeRead ||
+                    mode_ == snapshot_util::kModeWrite ||
+                    mode_ == snapshot_util::kModePassthrough,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "mode must be either '", snapshot_util::kModeAuto, "', '",
+                    snapshot_util::kModeRead, "', '", snapshot_util::kModeWrite,
+                    "', or '", snapshot_util::kModePassthrough, "'.")));
   }
 
  protected:
@@ -456,27 +922,26 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
 
     OP_REQUIRES_OK(ctx, ParseScalarArgument(ctx, "path", &path));
 
-    SerializationContext::Params params;
-    std::vector<std::pair<string, Tensor>> input_list;
+    SerializationContext::Params params(ctx);
+    std::vector<std::pair<std::string, Tensor>> input_list;
     params.input_list = &input_list;
-    params.external_state_policy =
-        SerializationContext::ExternalStatePolicy::kIgnore;
+    params.external_state_policy = ExternalStatePolicy::POLICY_IGNORE;
 
     GraphDef graph_def;
-    OP_REQUIRES_OK(
-        ctx, AsGraphDef(ctx, input, SerializationContext(params), &graph_def));
+    OP_REQUIRES_OK(ctx,
+                   AsGraphDef(input, SerializationContext(params), &graph_def));
 
-    uint64 hash;
+    uint64_t hash;
     OP_REQUIRES_OK(ctx, ComputeDatasetHash(graph_def, path, &hash));
 
-    Status dump_status = DumpDatasetGraph(path, hash, graph_def);
+    absl::Status dump_status =
+        snapshot_util::DumpDatasetGraph(ctx->env(), path, hash, &graph_def);
     if (!dump_status.ok()) {
       LOG(WARNING) << "Unable to write graphdef to disk, error: "
-                   << dump_status.ToString();
+                   << dump_status;
     }
 
-    std::string graph_hash =
-        strings::StrCat(strings::Hex(hash, strings::kZeroPad16));
+    std::string graph_hash = absl::StrCat(absl::Hex(hash, absl::kZeroPad16));
     LOG(INFO) << "Graph def serialized to hash: " << graph_hash;
 
     *output = new Dataset(ctx, input, path, graph_hash, reader_path_prefix_,
@@ -490,15 +955,18 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
  private:
   class Dataset : public DatasetBase {
    public:
-    Dataset(OpKernelContext* ctx, const DatasetBase* input, const string& path,
-            const string& graph_hash, const string& reader_path_prefix,
-            const string& writer_path_prefix, const string& compression,
-            const uint64 shard_size_bytes,
-            const uint64 pending_snapshot_expiry_seconds,
-            const uint64 num_reader_threads, const uint64 reader_buffer_size,
-            const uint64 num_writer_threads, const uint64 writer_buffer_size,
-            const bool shuffle_on_read, const uint64 seed, const uint64 seed2,
-            const std::string& mode, const std::string& snapshot_name)
+    Dataset(OpKernelContext* ctx, const DatasetBase* input,
+            const std::string& path, const std::string& graph_hash,
+            const std::string& reader_path_prefix,
+            const std::string& writer_path_prefix,
+            const std::string& compression, const uint64_t shard_size_bytes,
+            const uint64_t pending_snapshot_expiry_seconds,
+            const uint64_t num_reader_threads,
+            const uint64_t reader_buffer_size,
+            const uint64_t num_writer_threads,
+            const uint64_t writer_buffer_size, const bool shuffle_on_read,
+            const uint64_t seed, const uint64_t seed2, const std::string& mode,
+            const std::string& snapshot_name)
         : DatasetBase(DatasetContext(ctx)),
           input_(input),
           dir_(path),
@@ -523,9 +991,15 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
     ~Dataset() override { input_->Unref(); }
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
-        const string& prefix) const override {
-      return absl::make_unique<Iterator>(
+        const std::string& prefix) const override {
+      return std::make_unique<Iterator>(
           Iterator::Params{this, absl::StrCat(prefix, "::Snapshot")});
+    }
+
+    absl::Status MakeSplitProviders(std::vector<std::unique_ptr<SplitProvider>>*
+                                        split_providers) const override {
+      return absl::UnimplementedError(
+          "Splitting is not implemented for snapshot datasets.");
     }
 
     const DataTypeVector& output_dtypes() const override {
@@ -536,18 +1010,28 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
       return input_->output_shapes();
     }
 
-    string DebugString() const override { return "SnapshotDatasetOp::Dataset"; }
+    std::string DebugString() const override {
+      return "SnapshotDatasetOp::Dataset";
+    }
 
-    int64 Cardinality() const override { return input_->Cardinality(); }
+    int64_t CardinalityInternal(CardinalityOptions options) const override {
+      return input_->Cardinality(options);
+    }
 
-    Status CheckExternalState() const override {
+    absl::Status InputDatasets(
+        std::vector<const DatasetBase*>* inputs) const override {
+      inputs->push_back(input_);
+      return absl::OkStatus();
+    }
+
+    absl::Status CheckExternalState() const override {
       return input_->CheckExternalState();
     }
 
    protected:
-    Status AsGraphDefInternal(SerializationContext* ctx,
-                              DatasetGraphDefBuilder* b,
-                              Node** output) const override {
+    absl::Status AsGraphDefInternal(SerializationContext* ctx,
+                                    DatasetGraphDefBuilder* b,
+                                    Node** output) const override {
       Node* input_graph_node = nullptr;
       TF_RETURN_IF_ERROR(b->AddInputDataset(ctx, input_, &input_graph_node));
 
@@ -564,32 +1048,32 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
       b->BuildAttrValue(writer_path_prefix_, &writer_path_prefix_attr);
 
       AttrValue shard_size_bytes_attr;
-      b->BuildAttrValue<int64>(shard_size_bytes_, &shard_size_bytes_attr);
+      b->BuildAttrValue<int64_t>(shard_size_bytes_, &shard_size_bytes_attr);
 
       AttrValue pending_snapshot_expiry_seconds_attr;
-      b->BuildAttrValue<int64>(pending_snapshot_expiry_seconds_,
-                               &pending_snapshot_expiry_seconds_attr);
+      b->BuildAttrValue<int64_t>(pending_snapshot_expiry_seconds_,
+                                 &pending_snapshot_expiry_seconds_attr);
 
       AttrValue num_reader_threads_attr;
-      b->BuildAttrValue<int64>(num_reader_threads_, &num_reader_threads_attr);
+      b->BuildAttrValue<int64_t>(num_reader_threads_, &num_reader_threads_attr);
 
       AttrValue reader_buffer_size_attr;
-      b->BuildAttrValue<int64>(reader_buffer_size_, &reader_buffer_size_attr);
+      b->BuildAttrValue<int64_t>(reader_buffer_size_, &reader_buffer_size_attr);
 
       AttrValue num_writer_threads_attr;
-      b->BuildAttrValue<int64>(num_writer_threads_, &num_writer_threads_attr);
+      b->BuildAttrValue<int64_t>(num_writer_threads_, &num_writer_threads_attr);
 
       AttrValue writer_buffer_size_attr;
-      b->BuildAttrValue<int64>(writer_buffer_size_, &writer_buffer_size_attr);
+      b->BuildAttrValue<int64_t>(writer_buffer_size_, &writer_buffer_size_attr);
 
       AttrValue shuffle_on_read_attr;
       b->BuildAttrValue<bool>(shuffle_on_read_, &shuffle_on_read_attr);
 
       AttrValue seed_attr;
-      b->BuildAttrValue<int64>(seed_, &seed_attr);
+      b->BuildAttrValue<int64_t>(seed_, &seed_attr);
 
       AttrValue seed2_attr;
-      b->BuildAttrValue<int64>(seed2_, &seed2_attr);
+      b->BuildAttrValue<int64_t>(seed2_, &seed2_attr);
 
       AttrValue mode_attr;
       b->BuildAttrValue(mode_, &mode_attr);
@@ -620,7 +1104,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
            {"mode", mode_attr},
            {"snapshot_name", snapshot_name_attr}},
           output));
-      return Status::OK();
+      return absl::OkStatus();
     }
 
    private:
@@ -631,9 +1115,9 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         if (dataset()->snapshot_name_.empty()) {
           hash_dir_ = io::JoinPath(dataset()->dir_, dataset()->graph_hash_);
         } else {
-          hash_dir_ = io::JoinPath(
-              dataset()->dir_,
-              strings::StrCat("custom-", dataset()->snapshot_name_));
+          hash_dir_ =
+              io::JoinPath(dataset()->dir_,
+                           absl::StrCat("custom-", dataset()->snapshot_name_));
         }
       }
 
@@ -645,19 +1129,21 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
       // Initialize at first and at that point we don't know which iterator
       // (Reader / Writer / Passthrough) we need to restore as this info is part
       // of the checkpoint.
-      Status Initialize(IteratorContext* ctx) override {
-        return Status::OK();
+      absl::Status Initialize(IteratorContext* ctx) override {
+        return absl::OkStatus();
       }
 
-      Status GetNextInternal(IteratorContext* ctx,
-                             std::vector<Tensor>* out_tensors,
-                             bool* end_of_sequence) override {
+      absl::Status GetNextInternal(IteratorContext* ctx,
+                                   std::vector<Tensor>* out_tensors,
+                                   bool* end_of_sequence) override {
         mutex_lock l(mu_);
         if (iterator_ == nullptr) {
           experimental::SnapshotMetadataRecord metadata;
-          Status s = ReadMetadataFile(hash_dir_, &metadata);
-          TF_RETURN_IF_ERROR(DetermineOpState(
-              dataset()->mode_, s, metadata,
+          bool file_exists;
+          TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+              ctx->env(), hash_dir_, &metadata, &file_exists));
+          TF_RETURN_IF_ERROR(snapshot_util::DetermineOpState(
+              dataset()->mode_, file_exists, &metadata,
               dataset()->pending_snapshot_expiry_seconds_, &state_));
           VLOG(2) << "Snapshot state: " << state_;
           TF_RETURN_IF_ERROR(InitializeIterator(ctx, metadata));
@@ -666,18 +1152,21 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
       }
 
      protected:
-      Status SaveInternal(IteratorStateWriter* writer) override {
+      absl::Status SaveInternal(SerializationContext* ctx,
+                                IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
-        TF_RETURN_IF_ERROR(SaveInput(writer, iterator_));
-        TF_RETURN_IF_ERROR(
-            writer->WriteScalar(full_name(kState), static_cast<int64>(state_)));
+        if (iterator_ != nullptr) {
+          TF_RETURN_IF_ERROR(SaveInput(ctx, writer, iterator_));
+        }
+        TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kState),
+                                               static_cast<int64_t>(state_)));
         TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kHashDir), hash_dir_));
         VLOG(2) << "Saving Snapshot iterator: " << state_;
-        return Status::OK();
+        return absl::OkStatus();
       }
 
-      Status RestoreInternal(IteratorContext* ctx,
-                             IteratorStateReader* reader) override {
+      absl::Status RestoreInternal(IteratorContext* ctx,
+                                   IteratorStateReader* reader) override {
         mutex_lock l(mu_);
         tstring hash_dir;
         TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kHashDir), &hash_dir));
@@ -685,15 +1174,15 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           LOG(ERROR) << "Dataset has changed while restoring from the "
                         "checkpoint. Old hash: "
                      << hash_dir << "; new hash: " << hash_dir_;
-          return Status::OK();
+          return absl::OkStatus();
         }
-        {
-          int64 temp;
-          TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kState), &temp));
-          state_ = SnapshotMode(temp);
-        }
+        int64_t temp;
+        TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kState), &temp));
+        state_ = snapshot_util::Mode(temp);
         experimental::SnapshotMetadataRecord metadata;
-        TF_RETURN_IF_ERROR(ReadMetadataFile(hash_dir_, &metadata));
+        bool file_exists;
+        TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+            ctx->env(), hash_dir_, &metadata, &file_exists));
         TF_RETURN_IF_ERROR(InitializeIterator(ctx, metadata));
         VLOG(2) << "Restoring Snapshot iterator: " << state_;
         return RestoreInput(ctx, reader, iterator_);
@@ -701,10 +1190,10 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
 
       // This method expects that state_ is populated and it will create the
       // correct Reader / Writer / Passthrough iterator and initialize it.
-      Status InitializeIterator(
+      absl::Status InitializeIterator(
           IteratorContext* ctx,
           const experimental::SnapshotMetadataRecord& metadata)
-          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         std::string run_id = "";
         if (!dataset()->snapshot_name_.empty()) {
           // We have overridden the snapshot with a custom name, so we don't
@@ -713,31 +1202,47 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         }
 
         switch (state_) {
-          case WRITER:
-            iterator_ = absl::make_unique<SnapshotWriterIterator>(
+          case snapshot_util::WRITER:
+            iterator_ = std::make_unique<SnapshotWriterIterator>(
                 SnapshotWriterIterator::Params{
                     dataset(), absl::StrCat(prefix(), "WriterImpl")},
                 hash_dir_, run_id);
             break;
-          case READER:
+          case snapshot_util::READER:
             if (run_id.empty() && metadata.run_id().empty()) {
-              return errors::NotFound(
+              return absl::NotFoundError(
                   "Could not find a valid snapshot to read.");
             }
             if (run_id.empty()) {
               run_id = metadata.run_id();
             }
-            iterator_ = absl::make_unique<SnapshotReaderIterator>(
+            // dtypes in metadata should be the same as dataset()->output_dtypes
+            if (metadata.dtype_size() != dataset()->output_dtypes().size()) {
+              return absl::InternalError(absl::StrCat(
+                  "Expected number of dtypes: ",
+                  dataset()->output_dtypes().size(),
+                  " but number in snapshot: ", metadata.dtype_size()));
+            }
+            for (int i = 0; i < metadata.dtype_size(); ++i) {
+              if (metadata.dtype(i) != dataset()->output_dtypes()[i]) {
+                return absl::InternalError(absl::StrCat(
+                    "Type: ", i,
+                    " doesn't match. Snapshot: ", metadata.dtype(i),
+                    "; dataset: ", dataset()->output_dtypes()[i]));
+              }
+            }
+            iterator_ = std::make_unique<SnapshotReaderIterator>(
                 SnapshotReaderIterator::Params{
                     dataset(), absl::StrCat(prefix(), "ReaderImpl")},
-                hash_dir_, run_id);
+                hash_dir_, run_id, metadata.version());
             break;
-          case PASSTHROUGH:
-            iterator_ = absl::make_unique<SnapshotPassthroughIterator>(
+          case snapshot_util::PASSTHROUGH:
+            iterator_ = std::make_unique<SnapshotPassthroughIterator>(
                 SnapshotPassthroughIterator::Params{
                     dataset(), absl::StrCat(prefix(), "PassthroughImpl")});
             break;
         }
+        TF_RETURN_IF_ERROR(iterator_->InitializeBase(ctx, this));
         return iterator_->Initialize(ctx);
       }
 
@@ -747,11 +1252,13 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         static constexpr const char* const kParse = "Parse";
 
         explicit SnapshotReaderIterator(const Params& params,
-                                        const string& hash_dir,
-                                        const string& run_id)
+                                        const std::string& hash_dir,
+                                        const std::string& run_id,
+                                        int64_t version)
             : DatasetIterator<Dataset>(params),
               hash_dir_(hash_dir),
-              run_id_(run_id) {}
+              run_id_(run_id),
+              version_(version) {}
 
         ~SnapshotReaderIterator() override {
           mutex_lock l(mu_);
@@ -762,7 +1269,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
         }
 
-        Status Initialize(IteratorContext* ctx) override {
+        absl::Status Initialize(IteratorContext* ctx) override {
           mutex_lock l(mu_);
           thread_pool_ = ctx->CreateThreadPool(kSnapshotReaderWorkerPool,
                                                dataset()->num_reader_threads_);
@@ -775,12 +1282,12 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           std::copy(filenames_str.begin(), filenames_str.end(),
                     filenames_.begin());
           if (filenames_.empty()) {
-            return errors::NotFound("Could not find any files in dir: ",
-                                    run_dir_);
+            return absl::NotFoundError(
+                absl::StrCat("Could not find any files in dir: ", run_dir_));
           }
 
           if (dataset()->shuffle_on_read_) {
-            uint64 seed = dataset()->seed_ + dataset()->seed2_;
+            uint64_t seed = dataset()->seed_ + dataset()->seed2_;
             if (dataset()->seed_ == 0 && dataset()->seed2_ == 0) {
               seed = random::New64();
             }
@@ -794,18 +1301,19 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           for (auto i = 0; i < dataset()->num_reader_threads_; ++i) {
             curr_filenames_.push_back(GetNextFilename());
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        Status GetNextInternal(IteratorContext* ctx,
-                               std::vector<Tensor>* out_tensors,
-                               bool* end_of_sequence) override {
+        absl::Status GetNextInternal(IteratorContext* ctx,
+                                     std::vector<Tensor>* out_tensors,
+                                     bool* end_of_sequence) override {
           absl::Time start = absl::Now();
           mutex_lock l(mu_);
           if (!background_threads_started_) {
             for (int i = 0; i < dataset()->num_reader_threads_; ++i) {
               ++num_active_threads_;
-              thread_pool_->Schedule([this, i]() { ReadingFilesLoop(i); });
+              thread_pool_->Schedule(
+                  [this, i, env = ctx->env()]() { ReadingFilesLoop(env, i); });
             }
             background_threads_started_ = true;
           }
@@ -817,7 +1325,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
 
           if (cancelled_) {
-            return errors::Cancelled(
+            return absl::CancelledError(
                 "SnapshotDatasetOp::Dataset::SnapshotReaderIterator::GetNext");
           }
 
@@ -834,19 +1342,19 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
 
           if (!buffer_.empty()) {
-            Status s = buffer_.front().status;
+            absl::Status s = buffer_.front().status;
             if (s.ok()) {
               *end_of_sequence = false;
               *out_tensors = std::move(buffer_.front().value);
 
               {
-                profiler::TraceMe activity(
+                tsl::profiler::TraceMe activity(
                     [&]() {
                       return absl::StrCat(prefix(), kSeparator, kBookkeeping);
                     },
-                    profiler::TraceMeLevel::kInfo);
+                    tsl::profiler::TraceMeLevel::kInfo);
                 // Printing some statistics along the way.
-                int64 num_bytes = 0;
+                int64_t num_bytes = 0;
                 for (int i = 0; i < out_tensors->size(); ++i) {
                   num_bytes += (*out_tensors)[i].TotalBytes();
                 }
@@ -876,30 +1384,33 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
 
           if (background_threads_finished_) {
             *end_of_sequence = true;
-            return Status::OK();
+            return absl::OkStatus();
           }
 
-          return errors::Internal("Unreachable point in SnapshotReader");
+          return absl::InternalError("Unreachable point in SnapshotReader");
         }
 
        protected:
-        Status SaveInternal(IteratorStateWriter* writer) override {
+        absl::Status SaveInternal(SerializationContext* ctx,
+                                  IteratorStateWriter* writer) override {
           mutex_lock l(mu_);
           TF_RETURN_IF_ERROR(
               writer->WriteScalar(full_name(kHashDir), hash_dir_));
           TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kRunId), run_id_));
           TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kRunDir), run_dir_));
+          TF_RETURN_IF_ERROR(
+              writer->WriteScalar(full_name(kVersionStr), version_));
           TF_RETURN_IF_ERROR(writer->WriteScalar(
-              full_name(strings::StrCat(kFilenames, kSizeSuffix)),
+              full_name(absl::StrCat(kFilenames, kSizeSuffix)),
               filenames_.size()));
           for (size_t i = 0; i < filenames_.size(); ++i) {
             TF_RETURN_IF_ERROR(writer->WriteScalar(
-                full_name(strings::StrCat(kFilenames, "[", i, "]")),
+                full_name(absl::StrCat(kFilenames, "[", i, "]")),
                 filenames_[i]));
           }
           for (auto i = 0; i < dataset()->num_reader_threads_; ++i) {
             TF_RETURN_IF_ERROR(writer->WriteScalar(
-                full_name(strings::StrCat(kCurrentFilenames, "[", i, "]")),
+                full_name(absl::StrCat(kCurrentFilenames, "[", i, "]")),
                 curr_filenames_[i]));
           }
           TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kElementsProduced),
@@ -912,11 +1423,11 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
                                                  num_elements_read_));
           VLOG(2) << "Saving SnapshotReaderIterator: " << num_elements_read_
                   << "; elements_produced: " << elements_produced_;
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        Status RestoreInternal(IteratorContext* ctx,
-                               IteratorStateReader* reader) override {
+        absl::Status RestoreInternal(IteratorContext* ctx,
+                                     IteratorStateReader* reader) override {
           mutex_lock l(mu_);
           tstring hash_dir, run_id, run_dir;
           TF_RETURN_IF_ERROR(
@@ -928,23 +1439,31 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
                        << "run_dir: " << run_dir
                        << " but new run_dir is: " << run_dir_
                        << ". We'll now restart snapshot creation.";
-            return Status::OK();
+            return absl::OkStatus();
           }
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kRunId), &run_id_));
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kRunDir), &run_dir_));
+          TF_RETURN_IF_ERROR(
+              reader->ReadScalar(full_name(kVersionStr), &version_));
           curr_filenames_.clear();
           curr_filenames_.reserve(dataset()->num_reader_threads_);
           for (auto i = 0; i < dataset()->num_reader_threads_; ++i) {
             curr_filenames_.emplace_back();
             TF_RETURN_IF_ERROR(reader->ReadScalar(
-                full_name(strings::StrCat(kCurrentFilenames, "[", i, "]")),
+                full_name(absl::StrCat(kCurrentFilenames, "[", i, "]")),
                 &curr_filenames_.back()));
           }
           size_t filenames_size;
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(reader->ReadScalar(
-                full_name(strings::StrCat(kFilenames, kSizeSuffix)), &temp));
+                full_name(absl::StrCat(kFilenames, kSizeSuffix)), &temp));
+            if (temp < 0 || temp > std::numeric_limits<size_t>::max()) {
+              return absl::InvalidArgumentError(absl::StrCat(
+                  "Invalid checkpoint for tf.data snapshot dataset: ",
+                  kFilenames, kSizeSuffix, "=", temp,
+                  " is not a valid value."));
+            }
             filenames_size = static_cast<size_t>(temp);
           }
           if (filenames_.size() != filenames_size) {
@@ -956,20 +1475,20 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           for (size_t i = 0; i < filenames_size; ++i) {
             filenames_.emplace_back();
             TF_RETURN_IF_ERROR(reader->ReadScalar(
-                full_name(strings::StrCat(kFilenames, "[", i, "]")),
+                full_name(absl::StrCat(kFilenames, "[", i, "]")),
                 &filenames_.back()));
           }
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(
                 reader->ReadScalar(full_name(kElementsProduced), &temp));
-            elements_produced_ = static_cast<uint64>(temp);
+            elements_produced_ = static_cast<uint64_t>(temp);
           }
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(
                 reader->ReadScalar(full_name(kNextFileIndex), &temp));
-            next_file_index_ = static_cast<uint64>(temp);
+            next_file_index_ = static_cast<uint64_t>(temp);
           }
           TF_RETURN_IF_ERROR(
               reader->ReadScalar(full_name(kNumFilesDone), &num_files_done_));
@@ -977,17 +1496,16 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
                                                 &num_elements_read_));
           VLOG(2) << "Restoring SnapshotReaderIterator: " << num_elements_read_
                   << "; elements_produced: " << elements_produced_;
-          return Status::OK();
+          return absl::OkStatus();
         }
 
        private:
         // Reads one file end to end.
-        Status ReadFile(const string& filename) {
-          std::unique_ptr<RandomAccessFile> file;
-          TF_RETURN_IF_ERROR(
-              Env::Default()->NewRandomAccessFile(filename, &file));
-          SnapshotReader reader(file.get(), dataset()->compression_);
-
+        absl::Status ReadFile(Env* env, const std::string& filename) {
+          std::unique_ptr<snapshot_util::Reader> reader;
+          TF_RETURN_IF_ERROR(snapshot_util::Reader::Create(
+              env, filename, dataset()->compression_, version_,
+              dataset()->output_dtypes(), &reader));
           while (true) {
             // Wait for a slot in the buffer.
             {
@@ -998,69 +1516,53 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
               }
 
               if (cancelled_) {
-                return errors::Cancelled(
+                return absl::CancelledError(
                     "SnapshotDatasetOp::Dataset::SnapshotReaderIterator::"
                     "ReadFile");
               }
             }
-#if !defined(PLATFORM_GOOGLE)
-            tstring record_bytes;
-            Status s = reader.ReadRecord(&record_bytes);
-#else
-            absl::Cord record_cord;
-            Status s = reader.ReadRecord(&record_cord);
-#endif
+            std::vector<Tensor> read_tensors;
+            absl::Status s = reader->ReadTensors(&read_tensors);
             if (s.ok()) {
-              profiler::TraceMe activity(
+              tsl::profiler::TraceMe activity(
                   [&]() { return absl::StrCat(prefix(), kSeparator, kParse); },
-                  profiler::TraceMeLevel::kInfo);
-              experimental::SnapshotRecord record;
-#if !defined(PLATFORM_GOOGLE)
-              record.ParseFromArray(record_bytes.data(), record_bytes.size());
-#else
-              record.ParseFromCord(record_cord);
-#endif
+                  tsl::profiler::TraceMeLevel::kInfo);
               BufferElement elem;
-              for (int i = 0; i < record.tensor_size(); ++i) {
-                elem.value.emplace_back();
-                if (!elem.value.back().FromProto(record.tensor(i))) {
-                  return errors::DataLoss("Unable to parse tensor from proto.");
-                }
-              }
-              elem.status = Status::OK();
+              elem.value = std::move(read_tensors);
+              elem.status = absl::OkStatus();
               mutex_lock l(mu_);
               buffer_.push_back(std::move(elem));
               num_elements_read_++;
               cond_var_.notify_all();
-            } else if (errors::IsOutOfRange(s)) {
-              return Status::OK();
+            } else if (absl::IsOutOfRange(s)) {
+              return absl::OkStatus();
             } else {
               return s;
             }
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        string GetNextFilename() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        std::string GetNextFilename() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
           if (next_file_index_ >= filenames_.size()) {
             return "";
           }
-          string filename = io::JoinPath(dataset()->reader_path_prefix_,
-                                         filenames_[next_file_index_]);
+          std::string filename = io::JoinPath(dataset()->reader_path_prefix_,
+                                              filenames_[next_file_index_]);
           next_file_index_++;
           return filename;
         }
 
         // Pulls one file off the filenames_ list and reads it through. When
         // all files are read, terminates.
-        void ReadingFilesLoop(int i) {
+        void ReadingFilesLoop(Env* env, int i) {
           auto cleanup = gtl::MakeCleanup([this]() {
             mutex_lock l(mu_);
             --num_active_threads_;
             cond_var_.notify_all();
           });
           while (true) {
-            string filename = "";
+            std::string filename = "";
             {
               mutex_lock l(mu_);
               filename = curr_filenames_[i];
@@ -1069,7 +1571,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
               }
               VLOG(2) << "Starting to read: " << filename;
             }
-            Status s = ReadFile(filename);
+            absl::Status s = ReadFile(env, filename);
             // If we get to the end of the file, it's a clean termination and
             // we are at the end of the file. If all files have been processed,
             // then we insert an end_of_sequence marker in the buffer and
@@ -1085,7 +1587,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
               }
               curr_filenames_[i] = GetNextFilename();
             } else {
-              LOG(ERROR) << "Encountered an error: " << s.ToString();
+              LOG(ERROR) << "Encountered an error: " << s;
               BufferElement elem;
               elem.status = s;
               mutex_lock l(mu_);
@@ -1096,72 +1598,74 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
         }
 
-        Status WriteStatus(IteratorStateWriter* writer, size_t index,
-                           const Status& status) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+        absl::Status WriteStatus(IteratorStateWriter* writer, size_t index,
+                                 const absl::Status& status)
+            TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
           TF_RETURN_IF_ERROR(writer->WriteScalar(
-              CodeKey(index), static_cast<int64>(status.code())));
+              CodeKey(index), static_cast<int64_t>(status.code())));
           if (!status.ok()) {
-            TF_RETURN_IF_ERROR(writer->WriteScalar(ErrorMessageKey(index),
-                                                   status.error_message()));
+            TF_RETURN_IF_ERROR(writer->WriteScalar(
+                ErrorMessageKey(index), std::string(status.message())));
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        Status ReadStatus(IteratorStateReader* reader, size_t index,
-                          Status* status) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-          int64 code_int;
+        absl::Status ReadStatus(IteratorStateReader* reader, size_t index,
+                                absl::Status* status)
+            TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          int64_t code_int;
           TF_RETURN_IF_ERROR(reader->ReadScalar(CodeKey(index), &code_int));
-          error::Code code = static_cast<error::Code>(code_int);
+          absl::StatusCode code = static_cast<absl::StatusCode>(code_int);
 
-          if (code != error::Code::OK) {
+          if (code != absl::StatusCode::kOk) {
             tstring error_message;
             TF_RETURN_IF_ERROR(
                 reader->ReadScalar(ErrorMessageKey(index), &error_message));
-            *status = Status(code, error_message);
+            *status = absl::Status(code, error_message);
           } else {
-            *status = Status::OK();
+            *status = absl::OkStatus();
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        string CodeKey(size_t index) {
+        std::string CodeKey(size_t index) {
           return full_name(strings::StrCat(kStatus, "[", index, "]", kCode));
         }
 
-        string ErrorMessageKey(size_t index) {
+        std::string ErrorMessageKey(size_t index) {
           return full_name(
               strings::StrCat(kStatus, "[", index, "]", kErrorMessage));
         }
 
         struct BufferElement {
-          Status status;
+          absl::Status status;
           std::vector<Tensor> value;
         };
 
         mutex mu_;
         condition_variable cond_var_;
 
-        const string hash_dir_;
-        const experimental::SnapshotMetadataRecord metadata_;
-        tstring run_id_ GUARDED_BY(mu_);
-        tstring run_dir_ GUARDED_BY(mu_);
+        const std::string hash_dir_;
+        tstring run_id_ TF_GUARDED_BY(mu_);
+        tstring run_dir_ TF_GUARDED_BY(mu_);
+        int64_t version_;
         std::vector<tstring> filenames_;
 
-        uint64 elements_produced_ GUARDED_BY(mu_) = 0;
-        int64 time_spent_micros_ GUARDED_BY(mu_) = 0;
-        double kbytes_read_ GUARDED_BY(mu_) = 0;
-        size_t next_file_index_ GUARDED_BY(mu_) = 0;
-        int64 num_files_done_ GUARDED_BY(mu_) = 0;
+        uint64_t elements_produced_ TF_GUARDED_BY(mu_) = 0;
+        int64_t time_spent_micros_ TF_GUARDED_BY(mu_) = 0;
+        double kbytes_read_ TF_GUARDED_BY(mu_) = 0;
+        size_t next_file_index_ TF_GUARDED_BY(mu_) = 0;
+        int64_t num_files_done_ TF_GUARDED_BY(mu_) = 0;
 
         std::unique_ptr<thread::ThreadPool> thread_pool_;
-        int64 num_active_threads_ GUARDED_BY(mu_) = 0;
-        std::deque<BufferElement> buffer_ GUARDED_BY(mu_);
-        bool cancelled_ GUARDED_BY(mu_) = false;
-        bool background_threads_started_ GUARDED_BY(mu_) = false;
-        bool background_threads_finished_ GUARDED_BY(mu_) = false;
-        int64 num_elements_read_ GUARDED_BY(mu_) = 0;
+        int64_t num_active_threads_ TF_GUARDED_BY(mu_) = 0;
+        std::deque<BufferElement> buffer_ TF_GUARDED_BY(mu_);
+        bool cancelled_ TF_GUARDED_BY(mu_) = false;
+        bool background_threads_started_ TF_GUARDED_BY(mu_) = false;
+        bool background_threads_finished_ TF_GUARDED_BY(mu_) = false;
+        int64_t num_elements_read_ TF_GUARDED_BY(mu_) = 0;
         // curr_filenames_ tracks which file is being read by each thread.
-        std::vector<tstring> curr_filenames_ GUARDED_BY(mu_);
+        std::vector<tstring> curr_filenames_ TF_GUARDED_BY(mu_);
       };
 
       class SnapshotWriterIterator : public DatasetIterator<Dataset> {
@@ -1170,14 +1674,13 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
             "ProcessOneElement";
 
         explicit SnapshotWriterIterator(const Params& params,
-                                        const string& hash_dir,
-                                        const string& run_id)
+                                        const std::string& hash_dir,
+                                        const std::string& run_id)
             : DatasetIterator<Dataset>(params),
               hash_dir_(hash_dir),
               run_id_(run_id) {
           if (run_id_.empty()) {
-            run_id_ = strings::StrCat(
-                strings::Hex(random::New64(), strings::kZeroPad4));
+            run_id_ = absl::StrCat(absl::Hex(random::New64(), absl::kZeroPad4));
           }
           run_dir_ =
               io::JoinPath(dataset()->writer_path_prefix_, hash_dir_, run_id_);
@@ -1192,16 +1695,16 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
         }
 
-        Status Initialize(IteratorContext* ctx) override {
+        absl::Status Initialize(IteratorContext* ctx) override {
           thread_pool_ = ctx->CreateThreadPool(kSnapshotWriterWorkerPool,
                                                dataset()->num_writer_threads_);
           return dataset()->input_->MakeIterator(ctx, this, prefix(),
                                                  &input_impl_);
         }
 
-        Status GetNextInternal(IteratorContext* ctx,
-                               std::vector<Tensor>* out_tensors,
-                               bool* end_of_sequence) override {
+        absl::Status GetNextInternal(IteratorContext* ctx,
+                                     std::vector<Tensor>* out_tensors,
+                                     bool* end_of_sequence) override {
           absl::Time start = absl::Now();
 
           bool first_call;
@@ -1214,18 +1717,23 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
               // If we're restoring then the directory already exists and we
               // don't want to overwrite the snapshot metadata file.
               if (!is_restored_) {
-                TF_RETURN_IF_ERROR(
-                    Env::Default()->RecursivelyCreateDir(run_dir_));
+                TF_RETURN_IF_ERROR(ctx->env()->RecursivelyCreateDir(run_dir_));
                 experimental::SnapshotMetadataRecord metadata;
                 metadata.set_creation_timestamp(EnvTime::NowMicros());
                 metadata.set_graph_hash(dataset()->graph_hash_);
                 metadata.set_run_id(run_id_.data(), run_id_.size());
+                metadata.set_version(kCurrentVersion);
+                for (const auto& output_dtype : dataset()->output_dtypes()) {
+                  metadata.add_dtype(output_dtype);
+                }
                 metadata.set_finalized(false);
-                TF_RETURN_IF_ERROR(WriteMetadataFile(hash_dir_, metadata));
+                TF_RETURN_IF_ERROR(snapshot_util::WriteMetadataFile(
+                    ctx->env(), hash_dir_, &metadata));
               }
               for (int i = 0; i < dataset()->num_writer_threads_; ++i) {
                 ++num_active_threads_;
-                thread_pool_->Schedule([this]() { WriterThread(); });
+                thread_pool_->Schedule(
+                    [this, env = ctx->env()]() { WriterThread(env); });
               }
               first_call_ = false;
             }
@@ -1253,16 +1761,16 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           TF_RETURN_IF_ERROR(FillBuffer(ctx));
 
           {
-            profiler::TraceMe activity(
+            tsl::profiler::TraceMe activity(
                 [&]() {
                   return absl::StrCat(prefix(), kSeparator, kBookkeeping);
                 },
-                profiler::TraceMeLevel::kInfo);
+                tsl::profiler::TraceMeLevel::kInfo);
 
             // Book keeping to report some statistics.
             mutex_lock l(mu_);
-            int64 num_bytes = 0;
-            for (auto out_tensor : *out_tensors) {
+            int64_t num_bytes = 0;
+            for (const auto& out_tensor : *out_tensors) {
               num_bytes += out_tensor.TotalBytes();
             }
 
@@ -1298,13 +1806,14 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
                         << write_throughput;
             }
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
        protected:
-        Status SaveInternal(IteratorStateWriter* writer) override {
+        absl::Status SaveInternal(SerializationContext* ctx,
+                                  IteratorStateWriter* writer) override {
           mutex_lock l(mu_);
-          TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
+          TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
           if (end_of_sequence_) {
             TF_RETURN_IF_ERROR(
                 writer->WriteScalar(full_name(kEndOfSequence), ""));
@@ -1316,8 +1825,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           TF_RETURN_IF_ERROR(writer->WriteScalar(full_name(kElementsProduced),
                                                  elements_produced_));
           TF_RETURN_IF_ERROR(writer->WriteScalar(
-              full_name(strings::StrCat(kBuffer, kSizeSuffix)),
-              buffer_.size()));
+              full_name(absl::StrCat(kBuffer, kSizeSuffix)), buffer_.size()));
           for (size_t i = 0; i < buffer_.size(); ++i) {
             auto& buffer_element = buffer_[i];
             if (buffer_element.end_of_sequence) {
@@ -1339,24 +1847,23 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
                                                  num_elements_written_));
           if (next_elem_.end_of_sequence) {
             TF_RETURN_IF_ERROR(writer->WriteScalar(
-                full_name(strings::StrCat(kNextElem, ".", kEndOfSequence)),
-                ""));
+                full_name(absl::StrCat(kNextElem, ".", kEndOfSequence)), ""));
           }
           TF_RETURN_IF_ERROR(writer->WriteScalar(
-              full_name(strings::StrCat(kNextElem, kSizeSuffix)),
+              full_name(absl::StrCat(kNextElem, kSizeSuffix)),
               next_elem_.value.size()));
           for (size_t i = 0; i < next_elem_.value.size(); i++) {
             TF_RETURN_IF_ERROR(writer->WriteTensor(
-                full_name(strings::StrCat(kNextElem, "[", i, "]")),
+                full_name(absl::StrCat(kNextElem, "[", i, "]")),
                 next_elem_.value[i]));
           }
           VLOG(2) << "Saving SnapshotWriterIterator: " << num_elements_written_
                   << "; elements_produced: " << elements_produced_;
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        Status RestoreInternal(IteratorContext* ctx,
-                               IteratorStateReader* reader) override {
+        absl::Status RestoreInternal(IteratorContext* ctx,
+                                     IteratorStateReader* reader) override {
           mutex_lock l(mu_);
           buffer_.clear();
           TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
@@ -1367,7 +1874,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           if (hash_dir != hash_dir_) {
             LOG(INFO) << "Old hash dir from ckpt: " << hash_dir
                       << " is not the same as the new one: " << hash_dir_;
-            return Status::OK();
+            return absl::OkStatus();
           }
           is_restored_ = true;
           if (reader->Contains(full_name(kEndOfSequence))) {
@@ -1378,16 +1885,16 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kRunId), &run_id_));
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kRunDir), &run_dir_));
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(
                 reader->ReadScalar(full_name(kElementsProduced), &temp));
-            elements_produced_ = static_cast<uint64>(temp);
+            elements_produced_ = static_cast<uint64_t>(temp);
           }
           size_t buffer_size;
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(reader->ReadScalar(
-                full_name(strings::StrCat(kBuffer, kSizeSuffix)), &temp));
+                full_name(absl::StrCat(kBuffer, kSizeSuffix)), &temp));
             buffer_size = static_cast<size_t>(temp);
           }
           for (size_t i = 0; i < buffer_size; i++) {
@@ -1395,7 +1902,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
             auto& buffer_element = buffer_.back();
             size_t value_size;
             {
-              int64 temp;
+              int64_t temp;
               TF_RETURN_IF_ERROR(reader->ReadScalar(
                   full_name(strings::StrCat(kBuffer, "[", i, "]", kSizeSuffix)),
                   &temp));
@@ -1411,6 +1918,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
             for (size_t j = 0; j < value_size; j++) {
               buffer_element.value.emplace_back();
               TF_RETURN_IF_ERROR(reader->ReadTensor(
+                  ctx->flr(),
                   full_name(strings::StrCat(kBuffer, "[", i, "][", j, "]")),
                   &buffer_element.value.back()));
             }
@@ -1429,22 +1937,23 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           std::vector<std::string> split_snapshot_filename =
               absl::StrSplit(split_filename.back(), '.');
           std::string max_num_str = split_snapshot_filename[0];
-          uint64 max_num;
-          if (!strings::safe_strtou64(max_num_str, &max_num)) {
-            return errors::Internal("Could not parse: ", max_num, " as uint64");
+          uint64_t max_num;
+          if (!absl::SimpleAtoi(max_num_str, &max_num)) {
+            return absl::InternalError(
+                absl::StrCat("Could not parse: ", max_num, " as uint64"));
           }
           next_file_index_ = max_num + 1;
           TF_RETURN_IF_ERROR(reader->ReadScalar(full_name(kNumElementsWritten),
                                                 &num_elements_written_));
           size_t next_elem_size;
           {
-            int64 temp;
+            int64_t temp;
             TF_RETURN_IF_ERROR(reader->ReadScalar(
-                full_name(strings::StrCat(kNextElem, kSizeSuffix)), &temp));
+                full_name(absl::StrCat(kNextElem, kSizeSuffix)), &temp));
             next_elem_size = static_cast<size_t>(temp);
           }
           if (reader->Contains(
-                  full_name(strings::StrCat(kNextElem, ".", kEndOfSequence)))) {
+                  full_name(absl::StrCat(kNextElem, ".", kEndOfSequence)))) {
             next_elem_.end_of_sequence = true;
           } else {
             next_elem_.end_of_sequence = false;
@@ -1453,31 +1962,28 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           for (size_t i = 0; i < next_elem_size; i++) {
             next_elem_.value.emplace_back();
             TF_RETURN_IF_ERROR(reader->ReadTensor(
-                full_name(strings::StrCat(kNextElem, "[", i, "]")),
+                ctx->flr(), full_name(absl::StrCat(kNextElem, "[", i, "]")),
                 &next_elem_.value.back()));
           }
           VLOG(2) << "Restoring SnapshotWriterIterator: "
                   << num_elements_written_
                   << "; elements_produced: " << elements_produced_;
-          return Status::OK();
+          return absl::OkStatus();
         }
 
        private:
-        struct BufferElement {
-          std::vector<Tensor> value;
-          bool end_of_sequence;
-        };
-
-        string GetSnapshotFilename() {
+        std::string GetSnapshotFilename() {
           mutex_lock l(mu_);
-          string snapshot_data_filename = io::JoinPath(
-              run_dir_, strings::Printf("%08llu.snapshot", next_file_index_));
+          std::string snapshot_data_filename = io::JoinPath(
+              run_dir_, absl::StrFormat(
+                            "%08llu.snapshot",
+                            static_cast<unsigned long long>(next_file_index_)));
           next_file_index_++;
           return snapshot_data_filename;
         }
 
-        Status FillBuffer(IteratorContext* ctx) LOCKS_EXCLUDED(mu_) {
-          BufferElement elem;
+        absl::Status FillBuffer(IteratorContext* ctx) TF_LOCKS_EXCLUDED(mu_) {
+          snapshot_util::ElementOrEOF elem;
           TF_RETURN_IF_ERROR(
               input_impl_->GetNext(ctx, &elem.value, &elem.end_of_sequence));
 
@@ -1491,7 +1997,7 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
             while (num_active_threads_ > 0) {
               cond_var_.wait(l);
             }
-            return Status::OK();
+            return absl::OkStatus();
           }
 
           // Wait for a space in the buffer_.
@@ -1501,37 +2007,37 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
 
           if (cancelled_) {
-            return errors::Cancelled(
+            return absl::CancelledError(
                 "SnapshotDatasetOp::SnapshotWriterIterator::GetNext");
           }
 
           if (buffer_.size() >= dataset()->writer_buffer_size_) {
-            return errors::Internal(
+            return absl::InternalError(absl::StrCat(
                 "Buffer size: ", buffer_.size(), " should be smaller than ",
-                "maximum size: ", dataset()->writer_buffer_size_);
+                "maximum size: ", dataset()->writer_buffer_size_));
           }
 
-          BufferElement elem_copy = next_elem_;
+          snapshot_util::ElementOrEOF elem_copy = next_elem_;
           buffer_.push_back(elem_copy);
           cond_var_.notify_all();
-          return Status::OK();
+          return absl::OkStatus();
         }
 
-        Status ProcessOneElement(int64* bytes_written,
-                                 string* snapshot_data_filename,
-                                 std::unique_ptr<WritableFile>* file,
-                                 std::unique_ptr<SnapshotWriter>* writer,
-                                 bool* end_of_processing) {
-          profiler::TraceMe activity(
+        absl::Status ProcessOneElement(
+            Env* env, int64_t* bytes_written,
+            std::string* snapshot_data_filename,
+            std::unique_ptr<snapshot_util::Writer>* writer,
+            bool* end_of_processing) {
+          tsl::profiler::TraceMe activity(
               [&]() {
                 return absl::StrCat(prefix(), kSeparator, kProcessOneElement);
               },
-              profiler::TraceMeLevel::kInfo);
+              tsl::profiler::TraceMeLevel::kInfo);
           bool cancelled = false;
           *end_of_processing = false;
           bool produced_elem = false;
           bool snapshot_failed = false;
-          BufferElement elem;
+          snapshot_util::ElementOrEOF elem;
           {
             mutex_lock l(mu_);
             // Wait for buffer to not be empty.
@@ -1553,62 +2059,50 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
 
           if (cancelled || snapshot_failed) {
             TF_RETURN_IF_ERROR((*writer)->Close());
-            TF_RETURN_IF_ERROR((*file)->Sync());
-            TF_RETURN_IF_ERROR((*file)->Close());
             if (snapshot_failed) {
-              return errors::Internal(
+              return absl::InternalError(
                   "SnapshotDataset::SnapshotWriterIterator snapshot failed");
             }
-            return errors::Cancelled(
+            return absl::CancelledError(
                 "SnapshotDataset::SnapshotWriterIterator cancelled");
           }
 
           if (produced_elem) {
-            experimental::SnapshotRecord record;
             for (const auto& out_tensor : elem.value) {
               *bytes_written += out_tensor.TotalBytes();
-              TensorProto* t = record.add_tensor();
-              out_tensor.AsProtoTensorContent(t);
             }
 
             bool should_close;
-            TF_RETURN_IF_ERROR(ShouldCloseFile(*snapshot_data_filename,
-                                               *bytes_written, (*writer).get(),
-                                               (*file).get(), &should_close));
+            TF_RETURN_IF_ERROR(
+                ShouldCloseWriter(env, *snapshot_data_filename, *bytes_written,
+                                  (*writer).get(), &should_close));
             if (should_close) {
               // If we exceed the shard size, we get a new file and reset.
               TF_RETURN_IF_ERROR((*writer)->Close());
-              TF_RETURN_IF_ERROR((*file)->Sync());
-              TF_RETURN_IF_ERROR((*file)->Close());
               *snapshot_data_filename = GetSnapshotFilename();
-              TF_RETURN_IF_ERROR(Env::Default()->NewAppendableFile(
-                  *snapshot_data_filename, file));
-              *writer = absl::make_unique<SnapshotWriter>(
-                  file->get(), dataset()->compression_);
+
+              TF_RETURN_IF_ERROR(snapshot_util::Writer::Create(
+                  env, *snapshot_data_filename, dataset()->compression_,
+                  kCurrentVersion, dataset()->output_dtypes(), writer));
               *bytes_written = 0;
             }
-#if defined(PLATFORM_GOOGLE)
-            TF_RETURN_IF_ERROR(
-                (*writer)->WriteRecord(record.SerializeAsCord()));
-#else   // PLATFORM_GOOGLE
-            TF_RETURN_IF_ERROR(
-                (*writer)->WriteRecord(record.SerializeAsString()));
-#endif  // PLATFORM_GOOGLE
-            return Status::OK();
+            TF_RETURN_IF_ERROR((*writer)->WriteTensors(elem.value));
+            return absl::OkStatus();
           }
 
           if (*end_of_processing) {
             TF_RETURN_IF_ERROR((*writer)->Close());
-            TF_RETURN_IF_ERROR((*file)->Sync());
-            TF_RETURN_IF_ERROR((*file)->Close());
             mutex_lock l(mu_);
             if (!written_final_metadata_file_) {
               experimental::SnapshotMetadataRecord metadata;
-              TF_RETURN_IF_ERROR(ReadMetadataFile(hash_dir_, &metadata));
+              bool file_exists;
+              TF_RETURN_IF_ERROR(snapshot_util::ReadMetadataFile(
+                  env, hash_dir_, &metadata, &file_exists));
 
               if (metadata.run_id() == run_id_) {
                 metadata.set_finalized(true);
-                TF_RETURN_IF_ERROR(WriteMetadataFile(hash_dir_, metadata));
+                TF_RETURN_IF_ERROR(snapshot_util::WriteMetadataFile(
+                    env, hash_dir_, &metadata));
               } else {
                 // TODO(frankchn): We lost the race, remove all snapshots.
               }
@@ -1616,41 +2110,39 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
               cond_var_.notify_all();
             }
           }
-          return Status::OK();
+          return absl::OkStatus();
         }
 
         // Just pulls off elements from the buffer and writes them.
-        void WriterThread() {
+        void WriterThread(Env* env) {
           auto cleanup = gtl::MakeCleanup([this]() {
             mutex_lock l(mu_);
             --num_active_threads_;
             cond_var_.notify_all();
           });
 
-          int64 bytes_written = 0;
-          string snapshot_data_filename = GetSnapshotFilename();
-          std::unique_ptr<WritableFile> file;
-          Status s =
-              Env::Default()->NewAppendableFile(snapshot_data_filename, &file);
+          int64_t bytes_written = 0;
+          std::string snapshot_data_filename = GetSnapshotFilename();
+          std::unique_ptr<snapshot_util::Writer> writer;
+          absl::Status s = snapshot_util::Writer::Create(
+              env, snapshot_data_filename, dataset()->compression_,
+              kCurrentVersion, dataset()->output_dtypes(), &writer);
           if (!s.ok()) {
             LOG(ERROR) << "Creating " << snapshot_data_filename
-                       << " failed: " << s.ToString();
+                       << " failed: " << s;
             mutex_lock l(mu_);
             snapshot_failed_ = true;
             cond_var_.notify_all();
             return;
           }
-          std::unique_ptr<SnapshotWriter> writer(
-              new SnapshotWriter(file.get(), dataset()->compression_));
 
           bool end_of_processing = false;
           while (!end_of_processing) {
-            Status s =
-                ProcessOneElement(&bytes_written, &snapshot_data_filename,
-                                  &file, &writer, &end_of_processing);
+            absl::Status s =
+                ProcessOneElement(env, &bytes_written, &snapshot_data_filename,
+                                  &writer, &end_of_processing);
             if (!s.ok()) {
-              LOG(INFO) << "Error while writing snapshot data to disk: "
-                        << s.ToString();
+              LOG(INFO) << "Error while writing snapshot data to disk: " << s;
               mutex_lock l(mu_);
               snapshot_failed_ = true;
               cond_var_.notify_all();
@@ -1661,9 +2153,10 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
           }
         }
 
-        Status ShouldCloseFile(const string& filename, uint64 bytes_written,
-                               SnapshotWriter* writer, WritableFile* file,
-                               bool* should_close) {
+        absl::Status ShouldCloseWriter(Env* env, const std::string& filename,
+                                       uint64_t bytes_written,
+                                       snapshot_util::Writer* writer,
+                                       bool* should_close) {
           // If the compression ratio has been estimated, use it to decide
           // whether the file should be closed. We avoid estimating the
           // compression ratio repeatedly because it requires syncing the file,
@@ -1673,27 +2166,26 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
             if (compression_ratio_ > 0.0) {
               *should_close = bytes_written > (compression_ratio_ *
                                                dataset()->shard_size_bytes_);
-              return Status::OK();
+              return absl::OkStatus();
             }
           }
           // If the number of bytes written aren't shard_size_bytes_ yet, we
           // keep on going.
           if (bytes_written <= dataset()->shard_size_bytes_) {
             *should_close = false;
-            return Status::OK();
+            return absl::OkStatus();
           }
           // Use the actual file size to determine compression ratio.
           // Make sure that all bytes are written out.
           TF_RETURN_IF_ERROR(writer->Sync());
-          TF_RETURN_IF_ERROR(file->Sync());
-          uint64 file_size;
-          TF_RETURN_IF_ERROR(Env::Default()->GetFileSize(filename, &file_size));
+          uint64_t file_size;
+          TF_RETURN_IF_ERROR(env->GetFileSize(filename, &file_size));
           mutex_lock l(mu_);
           compression_ratio_ = static_cast<double>(bytes_written) /
                                static_cast<double>(file_size);
           LOG(INFO) << "Writing compression achieved: " << compression_ratio_;
           *should_close = file_size >= dataset()->shard_size_bytes_;
-          return Status::OK();
+          return absl::OkStatus();
         }
 
         mutex mu_;
@@ -1707,29 +2199,29 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         // 5. By the background threads when they finish.
         condition_variable cond_var_;
 
-        BufferElement next_elem_ GUARDED_BY(mu_);
+        snapshot_util::ElementOrEOF next_elem_ TF_GUARDED_BY(mu_);
         std::unique_ptr<IteratorBase> input_impl_;
 
-        const string hash_dir_;
-        tstring run_id_ GUARDED_BY(mu_);
-        tstring run_dir_ GUARDED_BY(mu_);
-        double compression_ratio_ GUARDED_BY(mu_) = 0.0;
-        bool is_restored_ GUARDED_BY(mu_) = false;
+        const std::string hash_dir_;
+        tstring run_id_ TF_GUARDED_BY(mu_);
+        tstring run_dir_ TF_GUARDED_BY(mu_);
+        double compression_ratio_ TF_GUARDED_BY(mu_) = 0.0;
+        bool is_restored_ TF_GUARDED_BY(mu_) = false;
 
-        uint64 elements_produced_ GUARDED_BY(mu_) = 0;
-        int64 time_spent_micros_ GUARDED_BY(mu_) = 0;
-        int64 bytes_produced_ GUARDED_BY(mu_) = 0;
+        uint64_t elements_produced_ TF_GUARDED_BY(mu_) = 0;
+        int64_t time_spent_micros_ TF_GUARDED_BY(mu_) = 0;
+        int64_t bytes_produced_ TF_GUARDED_BY(mu_) = 0;
 
-        std::deque<BufferElement> buffer_ GUARDED_BY(mu_);
-        bool snapshot_failed_ GUARDED_BY(mu_) = false;
-        bool cancelled_ GUARDED_BY(mu_) = false;
-        bool first_call_ GUARDED_BY(mu_) = true;
-        bool end_of_sequence_ GUARDED_BY(mu_) = false;
-        bool written_final_metadata_file_ GUARDED_BY(mu_) = false;
-        uint64 next_file_index_ GUARDED_BY(mu_) = 0;
+        std::deque<snapshot_util::ElementOrEOF> buffer_ TF_GUARDED_BY(mu_);
+        bool snapshot_failed_ TF_GUARDED_BY(mu_) = false;
+        bool cancelled_ TF_GUARDED_BY(mu_) = false;
+        bool first_call_ TF_GUARDED_BY(mu_) = true;
+        bool end_of_sequence_ TF_GUARDED_BY(mu_) = false;
+        bool written_final_metadata_file_ TF_GUARDED_BY(mu_) = false;
+        uint64_t next_file_index_ TF_GUARDED_BY(mu_) = 0;
         std::unique_ptr<thread::ThreadPool> thread_pool_;
-        int64 num_active_threads_ GUARDED_BY(mu_) = 0;
-        int64 num_elements_written_ = 0;
+        int64_t num_active_threads_ TF_GUARDED_BY(mu_) = 0;
+        int64_t num_elements_written_ = 0;
       };
 
       class SnapshotPassthroughIterator : public DatasetIterator<Dataset> {
@@ -1737,24 +2229,25 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         explicit SnapshotPassthroughIterator(const Params& params)
             : DatasetIterator<Dataset>(params) {}
 
-        Status Initialize(IteratorContext* ctx) override {
+        absl::Status Initialize(IteratorContext* ctx) override {
           return dataset()->input_->MakeIterator(ctx, this, prefix(),
                                                  &input_impl_);
         }
 
-        Status GetNextInternal(IteratorContext* ctx,
-                               std::vector<Tensor>* out_tensors,
-                               bool* end_of_sequence) override {
+        absl::Status GetNextInternal(IteratorContext* ctx,
+                                     std::vector<Tensor>* out_tensors,
+                                     bool* end_of_sequence) override {
           return input_impl_->GetNext(ctx, out_tensors, end_of_sequence);
         }
 
        protected:
-        Status SaveInternal(IteratorStateWriter* writer) override {
-          return SaveInput(writer, input_impl_);
+        absl::Status SaveInternal(SerializationContext* ctx,
+                                  IteratorStateWriter* writer) override {
+          return SaveInput(ctx, writer, input_impl_);
         }
 
-        Status RestoreInternal(IteratorContext* ctx,
-                               IteratorStateReader* reader) override {
+        absl::Status RestoreInternal(IteratorContext* ctx,
+                                     IteratorStateReader* reader) override {
           return RestoreInput(ctx, reader, input_impl_);
         }
 
@@ -1762,38 +2255,39 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
         std::unique_ptr<IteratorBase> input_impl_;
       };
 
-      string hash_dir_ GUARDED_BY(mu_);
-      SnapshotMode state_ GUARDED_BY(mu_);
-      std::unique_ptr<IteratorBase> iterator_ GUARDED_BY(mu_);
+      std::string hash_dir_ TF_GUARDED_BY(mu_);
+      snapshot_util::Mode state_ TF_GUARDED_BY(mu_) =
+          snapshot_util::Mode::READER;
+      std::unique_ptr<IteratorBase> iterator_ TF_GUARDED_BY(mu_);
 
       mutex mu_;
     };
 
     const DatasetBase* const input_;
     const tstring dir_;
-    const string graph_hash_;
+    const std::string graph_hash_;
 
-    const string reader_path_prefix_;
-    const string writer_path_prefix_;
-    const string compression_;
+    const std::string reader_path_prefix_;
+    const std::string writer_path_prefix_;
+    const std::string compression_;
 
-    const uint64 shard_size_bytes_;
-    const uint64 pending_snapshot_expiry_seconds_;
-    const uint64 num_reader_threads_;
-    const uint64 reader_buffer_size_;
-    const uint64 num_writer_threads_;
-    const uint64 writer_buffer_size_;
+    const uint64_t shard_size_bytes_;
+    const uint64_t pending_snapshot_expiry_seconds_;
+    const uint64_t num_reader_threads_;
+    const uint64_t reader_buffer_size_;
+    const uint64_t num_writer_threads_;
+    const uint64_t writer_buffer_size_;
     const bool shuffle_on_read_;
 
-    const uint64 seed_;
-    const uint64 seed2_;
+    const uint64_t seed_;
+    const uint64_t seed2_;
 
     const std::string mode_;
     const std::string snapshot_name_;
   };
 
-  Status ComputeDatasetHash(const GraphDef& graph_def, const std::string& path,
-                            uint64* hash) {
+  absl::Status ComputeDatasetHash(const GraphDef& graph_def,
+                                  const std::string& path, uint64_t* hash) {
     TF_RETURN_IF_ERROR(HashGraph(graph_def, hash));
     // Adding path, compression, reader / writer path prefix, shard size
     // bytes to the fp as they effect the data written on disk.
@@ -1802,27 +2296,27 @@ class SnapshotDatasetOp : public UnaryDatasetOpKernel {
     *hash = Hash64Combine(*hash, Hash64(reader_path_prefix_));
     *hash = Hash64Combine(*hash, Hash64(writer_path_prefix_));
     *hash = Hash64Combine(*hash, shard_size_bytes_);
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   const int graph_def_version_;
   DataTypeVector output_types_;
   std::vector<PartialTensorShape> output_shapes_;
 
-  string reader_path_prefix_;
-  string writer_path_prefix_;
-  string compression_;
+  std::string reader_path_prefix_;
+  std::string writer_path_prefix_;
+  std::string compression_;
 
-  int64 shard_size_bytes_;
-  int64 pending_snapshot_expiry_seconds_;
-  int64 num_reader_threads_;
-  int64 reader_buffer_size_;
-  int64 num_writer_threads_;
-  int64 writer_buffer_size_;
+  int64_t shard_size_bytes_;
+  int64_t pending_snapshot_expiry_seconds_;
+  int64_t num_reader_threads_;
+  int64_t reader_buffer_size_;
+  int64_t num_writer_threads_;
+  int64_t writer_buffer_size_;
   bool shuffle_on_read_;
 
-  int64 seed_;
-  int64 seed2_;
+  int64_t seed_;
+  int64_t seed2_;
 
   std::string mode_;
   std::string snapshot_name_;

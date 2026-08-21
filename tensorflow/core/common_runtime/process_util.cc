@@ -15,34 +15,34 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/process_util.h"
 
-#ifdef INTEL_MKL
+#if defined(ENABLE_MKL) && defined(ENABLE_ONEDNN_OPENMP)
 #ifdef _OPENMP
 #include <omp.h>
 #endif  // _OPENMP
-#endif  // INTEL_MKL
+#endif  // defined(ENABLE_MKL) && defined(ENABLE_ONEDNN_OPENMP)
 #include <string.h>
 
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/cpu_info.h"
 #include "tensorflow/core/platform/logging.h"
-#include "tensorflow/core/platform/tracing.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/util/util.h"
+#include "tsl/platform/tracing.h"
 
 namespace tensorflow {
 
 namespace {
 
 // Use environment setting if specified (init once)
-int32 GetEnvNumInterOpThreads() {
-  static int32 env_num_threads = NumInterOpThreadsFromEnvironment();
+int32_t GetEnvNumInterOpThreads() {
+  static int32_t env_num_threads = NumInterOpThreadsFromEnvironment();
   return env_num_threads;
 }
 
-int32 DefaultNumInterOpThreads() {
+int32_t DefaultNumInterOpThreads() {
 #ifndef __ANDROID__
-  int32 env_num_threads = GetEnvNumInterOpThreads();
+  int32_t env_num_threads = GetEnvNumInterOpThreads();
   if (env_num_threads > 0) {
     return env_num_threads;
   }
@@ -72,7 +72,7 @@ int32 DefaultNumInterOpThreads() {
 }
 
 static thread::ThreadPool* InitComputePool(const SessionOptions& options) {
-  int32 inter_op_parallelism_threads =
+  int32_t inter_op_parallelism_threads =
       options.config.inter_op_parallelism_threads();
   if (inter_op_parallelism_threads == 0) {
     inter_op_parallelism_threads = DefaultNumInterOpThreads();
@@ -90,19 +90,18 @@ thread::ThreadPool* ComputePool(const SessionOptions& options) {
   return compute_pool;
 }
 
-int32 NumInterOpThreadsFromEnvironment() {
-  int32 num;
+int32_t NumInterOpThreadsFromEnvironment() {
+  int32_t num;
   const char* val = std::getenv("TF_NUM_INTEROP_THREADS");
-  return (val && strings::safe_strto32(val, &num)) ? num : 0;
+  return (val && absl::SimpleAtoi(val, &num)) ? num : 0;
 }
 
-int32 NumIntraOpThreadsFromEnvironment() {
-  int32 num;
+int32_t NumIntraOpThreadsFromEnvironment() {
+  int32_t num;
   const char* val = std::getenv("TF_NUM_INTRAOP_THREADS");
-  return (val && strings::safe_strto32(val, &num)) ? num : 0;
+  return (val && absl::SimpleAtoi(val, &num)) ? num : 0;
 }
-
-#ifdef INTEL_MKL
+#if defined(ENABLE_ONEDNN_OPENMP) && defined(ENABLE_MKL)
 int32 OMPThreadsFromEnvironment() {
   // 1) std::getenv is thread-safe (as long as no other function modifies the
   // host env) from C++11 onward. 2) Most of TF code (except tests and
@@ -122,15 +121,15 @@ int32 DefaultNumIntraOpThreads() {
   // Default to the maximum parallelism for the current process.
   return port::MaxParallelism();
 }
-#endif  // INTEL_MKL
-int32 NumInterOpThreadsFromSessionOptions(const SessionOptions& options) {
-  const int32 inter_op = options.config.inter_op_parallelism_threads();
+#endif  // defined(ENABLE_ONEDNN_OPENMP) && defined(ENABLE_MKL)
+int32_t NumInterOpThreadsFromSessionOptions(const SessionOptions& options) {
+  const int32_t inter_op = options.config.inter_op_parallelism_threads();
   if (inter_op > 0) return inter_op;
-  const int32 env_inter_op = GetEnvNumInterOpThreads();
+  const int32_t env_inter_op = GetEnvNumInterOpThreads();
   if (env_inter_op > 0) return env_inter_op;
 
-#ifdef INTEL_MKL
-  if (!DisableMKL()) {
+#if defined(ENABLE_ONEDNN_OPENMP) && defined(ENABLE_MKL)
+  if (IsMKLEnabled()) {
     // MKL library executes ops in parallel using OMP threads.
     // Setting inter_op conservatively to avoid thread oversubscription that
     // could lead to severe perf degradations and OMP resource exhaustion.
@@ -150,34 +149,38 @@ int32 NumInterOpThreadsFromSessionOptions(const SessionOptions& options) {
         << ". Tune using inter_op_parallelism_threads for best performance.";
     return mkl_inter_op;
   }
-#endif  // INTEL_MKL
+#endif  // defined(ENABLE_ONEDNN_OPENMP) && defined(ENABLE_MKL)
   return DefaultNumInterOpThreads();
 }
 
 thread::ThreadPool* NewThreadPoolFromSessionOptions(
-    const SessionOptions& options) {
-  const int32 num_threads = NumInterOpThreadsFromSessionOptions(options);
-  VLOG(1) << "Direct session inter op parallelism threads: " << num_threads;
+    const SessionOptions& options, int32_t num_threads) {
+  const int32_t num_threads_real =
+      num_threads > 0 ? num_threads
+                      : NumInterOpThreadsFromSessionOptions(options);
+  VLOG(1) << "Session inter op parallelism threads: " << num_threads_real;
   return new thread::ThreadPool(
-      options.env, ThreadOptions(), "Compute", num_threads,
+      options.env, ThreadOptions(), "Compute", num_threads_real,
       !options.config.experimental().disable_thread_spinning(),
       /*allocator=*/nullptr);
 }
 
-void SchedClosure(std::function<void()> closure) {
-  if (!tracing::EventCollector::IsEnabled()) {
+void SchedClosure(absl::AnyInvocable<void()> closure) {
+  if (!tsl::tracing::EventCollector::IsEnabled()) {
     return Env::Default()->SchedClosure(std::move(closure));
   }
-  uint64 id = tracing::GetUniqueArg();
-  tracing::RecordEvent(tracing::EventCategory::kScheduleClosure, id);
+  uint64_t id = tsl::tracing::GetUniqueArg();
+  tsl::tracing::RecordEvent(tsl::tracing::EventCategory::kScheduleClosure, id);
 
-  Env::Default()->SchedClosure([id, closure = std::move(closure)]() {
-    tracing::ScopedRegion region(tracing::EventCategory::kRunClosure, id);
+  Env::Default()->SchedClosure([id, closure = std::move(closure)]() mutable {
+    tsl::tracing::ScopedRegion region(tsl::tracing::EventCategory::kRunClosure,
+                                      id);
     closure();
   });
 }
 
-void SchedNonBlockingClosureAfter(int64 micros, std::function<void()> closure) {
+void SchedNonBlockingClosureAfter(int64_t micros,
+                                  absl::AnyInvocable<void()> closure) {
   Env::Default()->SchedClosureAfter(micros, std::move(closure));
 }
 

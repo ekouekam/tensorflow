@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <unistd.h>
 
+#include "absl/strings/string_view.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/file_system_helper.h"
@@ -109,7 +110,7 @@ class RandomAccessFileFromAsset : public RandomAccessFile {
     }
     *result = StringPiece(scratch, region_left);
     return (region_left == to_read)
-               ? Status::OK()
+               ? OkStatus()
                : errors::OutOfRange("Read less bytes than requested.");
   }
 
@@ -124,14 +125,14 @@ AssetManagerFileSystem::AssetManagerFileSystem(AAssetManager* asset_manager,
                                                const string& prefix)
     : asset_manager_(asset_manager), prefix_(prefix) {}
 
-Status AssetManagerFileSystem::FileExists(const string& fname) {
+Status AssetManagerFileSystem::FileExists(absl::string_view fname) {
   string path = RemoveAssetPrefix(fname);
   auto asset = ScopedAsset(
       AAssetManager_open(asset_manager_, path.c_str(), AASSET_MODE_RANDOM));
   if (asset.get() == nullptr) {
     return errors::NotFound("File ", fname, " not found.");
   }
-  return Status::OK();
+  return OkStatus();
 }
 
 Status AssetManagerFileSystem::NewRandomAccessFile(
@@ -143,7 +144,7 @@ Status AssetManagerFileSystem::NewRandomAccessFile(
     return errors::NotFound("File ", fname, " not found.");
   }
   result->reset(new RandomAccessFileFromAsset(asset_manager_, path));
-  return Status::OK();
+  return OkStatus();
 }
 
 Status AssetManagerFileSystem::NewReadOnlyMemoryRegionFromFile(
@@ -180,7 +181,7 @@ Status AssetManagerFileSystem::NewReadOnlyMemoryRegionFromFile(
     memcpy(data.get(), asset_buffer, length);
   }
   result->reset(new ReadOnlyMemoryRegionFromAsset(std::move(data), length));
-  return Status::OK();
+  return OkStatus();
 }
 
 Status AssetManagerFileSystem::GetChildren(const string& prefixed_dir,
@@ -196,7 +197,7 @@ Status AssetManagerFileSystem::GetChildren(const string& prefixed_dir,
     r->push_back(next_file);
     next_file = AAssetDir_getNextFileName(dir.get());
   }
-  return Status::OK();
+  return OkStatus();
 }
 
 Status AssetManagerFileSystem::GetFileSize(const string& fname, uint64* s) {
@@ -204,7 +205,7 @@ Status AssetManagerFileSystem::GetFileSize(const string& fname, uint64* s) {
   // AAsset, and would otherwise return NotFound.
   if (DirectoryExists(fname)) {
     *s = 0;
-    return Status::OK();
+    return OkStatus();
   }
   string path = RemoveAssetPrefix(fname);
   auto asset = ScopedAsset(
@@ -213,22 +214,23 @@ Status AssetManagerFileSystem::GetFileSize(const string& fname, uint64* s) {
     return errors::NotFound("File ", fname, " not found.");
   }
   *s = AAsset_getLength64(asset.get());
-  return Status::OK();
+  return OkStatus();
 }
 
-Status AssetManagerFileSystem::Stat(const string& fname, FileStatistics* stat) {
+Status AssetManagerFileSystem::Stat(const string& fname,
+                                    FileStatistics* stat) {
   uint64 size;
   stat->is_directory = DirectoryExists(fname);
   TF_RETURN_IF_ERROR(GetFileSize(fname, &size));
   stat->length = size;
-  return Status::OK();
+  return OkStatus();
 }
 
 string AssetManagerFileSystem::NormalizeDirectoryPath(const string& fname) {
   return RemoveSuffix(RemoveAssetPrefix(fname), "/");
 }
 
-string AssetManagerFileSystem::RemoveAssetPrefix(const string& name) {
+string AssetManagerFileSystem::RemoveAssetPrefix(absl::string_view name) {
   StringPiece piece(name);
   absl::ConsumePrefix(&piece, prefix_);
   return string(piece);

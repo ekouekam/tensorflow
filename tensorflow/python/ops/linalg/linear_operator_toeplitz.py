@@ -14,12 +14,9 @@
 # ==============================================================================
 """`LinearOperator` acting like a Toeplitz matrix."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_conversion
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import check_ops
 from tensorflow.python.ops import math_ops
@@ -34,6 +31,7 @@ __all__ = ["LinearOperatorToeplitz",]
 
 
 @tf_export("linalg.LinearOperatorToeplitz")
+@linear_operator.make_composite_tensor
 class LinearOperatorToeplitz(linear_operator.LinearOperator):
   """`LinearOperator` acting like a [batch] of toeplitz matrices.
 
@@ -119,14 +117,14 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
     r"""Initialize a `LinearOperatorToeplitz`.
 
     Args:
-      col: Shape `[B1,...,Bb, N]` `Tensor` with `b >= 0` `N >= 0`.
-        The first column of the operator. Allowed dtypes: `float16`, `float32`,
-          `float64`, `complex64`, `complex128`. Note that the first entry of
-          `col` is assumed to be the same as the first entry of `row`.
-      row: Shape `[B1,...,Bb, N]` `Tensor` with `b >= 0` `N >= 0`.
-        The first row of the operator. Allowed dtypes: `float16`, `float32`,
-          `float64`, `complex64`, `complex128`. Note that the first entry of
-          `row` is assumed to be the same as the first entry of `col`.
+      col: Shape `[B1,...,Bb, N]` `Tensor` with `b >= 0` `N >= 0`. The first
+        column of the operator. Allowed dtypes: `float16`, `float32`, `float64`,
+        `complex64`, `complex128`. Note that the first entry of `col` is assumed
+        to be the same as the first entry of `row`.
+      row: Shape `[B1,...,Bb, N]` `Tensor` with `b >= 0` `N >= 0`. The first row
+        of the operator. Allowed dtypes: `float16`, `float32`, `float64`,
+        `complex64`, `complex128`. Note that the first entry of `row` is assumed
+        to be the same as the first entry of `col`.
       is_non_singular:  Expect that this operator is non-singular.
       is_self_adjoint:  Expect that this operator is equal to its hermitian
         transpose.  If `diag.dtype` is real, this is auto-set to `True`.
@@ -136,8 +134,24 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
         self-adjoint to be positive-definite.  See:
         https://en.wikipedia.org/wiki/Positive-definite_matrix#Extension_for_non-symmetric_matrices
       is_square:  Expect that this operator acts like square [batch] matrices.
+        Should not be `False` for that only square Toeplitz operators currently
+        supported.
       name: A name for this `LinearOperator`.
+
+    Raises:
+      ValueError:  If `is_square` is `False`.
+      ValueError:  If `is_positive_definite` is `True` and
+        `is_non_singular` is `False`.
     """
+    parameters = dict(
+        col=col,
+        row=row,
+        is_non_singular=is_non_singular,
+        is_self_adjoint=is_self_adjoint,
+        is_positive_definite=is_positive_definite,
+        is_square=is_square,
+        name=name
+    )
 
     with ops.name_scope(name, values=[row, col]):
       self._row = linear_operator_util.convert_nonref_to_tensor(row, name="row")
@@ -150,13 +164,12 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
 
       super(LinearOperatorToeplitz, self).__init__(
           dtype=self._row.dtype,
-          graph_parents=None,
           is_non_singular=is_non_singular,
           is_self_adjoint=is_self_adjoint,
           is_positive_definite=is_positive_definite,
           is_square=is_square,
+          parameters=parameters,
           name=name)
-      self._set_graph_parents([self._row, self._col])
 
   def _check_row_col(self, row, col):
     """Static check of row and column."""
@@ -209,8 +222,8 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
     # for more details.
     x = linalg.adjoint(x) if adjoint_arg else x
     expanded_x = array_ops.concat([x, array_ops.zeros_like(x)], axis=-2)
-    col = ops.convert_to_tensor(self.col)
-    row = ops.convert_to_tensor(self.row)
+    col = tensor_conversion.convert_to_tensor_v2_with_dispatch(self.col)
+    row = tensor_conversion.convert_to_tensor_v2_with_dispatch(self.row)
     circulant_col = array_ops.concat(
         [col,
          array_ops.zeros_like(col[..., 0:1]),
@@ -236,8 +249,8 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
         [self.domain_dimension_tensor()], self.dtype)
 
   def _to_dense(self):
-    row = ops.convert_to_tensor(self.row)
-    col = ops.convert_to_tensor(self.col)
+    row = tensor_conversion.convert_to_tensor_v2_with_dispatch(self.row)
+    col = tensor_conversion.convert_to_tensor_v2_with_dispatch(self.col)
     total_shape = array_ops.broadcast_dynamic_shape(
         array_ops.shape(row), array_ops.shape(col))
     n = array_ops.shape(row)[-1]
@@ -269,6 +282,14 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
   @property
   def row(self):
     return self._row
+
+  @property
+  def _composite_tensor_fields(self):
+    return ("col", "row")
+
+  @property
+  def _experimental_parameter_ndims_to_matrix_ndims(self):
+    return {"col": 1, "row": 1}
 
 
 def _to_complex(x):

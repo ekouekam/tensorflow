@@ -15,10 +15,23 @@ limitations under the License.
 #ifndef TENSORFLOW_C_EXPERIMENTAL_FILESYSTEM_MODULAR_FILESYSTEM_H_
 #define TENSORFLOW_C_EXPERIMENTAL_FILESYSTEM_MODULAR_FILESYSTEM_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 #include "tensorflow/c/experimental/filesystem/filesystem_interface.h"
+#include "xla/tsl/platform/file_system.h"
+#include "tensorflow/core/platform/file_statistics.h"
 #include "tensorflow/core/platform/file_system.h"
+#include "tensorflow/core/platform/status.h"
+#include "tensorflow/core/platform/stringpiece.h"
+#include "tensorflow/core/platform/types.h"
 
 /// This file builds classes needed to hold a filesystem implementation in the
 /// modular world. Once all TensorFlow filesystems are converted to use the
@@ -59,36 +72,46 @@ class ModularFileSystem final : public FileSystem {
 
   ~ModularFileSystem() override { ops_->cleanup(filesystem_.get()); }
 
-  Status NewRandomAccessFile(
+  absl::Status NewRandomAccessFile(
       const std::string& fname,
       std::unique_ptr<RandomAccessFile>* result) override;
-  Status NewWritableFile(const std::string& fname,
-                         std::unique_ptr<WritableFile>* result) override;
-  Status NewAppendableFile(const std::string& fname,
-                           std::unique_ptr<WritableFile>* result) override;
-  Status NewReadOnlyMemoryRegionFromFile(
+  absl::Status NewWritableFile(const std::string& fname,
+                               std::unique_ptr<WritableFile>* result) override;
+  absl::Status NewAppendableFile(
+      const std::string& fname, std::unique_ptr<WritableFile>* result) override;
+  absl::Status NewReadOnlyMemoryRegionFromFile(
       const std::string& fname,
       std::unique_ptr<ReadOnlyMemoryRegion>* result) override;
-  Status FileExists(const std::string& fname) override;
+  absl::Status FileExists(absl::string_view fname) override;
   bool FilesExist(const std::vector<std::string>& files,
-                  std::vector<Status>* status) override;
-  Status GetChildren(const std::string& dir,
-                     std::vector<std::string>* result) override;
-  Status GetMatchingPaths(const std::string& pattern,
-                          std::vector<std::string>* results) override;
-  Status DeleteFile(const std::string& fname) override;
-  Status DeleteRecursively(const std::string& dirname, int64* undeleted_files,
-                           int64* undeleted_dirs) override;
-  Status DeleteDir(const std::string& dirname) override;
-  Status RecursivelyCreateDir(const std::string& dirname) override;
-  Status CreateDir(const std::string& dirname) override;
-  Status Stat(const std::string& fname, FileStatistics* stat) override;
-  Status IsDirectory(const std::string& fname) override;
-  Status GetFileSize(const std::string& fname, uint64* file_size) override;
-  Status RenameFile(const std::string& src, const std::string& target) override;
-  Status CopyFile(const std::string& src, const std::string& target) override;
-  std::string TranslateName(const std::string& name) const override;
+                  std::vector<absl::Status>* status) override;
+  absl::Status GetChildren(const std::string& dir,
+                           std::vector<std::string>* result) override;
+  absl::Status GetMatchingPaths(const std::string& pattern,
+                                std::vector<std::string>* results) override;
+  absl::Status DeleteFile(const std::string& fname) override;
+  absl::Status DeleteRecursively(const std::string& dirname,
+                                 int64_t* undeleted_files,
+                                 int64_t* undeleted_dirs) override;
+  absl::Status DeleteDir(const std::string& dirname) override;
+  absl::Status RecursivelyCreateDir(const std::string& dirname) override;
+  absl::Status CreateDir(const std::string& dirname) override;
+  absl::Status Stat(const std::string& fname, FileStatistics* stat) override;
+  absl::Status IsDirectory(const std::string& fname) override;
+  absl::Status GetFileSize(const std::string& fname,
+                           uint64_t* file_size) override;
+  absl::Status RenameFile(const std::string& src,
+                          const std::string& target) override;
+  absl::Status CopyFile(const std::string& src,
+                        const std::string& target) override;
+  std::string TranslateName(absl::string_view name) const override;
   void FlushCaches() override;
+  absl::Status SetOption(const std::string& name,
+                         const std::vector<std::string>& values) override;
+  absl::Status SetOption(const std::string& name,
+                         const std::vector<int64_t>& values) override;
+  absl::Status SetOption(const std::string& name,
+                         const std::vector<double>& values) override;
 
  private:
   std::unique_ptr<TF_Filesystem> filesystem_;
@@ -99,7 +122,8 @@ class ModularFileSystem final : public FileSystem {
       read_only_memory_region_ops_;
   std::function<void*(size_t)> plugin_memory_allocate_;
   std::function<void(void*)> plugin_memory_free_;
-  TF_DISALLOW_COPY_AND_ASSIGN(ModularFileSystem);
+  ModularFileSystem(const ModularFileSystem&) = delete;
+  void operator=(const ModularFileSystem&) = delete;
 };
 
 class ModularRandomAccessFile final : public RandomAccessFile {
@@ -111,15 +135,16 @@ class ModularRandomAccessFile final : public RandomAccessFile {
 
   ~ModularRandomAccessFile() override { ops_->cleanup(file_.get()); }
 
-  Status Read(uint64 offset, size_t n, StringPiece* result,
-              char* scratch) const override;
-  Status Name(StringPiece* result) const override;
+  absl::Status Read(uint64_t offset, size_t n, absl::string_view* result,
+                    char* scratch) const override;
+  absl::Status Name(absl::string_view* result) const override;
 
  private:
   std::string filename_;
   std::unique_ptr<TF_RandomAccessFile> file_;
   const TF_RandomAccessFileOps* ops_;  // not owned
-  TF_DISALLOW_COPY_AND_ASSIGN(ModularRandomAccessFile);
+  ModularRandomAccessFile(const ModularRandomAccessFile&) = delete;
+  void operator=(const ModularRandomAccessFile&) = delete;
 };
 
 class ModularWritableFile final : public WritableFile {
@@ -131,18 +156,19 @@ class ModularWritableFile final : public WritableFile {
 
   ~ModularWritableFile() override { ops_->cleanup(file_.get()); }
 
-  Status Append(StringPiece data) override;
-  Status Close() override;
-  Status Flush() override;
-  Status Sync() override;
-  Status Name(StringPiece* result) const override;
-  Status Tell(int64* position) override;
+  absl::Status Append(absl::string_view data) override;
+  absl::Status Close() override;
+  absl::Status Flush() override;
+  absl::Status Sync() override;
+  absl::Status Name(absl::string_view* result) const override;
+  absl::Status Tell(int64_t* position) override;
 
  private:
   std::string filename_;
   std::unique_ptr<TF_WritableFile> file_;
   const TF_WritableFileOps* ops_;  // not owned
-  TF_DISALLOW_COPY_AND_ASSIGN(ModularWritableFile);
+  ModularWritableFile(const ModularWritableFile&) = delete;
+  void operator=(const ModularWritableFile&) = delete;
 };
 
 class ModularReadOnlyMemoryRegion final : public ReadOnlyMemoryRegion {
@@ -154,16 +180,17 @@ class ModularReadOnlyMemoryRegion final : public ReadOnlyMemoryRegion {
   ~ModularReadOnlyMemoryRegion() override { ops_->cleanup(region_.get()); };
 
   const void* data() override { return ops_->data(region_.get()); }
-  uint64 length() override { return ops_->length(region_.get()); }
+  uint64_t length() override { return ops_->length(region_.get()); }
 
  private:
   std::unique_ptr<TF_ReadOnlyMemoryRegion> region_;
   const TF_ReadOnlyMemoryRegionOps* ops_;  // not owned
-  TF_DISALLOW_COPY_AND_ASSIGN(ModularReadOnlyMemoryRegion);
+  ModularReadOnlyMemoryRegion(const ModularReadOnlyMemoryRegion&) = delete;
+  void operator=(const ModularReadOnlyMemoryRegion&) = delete;
 };
 
 // Registers a filesystem plugin so that core TensorFlow can use it.
-Status RegisterFilesystemPlugin(const std::string& dso_path);
+absl::Status RegisterFilesystemPlugin(const std::string& dso_path);
 
 }  // namespace tensorflow
 

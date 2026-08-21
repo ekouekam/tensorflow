@@ -11,8 +11,14 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/cache_dataset_ops.h"
 
-#include "tensorflow/core/kernels/data/dataset_test_base.h"
-#include "tensorflow/core/kernels/data/dataset_utils.h"
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "tensorflow/core/data/dataset_test_base.h"
+#include "tensorflow/core/data/dataset_utils.h"
+#include "tensorflow/core/data/serialization_utils.h"
 #include "tensorflow/core/platform/path.h"
 
 namespace tensorflow {
@@ -26,14 +32,14 @@ constexpr char kMemoryDatasetPrefix[] = "Memory";
 class CacheDatasetParams : public DatasetParams {
  public:
   template <typename T>
-  CacheDatasetParams(T input_dataset_params, string filename,
+  CacheDatasetParams(T input_dataset_params, std::string filename,
                      DataTypeVector output_dtypes,
                      std::vector<PartialTensorShape> output_shapes,
-                     string node_name)
+                     std::string node_name)
       : DatasetParams(std::move(output_dtypes), std::move(output_shapes),
                       std::move(node_name)),
         filename_(filename) {
-    input_dataset_params_.push_back(absl::make_unique<T>(input_dataset_params));
+    input_dataset_params_.push_back(std::make_unique<T>(input_dataset_params));
     iterator_prefix_ =
         name_utils::IteratorPrefix(input_dataset_params.dataset_type(),
                                    input_dataset_params.iterator_prefix());
@@ -45,47 +51,51 @@ class CacheDatasetParams : public DatasetParams {
     return {filename_tensor};
   }
 
-  Status GetInputNames(std::vector<string>* input_names) const override {
+  absl::Status GetInputNames(
+      std::vector<std::string>* input_names) const override {
     *input_names = {CacheDatasetOp::kInputDataset, CacheDatasetOp::kFileName};
-    return Status::OK();
+    return absl::OkStatus();
   }
 
-  Status GetAttributes(AttributeVector* attr_vector) const override {
-    *attr_vector = {{CacheDatasetOp::kOutputTypes, output_dtypes_},
-                    {CacheDatasetOp::kOutputShapes, output_shapes_}};
-    return Status::OK();
+  absl::Status GetAttributes(AttributeVector* attr_vector) const override {
+    *attr_vector = {{"output_types", output_dtypes_},
+                    {"output_shapes", output_shapes_},
+                    {"metadata", ""}};
+    return absl::OkStatus();
   }
 
-  string dataset_type() const override { return CacheDatasetOp::kDatasetType; }
+  std::string dataset_type() const override {
+    return CacheDatasetOp::kDatasetType;
+  }
 
-  string filename() const { return filename_; }
+  std::string filename() const { return filename_; }
 
  private:
-  string filename_;
+  std::string filename_;
 };
 
 class CacheDatasetOpTest : public DatasetOpsTestBase {
  public:
-  Status Initialize(const DatasetParams& dataset_params) {
+  absl::Status Initialize(const DatasetParams& dataset_params) {
     TF_RETURN_IF_ERROR(DatasetOpsTestBase::Initialize(dataset_params));
     auto params = static_cast<const CacheDatasetParams&>(dataset_params);
     cache_filename_ = params.filename();
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   ~CacheDatasetOpTest() override {
     if (!cache_filename_.empty()) {
-      std::vector<string> cache_files;
-      Status s = device_->env()->GetMatchingPaths(
-          strings::StrCat(cache_filename_, "*"), &cache_files);
+      std::vector<std::string> cache_files;
+      absl::Status s = device_->env()->GetMatchingPaths(
+          absl::StrCat(cache_filename_, "*"), &cache_files);
       if (!s.ok()) {
         LOG(WARNING) << "Failed to get matching files on " << cache_filename_
-                     << "* : " << s.ToString();
+                     << "* : " << s;
       }
-      for (const string& path : cache_files) {
+      for (const std::string& path : cache_files) {
         s = device_->env()->DeleteFile(path);
         if (!s.ok()) {
-          LOG(WARNING) << "Failed to delete " << path << " : " << s.ToString();
+          LOG(WARNING) << "Failed to delete " << path << " : " << s;
         }
       }
     }
@@ -98,8 +108,8 @@ class CacheDatasetOpTest : public DatasetOpsTestBase {
 // Test case 1: cache data in file.
 CacheDatasetParams CacheDatasetParams1() {
   auto tensor_slice_dataset_params = TensorSliceDatasetParams(
-      /*components=*/{CreateTensor<int64>(TensorShape{3, 3, 1},
-                                          {0, 1, 2, 3, 4, 5, 6, 7, 8})},
+      /*components=*/{CreateTensor<int64_t>(TensorShape{3, 3, 1},
+                                            {0, 1, 2, 3, 4, 5, 6, 7, 8})},
       /*node_name=*/"tensor_slice");
   return CacheDatasetParams(
       std::move(tensor_slice_dataset_params),
@@ -111,7 +121,7 @@ CacheDatasetParams CacheDatasetParams1() {
 // Test case 2: cache empty data in file.
 CacheDatasetParams CacheDatasetParams2() {
   auto tensor_slice_dataset_params = TensorSliceDatasetParams(
-      /*components=*/{CreateTensor<int64>(TensorShape{0}, {})},
+      /*components=*/{CreateTensor<int64_t>(TensorShape{0}, {})},
       /*node_name=*/"tensor_slice");
   return CacheDatasetParams(
       std::move(tensor_slice_dataset_params),
@@ -123,8 +133,8 @@ CacheDatasetParams CacheDatasetParams2() {
 // Test case 3: cache data in memory.
 CacheDatasetParams CacheDatasetParams3() {
   auto tensor_slice_dataset_params = TensorSliceDatasetParams(
-      /*components=*/{CreateTensor<int64>(TensorShape{3, 3, 1},
-                                          {0, 1, 2, 3, 4, 5, 6, 7, 8})},
+      /*components=*/{CreateTensor<int64_t>(TensorShape{3, 3, 1},
+                                            {0, 1, 2, 3, 4, 5, 6, 7, 8})},
       /*node_name=*/"tensor_slice");
   return CacheDatasetParams(std::move(tensor_slice_dataset_params),
                             /*filename=*/"",
@@ -136,7 +146,7 @@ CacheDatasetParams CacheDatasetParams3() {
 // Test case 4: cache empty data in memory.
 CacheDatasetParams CacheDatasetParams4() {
   auto tensor_slice_dataset_params = TensorSliceDatasetParams(
-      /*components=*/{CreateTensor<int64>(TensorShape{0}, {})},
+      /*components=*/{CreateTensor<int64_t>(TensorShape{0}, {})},
       /*node_name=*/"tensor_slice");
   return CacheDatasetParams(std::move(tensor_slice_dataset_params),
                             /*filename=*/"",
@@ -148,14 +158,14 @@ CacheDatasetParams CacheDatasetParams4() {
 std::vector<GetNextTestCase<CacheDatasetParams>> GetNextTestCases() {
   return {{/*dataset_params=*/CacheDatasetParams1(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape({3, 1}),
-                                {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
+           CreateTensors<int64_t>(TensorShape({3, 1}),
+                                  {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
           {/*dataset_params=*/CacheDatasetParams2(),
            /*expected_outputs=*/{}},
           {/*dataset_params=*/CacheDatasetParams3(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape({3, 1}),
-                                {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
+           CreateTensors<int64_t>(TensorShape({3, 1}),
+                                  {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
           {/*dataset_params=*/CacheDatasetParams4(),
            /*expected_outputs=*/{}}};
 }
@@ -182,8 +192,8 @@ TEST_P(ParameterizedGetNextTest, GetNext) {
 
   // Test the read mode.
   TF_ASSERT_OK(dataset_->MakeIterator(
-      iterator_ctx_.get(), test_case.dataset_params.iterator_prefix(),
-      &iterator_));
+      iterator_ctx_.get(), /*parent=*/nullptr,
+      test_case.dataset_params.iterator_prefix(), &iterator_));
   end_of_sequence = false;
   out_tensors.clear();
   while (!end_of_sequence) {
@@ -286,16 +296,16 @@ IteratorSaveAndRestoreTestCases() {
   return {{/*dataset_params=*/CacheDatasetParams1(),
            /*breakpoints=*/{0, 2, 4, 11},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape({3, 1}),
-                                {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
+           CreateTensors<int64_t>(TensorShape({3, 1}),
+                                  {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
           {/*dataset_params=*/CacheDatasetParams2(),
            /*breakpoints=*/{0, 2, 4, 11},
            /*expected_outputs=*/{}},
           {/*dataset_params=*/CacheDatasetParams3(),
            /*breakpoints=*/{0, 2, 4, 11},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape({3, 1}),
-                                {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
+           CreateTensors<int64_t>(TensorShape({3, 1}),
+                                  {{0, 1, 2}, {3, 4, 5}, {6, 7, 8}})},
           {/*dataset_params=*/CacheDatasetParams4(),
            /*breakpoints=*/{0, 2, 4, 11},
            /*expected_outputs=*/{}}};
@@ -322,8 +332,8 @@ TEST_P(ParameterizedIteratorSaveAndRestoreTest, SaveAndRestore) {
     end_of_sequence = false;
     out_tensors.clear();
     TF_ASSERT_OK(dataset_->MakeIterator(
-        iterator_ctx_.get(), test_case.dataset_params.iterator_prefix(),
-        &iterator_));
+        iterator_ctx_.get(), /*parent=*/nullptr,
+        test_case.dataset_params.iterator_prefix(), &iterator_));
   }
 
   std::unique_ptr<SerializationContext> serialization_ctx;
@@ -364,6 +374,16 @@ TEST_P(ParameterizedIteratorSaveAndRestoreTest, SaveAndRestore) {
 INSTANTIATE_TEST_CASE_P(CacheDatasetOpTest,
                         ParameterizedIteratorSaveAndRestoreTest,
                         ::testing::ValuesIn(IteratorSaveAndRestoreTestCases()));
+
+TEST_F(CacheDatasetOpTest, NegativeIndexTest) {
+  auto params = CacheDatasetParams3();
+  TF_ASSERT_OK(Initialize(params));
+  std::vector<Tensor> out_tensors;
+  absl::Status status =
+      dataset_->Get(AnyContext(iterator_ctx_.get()), -1, &out_tensors);
+  EXPECT_TRUE(status.code() == absl::StatusCode::kOutOfRange);
+  EXPECT_EQ(status.message(), "Index out of range [0, 3):-1");
+}
 
 }  // namespace
 }  // namespace data

@@ -14,10 +14,6 @@
 # ==============================================================================
 """Test for the tf.test.benchmark."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import os
 from google.protobuf import json_format
 from tensorflow.core.util import test_log_pb2
@@ -27,7 +23,7 @@ from tensorflow.python.platform import test
 class BenchmarkTest(test.TestCase, benchmark.TensorFlowBenchmark):
 
   def testReportBenchmark(self):
-    output_dir = '/tmp/'
+    output_dir = self.get_temp_dir() + os.path.sep
     os.environ['TEST_REPORT_FILE_PREFIX'] = output_dir
     proto_file_path = os.path.join(output_dir,
                                    'BenchmarkTest.testReportBenchmark')
@@ -48,7 +44,7 @@ class BenchmarkTest(test.TestCase, benchmark.TensorFlowBenchmark):
 
       actual_result = json_format.MessageToDict(
           benchmark_entries, preserving_proto_field_name=True,
-          including_default_value_fields=True)['entry'][0]
+          always_print_fields_with_no_presence=True)['entry'][0]
     os.remove(proto_file_path)
 
     expected_result = {
@@ -80,4 +76,3 @@ class BenchmarkTest(test.TestCase, benchmark.TensorFlowBenchmark):
 
 if __name__ == '__main__':
   test.main()
-

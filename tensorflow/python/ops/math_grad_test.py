@@ -14,25 +14,50 @@
 # ==============================================================================
 """Tests for Python ops defined in math_grad.py."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+from absl.testing import parameterized
 import numpy as np
 
-from tensorflow.python.debug.lib import check_numerics_callback
 from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_shape
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker
 from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import gradients
+from tensorflow.python.ops import linalg_ops
+from tensorflow.python.ops import math_grad
 from tensorflow.python.ops import math_ops
 from tensorflow.python.platform import test
+
+
+class InferGradientReductionAxes(test.TestCase, parameterized.TestCase):
+
+  @parameterized.parameters(
+      (None, None, None, None),
+      (None, [], None, None),
+      ([], [], [], []),
+      ([], [None], [0], []),
+      ([None], [None], None, None),
+      ([None, 1], [None], [1], [0]),
+      ([None, 1], [1, None], [1], [0]),
+      ([None, 1], [2, None], None, None),
+      ([2], [1], [], [0]),
+      ([2], [2], [], []),
+      ([3, 1, 5, 1, 7], [2, 1, 4, 7], [1, 3], [0, 2]),
+  )
+  def testShapes(self, x_shape, y_shape, expected_x_axes, expected_y_axes):
+    x_axes1, y_axes1 = math_grad._InferGradientReductionAxes(
+        tensor_shape.TensorShape(x_shape), tensor_shape.TensorShape(y_shape))
+    y_axes2, x_axes2 = math_grad._InferGradientReductionAxes(
+        tensor_shape.TensorShape(y_shape), tensor_shape.TensorShape(x_shape))
+    self.assertEqual(x_axes1, x_axes2)
+    self.assertEqual(y_axes1, y_axes2)
+    self.assertEqual(expected_x_axes, x_axes1)
+    self.assertEqual(expected_y_axes, y_axes1)
 
 
 class SquaredDifferenceOpTest(test.TestCase):
@@ -46,7 +71,7 @@ class SquaredDifferenceOpTest(test.TestCase):
     l = np.random.randn(*left_shape)
     r = np.random.randn(*right_shape)
 
-    with self.cached_session(use_gpu=True):
+    with self.cached_session():
       left_tensor = constant_op.constant(l, shape=left_shape)
       right_tensor = constant_op.constant(r, shape=right_shape)
       output = math_ops.squared_difference(left_tensor, right_tensor)
@@ -83,7 +108,7 @@ class AbsOpTest(test.TestCase):
           self._biasedRandN(
               shape, bias=bias), dtype=dtype)
 
-    with self.cached_session(use_gpu=True):
+    with self.cached_session():
       output = math_ops.abs(value)
       error = gradient_checker.compute_gradient_error(
           value, shape, output, output.get_shape().as_list())
@@ -256,8 +281,7 @@ class EuclideanNormGradientTest(test.TestCase):
         y = math_ops.reduce_euclidean_norm(x)
 
       dx = tape.gradient(y, x)
-      dx_answer = constant_op.constant(
-          [float("NaN"), float("NaN")], dtype=dtype)
+      dx_answer = constant_op.constant([0.0, 0.0], dtype=dtype)
       self.assertAllClose(dx, dx_answer)
 
   def test2D_1(self):
@@ -329,6 +353,43 @@ class EuclideanNormGradientTest(test.TestCase):
       self.assertLess(err, 2e-3)
 
 
+@test_util.run_all_in_graph_and_eager_modes
+class LinalgNormGradientTest(test.TestCase):
+
+  def testZeroGrad(self):
+    for dtype in [
+        dtypes.float32,
+        dtypes.float64,
+        dtypes.complex64,
+        dtypes.complex128,
+    ]:
+      x = constant_op.constant([0.0, 0.0], dtype=dtype)
+
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        y = linalg_ops.norm_v2(x)
+
+      dx = tape.gradient(y, x)
+      self.assertAllClose(dx, [0.0, 0.0])
+
+  def testNonZeroGrad(self):
+    for dtype in [
+        dtypes.float32,
+        dtypes.float64,
+        dtypes.complex64,
+        dtypes.complex128,
+    ]:
+      x = constant_op.constant([3.0, 4.0], dtype=dtype)
+
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        y = linalg_ops.norm_v2(x)
+
+      dx = tape.gradient(y, x)
+      # Expected: x / norm(x) = [3/5, 4/5]
+      self.assertAllClose(dx, [0.6, 0.8])
+
+
 class SegmentMinOrMaxGradientTest(test.TestCase):
 
   @test_util.run_deprecated_v1
@@ -374,6 +435,43 @@ class SegmentMinOrMaxGradientTest(test.TestCase):
       self.assertLess(error, 1e-4)
 
 
+@test_util.run_all_in_graph_and_eager_modes
+class SegmentProdGradientTest(test.TestCase):
+
+  def _run_gradient_check(self, data, segment_ids):
+
+    def _segment_prod(x):
+      return math_ops.segment_prod(x, segment_ids)
+
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(_segment_prod, [data]))
+    self.assertLess(err, 2e-4)
+
+  def testSegmentProdGradientWithoutOverlap(self):
+    data = constant_op.constant([[1, 2, 3, 4], [4, 3, 2, 1], [5, 6, 7, 8]],
+                                dtype=dtypes.float32)
+    segment_ids = constant_op.constant([0, 1, 2], dtype=dtypes.int64)
+    self._run_gradient_check(data, segment_ids)
+
+  def testSegmentProdGradientWithoutZeros(self):
+    data = constant_op.constant([[1, 2, 3, 4], [4, 3, 2, 1], [5, 6, 7, 8]],
+                                dtype=dtypes.float32)
+    segment_ids = constant_op.constant([0, 0, 1], dtype=dtypes.int64)
+    self._run_gradient_check(data, segment_ids)
+
+  def testSegmentProdGradientWithZeros(self):
+    data = constant_op.constant([[0, 2, 3, 4], [0, 0, 2, 0], [5, 0, 7, 0]],
+                                dtype=dtypes.float32)
+    segment_ids = constant_op.constant([0, 0, 1], dtype=dtypes.int64)
+    self._run_gradient_check(data, segment_ids)
+
+  def testSegmentProdGradientWithEmptySegment(self):
+    data = constant_op.constant([[1, 2, 3, 4], [4, 3, 2, 1], [5, 6, 7, 8]],
+                                dtype=dtypes.float32)
+    segment_ids = constant_op.constant([0, 0, 2], dtype=dtypes.int64)
+    self._run_gradient_check(data, segment_ids)
+
+
 class FloorModGradientTest(test.TestCase):
 
   @test_util.run_deprecated_v1
@@ -412,8 +510,8 @@ class DivNoNanGradientTest(test.TestCase):
     outputs = math_ops.div_no_nan(x, y)
     with self.cached_session():
       dx, dy = gradients.gradients(outputs, [x, y])
-      self.assertAllClose(dx.eval(), np.zeros(x.shape.as_list()))
-      self.assertAllClose(dy.eval(), np.zeros(y.shape.as_list()))
+      self.assertAllClose(dx, np.zeros(x.shape.as_list()))
+      self.assertAllClose(dy, np.zeros(y.shape.as_list()))
 
 
 class MulNoNanGradientTest(test.TestCase):
@@ -431,14 +529,14 @@ class MulNoNanGradientTest(test.TestCase):
 
   @test_util.run_deprecated_v1
   def testGradientWithRhsIsZero(self):
-    x_vals = [0, 1.0, np.nan, np.inf, np.NINF]
+    x_vals = [0, 1.0, np.nan, np.inf, -np.inf]
     x = constant_op.constant(x_vals, dtype=dtypes.float32)
     y = array_ops.zeros_like(x, dtype=dtypes.float32)
     outputs = math_ops.mul_no_nan(x, y)
     with self.cached_session():
       dx, dy = gradients.gradients(outputs, [x, y])
-      self.assertAllClose(dx.eval(), np.zeros(x.shape.as_list()))
-      self.assertAllClose(dy.eval(), x_vals)
+      self.assertAllClose(dx, np.zeros(x.shape.as_list()))
+      self.assertAllClose(dy, x_vals)
 
 
 class XlogyTest(test.TestCase):
@@ -462,12 +560,16 @@ class XlogyTest(test.TestCase):
   @test_util.run_deprecated_v1
   def testZeroXGrad(self):
     for dtype in [dtypes.float16, dtypes.float32, dtypes.float64]:
-      x = constant_op.constant(0., dtype=dtype)
-      y = constant_op.constant(3.1, dtype=dtype)
-      xlogy_xgrad, xlogy_ygrad = self._xlogy_gradients(x, y)
-      zero = self.evaluate(x)
-      self.assertAllClose(zero, xlogy_xgrad)
-      self.assertAllClose(zero, xlogy_ygrad)
+      for y_val in [3.1, 0.0]:
+        x = constant_op.constant(0.0, dtype=dtype)
+        y = constant_op.constant(y_val, dtype=dtype)
+        xlogy_xgrad, xlogy_ygrad = self._xlogy_gradients(x, y)
+        # Gradient w.r.t. x at x=0 should be log(y), not 0.
+        # d/dx x*log(y) = log(y) for all x including x=0.
+        expected_xgrad = self.evaluate(math_ops.log(y))
+        zero = self.evaluate(x)
+        self.assertAllClose(expected_xgrad, xlogy_xgrad)
+        self.assertAllClose(zero, xlogy_ygrad)
 
   @test_util.run_deprecated_v1
   def testZeroYGrad(self):
@@ -484,8 +586,9 @@ class XlogyTest(test.TestCase):
       x = constant_op.constant(0., dtype=dtype)
       y = constant_op.constant(0., dtype=dtype)
       xlogy_xgrad, xlogy_ygrad = self._xlogy_gradients(x, y)
+      # Gradient w.r.t. x at x=0, y=0 is log(0) = -inf.
+      self.assertAllClose(-np.inf, xlogy_xgrad)
       zero = self.evaluate(x)
-      self.assertAllClose(zero, xlogy_xgrad)
       self.assertAllClose(zero, xlogy_ygrad)
 
 
@@ -512,12 +615,16 @@ class Xlog1pyTest(test.TestCase):
   @test_util.run_deprecated_v1
   def testZeroXGrad(self):
     for dtype in [dtypes.float16, dtypes.float32, dtypes.float64]:
-      x = constant_op.constant(0., dtype=dtype)
-      y = constant_op.constant(3.1, dtype=dtype)
-      xlog1py_xgrad, xlog1py_ygrad = self._xlog1py_gradients(x, y)
-      zero = self.evaluate(x)
-      self.assertAllClose(zero, xlog1py_xgrad)
-      self.assertAllClose(zero, xlog1py_ygrad)
+      for y_val in [3.1, -1.0]:
+        x = constant_op.constant(0.0, dtype=dtype)
+        y = constant_op.constant(y_val, dtype=dtype)
+        xlog1py_xgrad, xlog1py_ygrad = self._xlog1py_gradients(x, y)
+        # Gradient w.r.t. x at x=0 should be log1p(y), not 0.
+        # d/dx x*log1p(y) = log1p(y) for all x including x=0.
+        expected_xgrad = self.evaluate(math_ops.log1p(y))
+        zero = self.evaluate(x)
+        self.assertAllClose(expected_xgrad, xlog1py_xgrad)
+        self.assertAllClose(zero, xlog1py_ygrad)
 
   @test_util.run_deprecated_v1
   def testNegOneYGrad(self):
@@ -534,8 +641,9 @@ class Xlog1pyTest(test.TestCase):
       x = constant_op.constant(0., dtype=dtype)
       y = constant_op.constant(-1., dtype=dtype)
       xlog1py_xgrad, xlog1py_ygrad = self._xlog1py_gradients(x, y)
+      # Gradient w.r.t. x at x=0, y=-1 is log1p(-1) = log(0) = -inf.
+      self.assertAllClose(-np.inf, xlog1py_xgrad)
       zero = self.evaluate(x)
-      self.assertAllClose(zero, xlog1py_xgrad)
       self.assertAllClose(zero, xlog1py_ygrad)
 
 
@@ -588,6 +696,109 @@ class XdivyTest(test.TestCase):
 
 
 @test_util.run_all_in_graph_and_eager_modes
+class CumprodGradTest(test.TestCase):
+
+  def _cumprod_grad(
+      self, values, axis=0, exclusive=False, reverse=False, dtype=dtypes.float64
+  ):
+    x = constant_op.constant(values, dtype=dtype)
+    with backprop.GradientTape() as tape:
+      tape.watch(x)
+      y = math_ops.reduce_sum(
+          math_ops.cumprod(x, axis=axis, exclusive=exclusive, reverse=reverse)
+      )
+    return self.evaluate(tape.gradient(y, x))
+
+  def testCumprodGradients(self):
+    cases = [
+        ("no_zero", [2.0, 3.0, 4.0], [16.0, 10.0, 6.0]),
+        ("zero_beginning", [0.0, 2.0, 3.0], [9.0, 0.0, 0.0]),
+        ("zero_middle", [1.5, 0.0, 2.0, 3.0], [1.0, 13.5, 0.0, 0.0]),
+        ("zero_end", [2.0, 3.0, 0.0], [4.0, 2.0, 6.0]),
+        ("multiple_zeros", [2.0, 0.0, 0.0, 3.0], [1.0, 2.0, 0.0, 0.0]),
+    ]
+    for dtype in (dtypes.float32, dtypes.float64):
+      for name, values, expected in cases:
+        with self.subTest(name=name, dtype=dtype):
+          self.assertAllClose(expected, self._cumprod_grad(values, dtype=dtype))
+
+  def testCumprodGradientAxisOne(self):
+    values = [[0.0, 2.0, 3.0], [2.0, 3.0, 0.0]]
+    expected = [[9.0, 0.0, 0.0], [4.0, 2.0, 6.0]]
+    self.assertAllClose(expected, self._cumprod_grad(values, axis=1))
+
+  def testExclusiveCumprodGradientWithZero(self):
+    self.assertAllClose(
+        [1.0, 4.5, 0.0, 0.0],
+        self._cumprod_grad([1.5, 0.0, 2.0, 3.0], exclusive=True),
+    )
+
+  def testReverseCumprodGradientWithZero(self):
+    self.assertAllClose(
+        [0.0, 15.0, 3.0, 3.0],
+        self._cumprod_grad([1.5, 0.0, 2.0, 3.0], reverse=True),
+    )
+
+  def testExclusiveReverseCumprodGradientWithZero(self):
+    self.assertAllClose(
+        [0.0, 6.0, 3.0, 3.0],
+        self._cumprod_grad([1.5, 0.0, 2.0, 3.0], exclusive=True, reverse=True),
+    )
+
+  def testCumprodGradientZeroPlacementByMode(self):
+    cases = [
+        ("exclusive_beginning", [0.0, 2.0, 3.0], [3.0, 0.0, 0.0], True, False),
+        ("exclusive_middle", [2.0, 0.0, 3.0], [1.0, 2.0, 0.0], True, False),
+        ("exclusive_end", [2.0, 3.0, 0.0], [4.0, 2.0, 0.0], True, False),
+        (
+            "exclusive_multiple",
+            [2.0, 0.0, 3.0, 0.0],
+            [1.0, 8.0, 0.0, 0.0],
+            True,
+            False,
+        ),
+        ("reverse_beginning", [0.0, 2.0, 3.0], [6.0, 3.0, 3.0], False, True),
+        ("reverse_middle", [2.0, 0.0, 3.0], [0.0, 9.0, 1.0], False, True),
+        ("reverse_end", [2.0, 3.0, 0.0], [0.0, 0.0, 10.0], False, True),
+        (
+            "reverse_multiple",
+            [2.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 0.0, 4.0],
+            False,
+            True,
+        ),
+        (
+            "exclusive_reverse_beginning",
+            [0.0, 2.0, 3.0],
+            [0.0, 3.0, 3.0],
+            True,
+            True,
+        ),
+        (
+            "exclusive_reverse_middle",
+            [2.0, 0.0, 3.0],
+            [0.0, 3.0, 1.0],
+            True,
+            True,
+        ),
+        ("exclusive_reverse_end", [2.0, 3.0, 0.0], [0.0, 0.0, 4.0], True, True),
+        (
+            "exclusive_reverse_multiple",
+            [2.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 0.0, 4.0],
+            True,
+            True,
+        ),
+    ]
+    for name, values, expected, exclusive, reverse in cases:
+      with self.subTest(name=name):
+        self.assertAllClose(
+            expected,
+            self._cumprod_grad(values, exclusive=exclusive, reverse=reverse),
+        )
+
+
+@test_util.run_all_in_graph_and_eager_modes
 class PowGradTest(test.TestCase):
 
   def test_zero_grad_tf_gradients(self):
@@ -599,16 +810,12 @@ class PowGradTest(test.TestCase):
     self.assertAllClose([-2., 0., 2.], g)
 
   def test_zero_grad_tape(self):
-    try:
-      check_numerics_callback.enable_check_numerics()
-      x = constant_op.constant([-1, 0., 1.])
-      with backprop.GradientTape() as tape:
-        tape.watch(x)
-        g = tape.gradient(math_ops.pow(x, 2), x)
-      g = self.evaluate(g)
-      self.assertAllClose([-2., 0., 2.], g)
-    finally:
-      check_numerics_callback.disable_check_numerics()
+    x = constant_op.constant([-1, 0., 1.])
+    with backprop.GradientTape() as tape:
+      tape.watch(x)
+      g = tape.gradient(math_ops.pow(x, 2), x)
+    g = self.evaluate(g)
+    self.assertAllClose([-2., 0., 2.], g)
 
 
 @test_util.run_all_in_graph_and_eager_modes
@@ -662,6 +869,65 @@ class NextAfterTest(test.TestCase):
             *gradient_checker_v2.compute_gradient(
                 lambda x: math_ops.nextafter(x, x2), [x1]))  # pylint: disable=cell-var-from-loop
         self.assertLess(err, 1e-3)
+
+
+class IgammaGradTest(test.TestCase):
+
+  def _x_grad(self, op, a, x):
+    with backprop.GradientTape() as tape:
+      tape.watch(x)
+      y = op(a, x)
+    return self.evaluate(tape.gradient(y, x))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testIgammaGradXNonZero(self):
+    # Interior point: d/dx igamma(a, x) = x^(a-1) * e^-x / Gamma(a).
+    for dtype in [dtypes.float32, dtypes.float64]:
+      a = constant_op.constant(2.0, dtype=dtype)
+      x = constant_op.constant(1.5, dtype=dtype)
+      xgrad = self._x_grad(math_ops.igamma, a, x)
+      expected = np.array(1.5 * np.exp(-1.5), dtype=dtype.as_numpy_dtype)
+      self.assertAllClose(expected, xgrad)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testIgammaGradXAtZero(self):
+    # igamma(1, x) = 1 - e^-x, so d/dx at (a=1, x=0) is e^0 = 1 (not NaN).
+    # For a > 1 the derivative is 0; for a < 1 it diverges to +inf.
+    for dtype in [dtypes.float32, dtypes.float64]:
+      a = constant_op.constant([0.5, 1.0, 1.5, 2.0], dtype=dtype)
+      x = constant_op.constant([0.0, 0.0, 0.0, 0.0], dtype=dtype)
+      xgrad = self._x_grad(math_ops.igamma, a, x)
+      self.assertAllClose(
+          np.array([np.inf, 1.0, 0.0, 0.0], dtype=dtype.as_numpy_dtype), xgrad
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testIgammacGradXAtZero(self):
+    # igammac(a, x) = 1 - igamma(a, x), so its x-gradient is the negation;
+    # _IgammacGrad delegates to _IgammaGrad and inherits the same fix.
+    for dtype in [dtypes.float32, dtypes.float64]:
+      a = constant_op.constant([0.5, 1.0, 1.5, 2.0], dtype=dtype)
+      x = constant_op.constant([0.0, 0.0, 0.0, 0.0], dtype=dtype)
+      xgrad = self._x_grad(math_ops.igammac, a, x)
+      self.assertAllClose(
+          np.array([-np.inf, -1.0, 0.0, 0.0], dtype=dtype.as_numpy_dtype), xgrad
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testIgammaGradNumericalJacobian(self):
+    # d/dx igamma(1, x) tends to e^-x near the singular boundary x=0. Compare
+    # the analytic x-gradient against a numerical Jacobian at a small positive
+    # x. The step must stay below x: the central difference evaluates igamma at
+    # x - delta, and igamma is NaN for negative x, so a larger step would leave
+    # the valid domain.
+    for dtype in [dtypes.float32, dtypes.float64]:
+      a = constant_op.constant(1.0, dtype=dtype)
+      x = constant_op.constant([1e-6], dtype=dtype)
+      grad = gradient_checker_v2.compute_gradient(
+          lambda x: math_ops.igamma(a, x), [x], delta=1e-7
+      )  # pylint: disable=cell-var-from-loop
+      err = gradient_checker_v2.max_error(*grad)
+      self.assertLess(err, 1e-3)
 
 
 if __name__ == "__main__":

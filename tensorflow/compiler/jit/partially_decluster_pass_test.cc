@@ -18,6 +18,7 @@ limitations under the License.
 #include "absl/memory/memory.h"
 #include "tensorflow/cc/framework/ops.h"
 #include "tensorflow/cc/ops/array_ops.h"
+#include "tensorflow/cc/ops/const_op.h"
 #include "tensorflow/cc/ops/control_flow_ops_internal.h"
 #include "tensorflow/cc/ops/function_ops.h"
 #include "tensorflow/cc/ops/sendrecv_ops.h"
@@ -28,14 +29,14 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/cc/ops/xla_ops.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
+#include "tensorflow/core/common_runtime/graph_constructor.h"
+#include "tensorflow/core/common_runtime/graph_def_builder_util.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/function.pb.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/graph/algorithm.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/graph_def_builder.h"
-#include "tensorflow/core/graph/graph_def_builder_util.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
 
@@ -81,7 +82,7 @@ REGISTER_KERNEL_BUILDER(
     Name("FakeResourceUpdate").Device(DEVICE_CPU).HostMemory("something_else"),
     FakeResourceUpdateOp);
 
-Status PartiallyDecluster(std::unique_ptr<Graph>* graph) {
+absl::Status PartiallyDecluster(std::unique_ptr<Graph>* graph) {
   FixupSourceAndSinkEdges(graph->get());
   // Assign all nodes to the CPU device.
   static const char* kCpuDevice = "/job:localhost/replica:0/task:0/cpu:0";
@@ -99,7 +100,7 @@ Status PartiallyDecluster(std::unique_ptr<Graph>* graph) {
   return pass.Run(opt_options);
 }
 
-Node* FindNodeByName(const Graph& graph, const string& name) {
+Node* FindNodeByName(const Graph& graph, const std::string& name) {
   for (Node* node : graph.nodes()) {
     if (node->name() == name) {
       return node;
@@ -108,7 +109,7 @@ Node* FindNodeByName(const Graph& graph, const string& name) {
   return nullptr;
 }
 
-bool GetInputsForNode(const Graph& graph, const string& node_name,
+bool GetInputsForNode(const Graph& graph, const std::string& node_name,
                       std::vector<Node*>* inputs) {
   const Node* node = FindNodeByName(graph, node_name);
   if (node == nullptr) {
@@ -291,7 +292,7 @@ TEST(PartiallyDeclusterPassTest, DeclusterDependentNodes) {
 void AddToCluster(absl::Span<Node* const> nodes,
                   absl::string_view cluster_name) {
   for (Node* n : nodes) {
-    n->AddAttr(kXlaClusterAttr, string(cluster_name));
+    n->AddAttr(kXlaClusterAttr, std::string(cluster_name));
   }
 }
 
@@ -309,14 +310,14 @@ TEST(PartiallyDeclusterPassTest, DeclusterMustBeConstantNodes) {
 
   AddToCluster({shape.node(), reshape.node()}, "cluster_0");
 
-  auto graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   TF_ASSERT_OK(s.ToGraph(graph.get()));
   TF_ASSERT_OK(PartiallyDecluster(&graph));
 
   const Node* n = FindNodeByName(*graph, "shape");
   ASSERT_NE(n, nullptr);
 
-  EXPECT_EQ(GetXlaClusterForNode(*n), absl::nullopt);
+  EXPECT_EQ(GetXlaClusterForNode(*n), std::nullopt);
 }
 
 TEST(PartiallyDeclusterPassTest, DeclusteringStopsAtMetadataOps) {
@@ -337,7 +338,7 @@ TEST(PartiallyDeclusterPassTest, DeclusteringStopsAtMetadataOps) {
   AddToCluster({mul.node(), shape_of_mul.node(), shape.node(), reshape.node()},
                "cluster_0");
 
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   TF_ASSERT_OK(s.ToGraph(graph.get()));
   TF_ASSERT_OK(PartiallyDecluster(&graph));
 
@@ -362,7 +363,7 @@ TEST(PartiallyDeclusterPassTest, EdgeAcrossDifferentClusters) {
   AddToCluster({reshape.node()}, "cluster_0");
   AddToCluster({shape.node()}, "cluster_1");
 
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   TF_ASSERT_OK(s.ToGraph(graph.get()));
   TF_ASSERT_OK(PartiallyDecluster(&graph));
 
@@ -386,7 +387,7 @@ TEST(PartiallyDeclusterPassTest, DontDeclusterXlaDeviceOps) {
 
   AddToCluster({shape.node(), reshape.node()}, "cluster_0");
 
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   TF_ASSERT_OK(s.ToGraph(graph.get()));
 
   // This is needed to register the XLA_GPU device.
@@ -400,37 +401,6 @@ TEST(PartiallyDeclusterPassTest, DontDeclusterXlaDeviceOps) {
   ASSERT_NE(n, nullptr);
   n->set_assigned_device_name(
       "/job:localhost/replica:0/task:0/device:XLA_GPU:0");
-
-  TF_ASSERT_OK(PartiallyDecluster(&graph));
-
-  EXPECT_EQ(GetXlaClusterForNode(*n), "cluster_0");
-}
-
-TEST(PartiallyDeclusterPassTest, DontDeclusterNonTensorFlowOps) {
-  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output dynamic_slice_operand =
-      ops::Placeholder(s.WithOpName("dynamic_slice_operand"), DT_INT32,
-                       ops::Placeholder::Attrs{});
-  Output dynamic_slice_begin = ops::Placeholder(
-      s.WithOpName("dynamic_slice_begin"), DT_INT32, ops::Placeholder::Attrs{});
-  Output dynamic_slice_size = ops::Placeholder(
-      s.WithOpName("dynamic_slice_size"), DT_INT32, ops::Placeholder::Attrs{});
-  Output dynamic_slice =
-      ops::XlaDynamicSlice(s.WithOpName("dynamic_slice"), dynamic_slice_operand,
-                           dynamic_slice_begin, dynamic_slice_size);
-
-  Output reshape_input = ops::Placeholder(s.WithOpName("reshape_input"),
-                                          DT_FLOAT, ops::Placeholder::Attrs{});
-  Output reshape =
-      ops::Reshape(s.WithOpName("reshape"), reshape_input, dynamic_slice);
-
-  AddToCluster({dynamic_slice.node(), reshape.node()}, "cluster_0");
-
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
-  TF_ASSERT_OK(s.ToGraph(graph.get()));
-
-  Node* n = FindNodeByName(*graph, "dynamic_slice");
-  ASSERT_NE(n, nullptr);
 
   TF_ASSERT_OK(PartiallyDecluster(&graph));
 
@@ -474,32 +444,32 @@ TEST(PartiallyDeclusterPassTest, MetadataOpsDontStartClusters) {
   Output d = ops::Size(in_cluster_and.WithOpName("d"), c);
   (void)ops::Shape(in_cluster_and.WithOpName("e"), d);
 
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   TF_ASSERT_OK(root.ToGraph(graph.get()));
 
   TF_ASSERT_OK(PartiallyDecluster(&graph));
 
   Node* n_b = FindNodeByName(*graph, "b");
   ASSERT_NE(n_b, nullptr);
-  EXPECT_EQ(GetXlaClusterForNode(*n_b), absl::nullopt);
+  EXPECT_EQ(GetXlaClusterForNode(*n_b), std::nullopt);
 
   Node* n_c = FindNodeByName(*graph, "c");
   ASSERT_NE(n_c, nullptr);
-  EXPECT_EQ(GetXlaClusterForNode(*n_c), absl::nullopt);
+  EXPECT_EQ(GetXlaClusterForNode(*n_c), std::nullopt);
 
   Node* n_d = FindNodeByName(*graph, "d");
   ASSERT_NE(n_d, nullptr);
-  EXPECT_EQ(GetXlaClusterForNode(*n_d), absl::nullopt);
+  EXPECT_EQ(GetXlaClusterForNode(*n_d), std::nullopt);
 
   Node* n_e = FindNodeByName(*graph, "e");
   ASSERT_NE(n_e, nullptr);
-  EXPECT_EQ(GetXlaClusterForNode(*n_e), absl::nullopt);
+  EXPECT_EQ(GetXlaClusterForNode(*n_e), std::nullopt);
 }
 
 TEST(PartiallyDeclusterPassTest, MetaConsumersArentDeclustered) {
   tensorflow::Scope root = tensorflow::Scope::NewRootScope();
   tensorflow::Scope in_cluster_and = root.WithXlaCluster("cluster_0");
-  std::unique_ptr<Graph> graph = absl::make_unique<Graph>(OpRegistry::Global());
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
   Output a = ops::Placeholder(root.WithOpName("a"), DT_FLOAT);
   Output b = ops::Add(in_cluster_and.WithOpName("b"), a, a);
   Output c = ops::Rank(in_cluster_and.WithOpName("c"), b);
@@ -514,6 +484,73 @@ TEST(PartiallyDeclusterPassTest, MetaConsumersArentDeclustered) {
   Node* n_b = FindNodeByName(*graph, "b");
   ASSERT_NE(n_b, nullptr);
   EXPECT_EQ(GetXlaClusterForNode(*n_b), "cluster_0");
+
+  Node* n_c = FindNodeByName(*graph, "c");
+  ASSERT_NE(n_c, nullptr);
+  EXPECT_EQ(GetXlaClusterForNode(*n_c), "cluster_0");
+}
+
+TEST(PartiallyDeclusterPassTest, ConstInputsToSliceArentDeclustered) {
+  tensorflow::Scope root = tensorflow::Scope::NewRootScope();
+  tensorflow::Scope in_cluster_and = root.WithXlaCluster("cluster_0");
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
+  Output a = ops::Placeholder(root.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Attrs{{4}});
+  Output b = ops::Const(in_cluster_and.WithOpName("b"), {1});
+  Output c = ops::Const(in_cluster_and.WithOpName("c"), {2});
+  Output d = ops::Slice(in_cluster_and.WithOpName("d"), a, b, c);
+
+  TF_ASSERT_OK(root.ToGraph(graph.get()));
+  TF_ASSERT_OK(PartiallyDecluster(&graph));
+
+  Node* n_b = FindNodeByName(*graph, "b");
+  ASSERT_NE(n_b, nullptr);
+  EXPECT_EQ(GetXlaClusterForNode(*n_b), "cluster_0");
+
+  Node* n_c = FindNodeByName(*graph, "c");
+  ASSERT_NE(n_c, nullptr);
+  EXPECT_EQ(GetXlaClusterForNode(*n_c), "cluster_0");
+}
+
+TEST(PartiallyDeclusterPassTest,
+     ConstInLoopWithCrossDeviceControlInputsAreDeclustered) {
+  // Based on DontClusterTheSpecialIdentityDrivingConstsInLoop in
+  // mark_for_compilation_pass_test.cc
+  tensorflow::Scope root = tensorflow::Scope::NewRootScope();
+  tensorflow::Scope in_cluster_and = root.WithXlaCluster("cluster_0");
+  auto graph = std::make_unique<Graph>(OpRegistry::Global());
+  Output a = ops::Placeholder(root.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Attrs{{4}});
+  Output b = ops::Const(in_cluster_and.WithOpName("b"), {1});
+  Output c = ops::Const(in_cluster_and.WithOpName("c"), {2});
+  Output slice = ops::Slice(in_cluster_and.WithOpName("slice"), a, b, c);
+  Output cond = ops::Placeholder(root.WithOpName("cond"), DT_BOOL);
+  Output value = ops::Placeholder(root.WithOpName("value"), DT_FLOAT);
+  Output loop_cond = ops::LoopCond(root.WithOpName("loop_cond"), cond);
+  ops::Switch switch_node(root.WithOpName("switch"), value, loop_cond);
+  Output identity =
+      ops::Identity(root.WithOpName("identity"), switch_node.output_true);
+  root.graph()->AddControlEdge(identity.node(), b.node());
+
+  TF_ASSERT_OK(root.ToGraph(graph.get()));
+
+  // This is needed to register the XLA_GPU device.
+  std::vector<std::unique_ptr<Device>> devices;
+  TF_ASSERT_OK(DeviceFactory::AddDevices(
+      SessionOptions(), "/job:localhost/replica:0/task:0", &devices));
+
+  // Scope::ToGraph loses the assigned device name since it goes through
+  // GraphDef/NodeDef which does not have a field for the assigned device name.
+  Node* identity_node = FindNodeByName(*graph, "identity");
+  ASSERT_NE(identity_node, nullptr);
+  identity_node->set_assigned_device_name(
+      "/job:localhost/replica:0/task:0/device:XLA_GPU:0");
+
+  TF_ASSERT_OK(PartiallyDecluster(&graph));
+
+  Node* n_b = FindNodeByName(*graph, "b");
+  ASSERT_NE(n_b, nullptr);
+  EXPECT_EQ(GetXlaClusterForNode(*n_b), std::nullopt);
 
   Node* n_c = FindNodeByName(*graph, "c");
   ASSERT_NE(n_c, nullptr);

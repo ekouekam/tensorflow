@@ -15,9 +15,20 @@ limitations under the License.
 
 // See docs in ../ops/math_ops.cc.
 
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #define EIGEN_USE_THREADS
 
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/kernels/cwise_ops.h"
 #include "tensorflow/core/kernels/cwise_ops_common.h"
@@ -43,12 +54,13 @@ struct UnaryOpsCompositionBase {
     int cost;
   };
 
-  bool HasComputeFn(const string& name) {
+  bool HasComputeFn(const std::string& name) {
     return compute_fns.find(name) != compute_fns.end();
   }
 
  protected:
-  void RegisterComputeFn(const string& name, ComputeFn compute_fn, int cost) {
+  void RegisterComputeFn(const std::string& name, ComputeFn compute_fn,
+                         int cost) {
     VLOG(5) << "Register compute fn: name=" << name << " cost=" << cost;
     compute_fns[name] = {compute_fn, cost};
   }
@@ -56,23 +68,23 @@ struct UnaryOpsCompositionBase {
  private:
   friend class UnaryOpsComposition<T>;
 
-  Status ExportComputeFns(const std::vector<string>& op_names,
-                          std::vector<ComputeFn>* fns, int* cost) {
-    for (const string& op_name : op_names) {
+  absl::Status ExportComputeFns(const std::vector<std::string>& op_names,
+                                std::vector<ComputeFn>* fns, int* cost) {
+    for (const std::string& op_name : op_names) {
       auto it = compute_fns.find(op_name);
       if (it == compute_fns.end())
-        return errors::InvalidArgument(
-            "Do not have a compute function registered for op: ", op_name);
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Do not have a compute function registered for op: ", op_name));
 
       const ComputeFnRegistration& reg = it->second;
       fns->push_back(reg.compute_fn);
       *cost += reg.cost;
     }
 
-    return Status::OK();
+    return absl::OkStatus();
   }
 
-  std::unordered_map<string, ComputeFnRegistration> compute_fns;
+  std::unordered_map<std::string, ComputeFnRegistration> compute_fns;
 };
 
 template <typename T>
@@ -94,7 +106,7 @@ class UnaryOpsComposition : public OpKernel {
     OP_REQUIRES_OK(context, context->GetAttr("op_names", &op_names_));
 
     OP_REQUIRES(context, !op_names_.empty(),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "Unary op composition must have at least one op"));
 
     OP_REQUIRES_OK(context,
@@ -114,9 +126,9 @@ class UnaryOpsComposition : public OpKernel {
     OutputBuffer out_flat = out->flat<T>();
 
     const std::size_t num_fns = fns_.size();
-    auto compute_fn = [this, &in_flat, &out_flat, &num_fns](int64 begin,
-                                                            int64 end) {
-      int64 len = end - begin;
+    auto compute_fn = [this, &in_flat, &out_flat, &num_fns](int64_t begin,
+                                                            int64_t end) {
+      int64_t len = end - begin;
       const InputBuffer in_slice(in_flat.data() + begin, len);
       const InputBuffer scratch_slice(out_flat.data() + begin, len);
       OutputBuffer out_slice(out_flat.data() + begin, len);
@@ -137,9 +149,10 @@ class UnaryOpsComposition : public OpKernel {
   }
 
  private:
-  static const int kPacketSize = Eigen::internal::unpacket_traits<Packet>::size;
+  static constexpr int kPacketSize =
+      Eigen::internal::unpacket_traits<Packet>::size;
 
-  static inline int64 AlignBlockSize(int64 block_size) {
+  static inline int64_t AlignBlockSize(int64_t block_size) {
     // Align block size to packet size and account for unrolling in run above.
     if (block_size >= 16 * kPacketSize) {
       return (block_size + 4 * kPacketSize - 1) & ~(4 * kPacketSize - 1);
@@ -150,7 +163,7 @@ class UnaryOpsComposition : public OpKernel {
 
   Support support_;
 
-  std::vector<string> op_names_;
+  std::vector<std::string> op_names_;
   std::vector<ComputeFn> fns_;
   int cost_ = 0;
 };

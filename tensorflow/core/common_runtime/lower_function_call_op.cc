@@ -15,36 +15,28 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/lower_function_call_op.h"
 
+#include <utility>
+
 #include "absl/algorithm/container.h"
-#include "tensorflow/core/common_runtime/function.h"
-#include "tensorflow/core/common_runtime/lower_functional_ops.h"
+#include "absl/types/span.h"
+#include "tensorflow/core/common_runtime/function_def_utils.h"
+#include "tensorflow/core/common_runtime/inline_function_utils.h"
+#include "tensorflow/core/common_runtime/lower_function_call_inline_policy.h"
+#include "tensorflow/core/config/flag_defs.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/graph/graph.h"
 #include "tensorflow/core/graph/graph_node_util.h"
+#include "tensorflow/core/platform/errors.h"
+#include "tensorflow/core/platform/refcount.h"
 
 namespace tensorflow {
-namespace {
 
 using KeepCallerNode = InlineFunctionBodyOptions::KeepCallerNode;
 using OutputControlSrc = InlineFunctionBodyOptions::OutputControlSource;
 
-constexpr const char* const kLowerAsMultiDeviceFunctionAttr =
-    LowerFunctionalOpsPass::kLowerAsMultiDeviceFunctionAttr;
-
-bool LowerAsMultiDeviceFunction(const Node* n) {
-  if (n->IsPartitionedCall()) return true;
-
-  bool match;
-  bool found =
-      TryGetNodeAttr(n->attrs(), kLowerAsMultiDeviceFunctionAttr, &match);
-  return found && match;
-}
-
-}  // namespace
-
-Status RewriteFunctionCallNode(Node* n, Graph* g,
-                               const FunctionLibraryDefinition& flib_def,
-                               bool keep_caller_fetchable) {
+absl::Status RewriteFunctionCallNode(Node* n, Graph* g,
+                                     const FunctionLibraryDefinition& flib_def,
+                                     bool keep_caller_fetchable) {
   VLOG(2) << "Lower function call node: " << SummarizeNode(*n);
 
   // We support lowering of two types of functions that could be invoked by the
@@ -56,7 +48,8 @@ Status RewriteFunctionCallNode(Node* n, Graph* g,
                                         ? KeepCallerNode::kFetchable
                                         : KeepCallerNode::kTargetable;
 
-  if (LowerAsMultiDeviceFunction(n)) {
+  FunctionCallInlinePolicy policy = GetFunctionCallInlinePolicy(n);
+  if (policy == FunctionCallInlinePolicy::kMultiDevicePlacer) {
     // Multi-device function calls (PartitionedCall or StatefulPartitionedCall
     // ops) can execute on multiple devices and accept DT_RESOURCE inputs that
     // belong to different devices. This type of functions was added in
@@ -65,46 +58,63 @@ Status RewriteFunctionCallNode(Node* n, Graph* g,
     inline_options.output_control_src = OutputControlSrc::kControlOutputs;
     inline_options.inlined_function_body_placer =
         InlinedFunctionBodyPlacer::MultiDevice();
-  } else {
+  } else if (policy == FunctionCallInlinePolicy::kSingleDevicePlacer) {
     // Native function call (node.type_string() is the function name). These
     // functions are always executed on a single-device, which is the device of
     // the function call node.
     inline_options.output_control_src = OutputControlSrc::kDataOutputs;
     inline_options.inlined_function_body_placer =
         InlinedFunctionBodyPlacer::SingleDevice();
+  } else {
+    return absl::InvalidArgumentError("Unsupported function inlining policy");
   }
 
-  const FunctionDef* fdef;
+  core::RefCountPtr<FunctionRecord> fdef;
   if (n->IsPartitionedCall()) {
     NameAttrList func;
     TF_RETURN_IF_ERROR(GetNodeAttr(n->attrs(), "f", &func));
-    fdef = flib_def.Find(func.name());
+    fdef = flib_def.FindRecord(func.name());
   } else if (n->type_string() == FunctionLibraryDefinition::kGradientOp) {
     VLOG(2) << "Skip SymbolicGradient lowering";
-    return Status::OK();
+    return absl::OkStatus();
   } else {
-    fdef = flib_def.Find(n->type_string());
+    fdef = flib_def.FindRecord(n->type_string());
   }
 
   if (fdef == nullptr) {
-    return errors::Internal("Can't find a function: node=", SummarizeNode(*n));
+    return absl::InternalError(
+        absl::StrCat("Can't find a function: node=", SummarizeNode(*n)));
   }
 
   std::unique_ptr<FunctionBody> fbody;
   TF_RETURN_IF_ERROR(
-      FunctionDefToBodyHelper(*fdef, n->attrs(), &flib_def, &fbody));
+      FunctionDefToBodyHelper(std::move(fdef), n->attrs(), &flib_def, &fbody));
 
-  Status can_inline_function_call =
+  if (flags::Global().enable_function_pruning_before_inlining.value()) {
+    // TODO(b/341325107): Enable this path by default and remove the flag.
+    VLOG(2) << "Pruning enabled before inlining";
+    // NOTE(mrry): We pass `fbody->arg_nodes` as an additional set of roots,
+    // because otherwise the `FunctionBody` state will become inconsistent.
+    // The unused `Identity` nodes will be colocated with the arguments, and
+    // pruned in a subsequent pass.
+    PruneFunctionBody(
+        fbody->record->fdef(), fbody->graph,
+        absl::Span<Node*>(fbody->arg_nodes.data(), fbody->arg_nodes.size()));
+  } else {
+    VLOG(2) << "Pruning disabled before inlining";
+  }
+
+  absl::Status can_inline_function_call =
       ValidateInlining(n, fbody.get(), inline_options);
   if (can_inline_function_call.ok()) {
     TF_RETURN_IF_ERROR(
         InlineFunctionBody(flib_def, g, n, fbody.get(), inline_options));
   } else {
     VLOG(2) << "Failed to inline function call node: "
-            << can_inline_function_call.error_message();
+            << can_inline_function_call.message();
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace tensorflow

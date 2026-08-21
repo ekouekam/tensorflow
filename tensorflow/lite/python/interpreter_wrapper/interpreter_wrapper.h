@@ -15,6 +15,7 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_PYTHON_INTERPRETER_WRAPPER_INTERPRETER_WRAPPER_H_
 #define TENSORFLOW_LITE_PYTHON_INTERPRETER_WRAPPER_INTERPRETER_WRAPPER_H_
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,20 +27,17 @@ limitations under the License.
 // automatically move <Python.h> before <locale>.
 #include <Python.h>
 
-#include "tensorflow/lite/experimental/tflite_api_dispatcher/tflite_api_dispatcher.h"
+#include "tensorflow/lite/core/interpreter.h"
 
 struct TfLiteDelegate;
 
 // We forward declare TFLite classes here to avoid exposing them to SWIG.
 namespace tflite {
-namespace ops {
-namespace builtin {
-class BuiltinOpResolver;
-}  // namespace builtin
-}  // namespace ops
+class MutableOpResolver;
 
+namespace impl {
 class FlatBufferModel;
-class Interpreter;
+}
 
 namespace interpreter_wrapper {
 
@@ -47,35 +45,65 @@ class PythonErrorReporter;
 
 class InterpreterWrapper {
  public:
+  using Model = impl::FlatBufferModel;
+
   // SWIG caller takes ownership of pointer.
   static InterpreterWrapper* CreateWrapperCPPFromFile(
-      const char* model_path, const std::vector<std::string>& registerers,
-      std::string* error_msg);
+      const char* model_path, int op_resolver_id,
+      const std::vector<std::string>& registerers, std::string* error_msg,
+      bool preserve_all_tensors, bool disable_delegate_clustering);
+  static InterpreterWrapper* CreateWrapperCPPFromFile(
+      const char* model_path, int op_resolver_id,
+      const std::vector<std::string>& registerers_by_name,
+      const std::vector<std::function<void(uintptr_t)>>& registerers_by_func,
+      std::string* error_msg, bool preserve_all_tensors,
+      bool disable_delegate_clustering, int num_threads,
+      bool default_delegate_latest_features,
+      bool compress_quantization_zero_points,
+      bool disable_delegate_node_fusion = false,
+      bool force_delegate_node_profiling = false);
 
   // SWIG caller takes ownership of pointer.
   static InterpreterWrapper* CreateWrapperCPPFromBuffer(
-      PyObject* data, const std::vector<std::string>& registerers,
-      std::string* error_msg);
+      PyObject* data, int op_resolver_id,
+      const std::vector<std::string>& registerers, std::string* error_msg,
+      bool preserve_all_tensors, bool disable_delegate_clustering);
+  static InterpreterWrapper* CreateWrapperCPPFromBuffer(
+      PyObject* data, int op_resolver_id,
+      const std::vector<std::string>& registerers_by_name,
+      const std::vector<std::function<void(uintptr_t)>>& registerers_by_func,
+      std::string* error_msg, bool preserve_all_tensors,
+      bool disable_delegate_clustering, int num_threads,
+      bool default_delegate_latest_features,
+      bool compress_quantization_zero_points,
+      bool disable_delegate_node_fusion = false,
+      bool force_delegate_node_profiling = false);
 
   ~InterpreterWrapper();
-  PyObject* AllocateTensors();
-  PyObject* Invoke();
+  PyObject* AllocateTensors(int subgraph_index);
+  PyObject* Invoke(int subgraph_index);
 
   PyObject* InputIndices() const;
   PyObject* OutputIndices() const;
-  PyObject* ResizeInputTensor(int i, PyObject* value);
+  PyObject* ResizeInputTensor(int i, PyObject* value, bool strict,
+                              int subgraph_index);
 
-  int NumTensors() const;
-  std::string TensorName(int i) const;
-  PyObject* TensorType(int i) const;
-  PyObject* TensorSize(int i) const;
-  PyObject* TensorSizeSignature(int i) const;
-  PyObject* TensorSparsityParameters(int i) const;
+  int NumTensors(int subgraph_index) const;
+  int NumSubgraphs() const;
+  std::string TensorName(int tensor_index, int subgraph_index) const;
+  PyObject* TensorType(int tensor_index, int subgraph_index) const;
+  PyObject* TensorSize(int tensor_index, int subgraph_index) const;
+  PyObject* TensorSizeSignature(int tensor_index, int subgraph_index) const;
+  PyObject* TensorSparsityParameters(int tensor_index,
+                                     int subgraph_index) const;
   // Deprecated in favor of TensorQuantizationScales, below.
-  PyObject* TensorQuantization(int i) const;
-  PyObject* TensorQuantizationParameters(int i) const;
-  PyObject* SetTensor(int i, PyObject* value);
-  PyObject* GetTensor(int i) const;
+  PyObject* TensorQuantization(int tensor_index, int subgraph_index) const;
+  PyObject* TensorQuantizationParameters(int tensor_index,
+                                         int subgraph_index) const;
+  PyObject* SetTensor(int tensor_index, PyObject* value, int subgraph_index);
+  PyObject* GetTensor(int tensor_index, int subgraph_index) const;
+  PyObject* GetSubgraphIndexFromSignature(const char* signature_key);
+  PyObject* GetSignatureDefs() const;
   PyObject* ResetVariableTensors();
 
   int NumNodes() const;
@@ -83,40 +111,56 @@ class InterpreterWrapper {
   PyObject* NodeInputs(int i) const;
   PyObject* NodeOutputs(int i) const;
 
-  // Returns a reference to tensor index i as a numpy array. The base_object
-  // should be the interpreter object providing the memory.
-  PyObject* tensor(PyObject* base_object, int i);
+  // Returns a reference to tensor index as a numpy array from subgraph. The
+  // base_object should be the interpreter object providing the memory.
+  PyObject* tensor(PyObject* base_object, int tensor_index, int subgraph_index);
+
+  PyObject* SetNumThreads(int num_threads);
 
   // Adds a delegate to the interpreter.
   PyObject* ModifyGraphWithDelegate(TfLiteDelegate* delegate);
+
+  // Experimental and subject to change.
+  //
+  // Returns a pointer to the underlying interpreter.
+  Interpreter* interpreter() { return interpreter_.get(); }
 
  private:
   // Helper function to construct an `InterpreterWrapper` object.
   // It only returns InterpreterWrapper if it can construct an `Interpreter`.
   // Otherwise it returns `nullptr`.
   static InterpreterWrapper* CreateInterpreterWrapper(
-      std::unique_ptr<tflite_api_dispatcher::TfLiteModel> model,
+      std::unique_ptr<Model> model, int op_resolver_id,
       std::unique_ptr<PythonErrorReporter> error_reporter,
-      const std::vector<std::string>& registerers, std::string* error_msg);
+      const std::vector<std::string>& registerers_by_name,
+      const std::vector<std::function<void(uintptr_t)>>& registerers_by_func,
+      std::string* error_msg, bool preserve_all_tensors,
+      bool disable_delegate_clustering, int num_threads,
+      bool default_delegate_latest_features,
+      bool compress_quantization_zero_points,
+      bool disable_delegate_node_fusion = false,
+      bool force_delegate_node_profiling = false);
 
-  InterpreterWrapper(
-      std::unique_ptr<tflite_api_dispatcher::TfLiteModel> model,
-      std::unique_ptr<PythonErrorReporter> error_reporter,
-      std::unique_ptr<tflite::ops::builtin::BuiltinOpResolver> resolver,
-      std::unique_ptr<tflite_api_dispatcher::Interpreter> interpreter);
+  InterpreterWrapper(std::unique_ptr<Model> model,
+                     std::unique_ptr<PythonErrorReporter> error_reporter,
+                     std::unique_ptr<tflite::MutableOpResolver> resolver,
+                     std::unique_ptr<Interpreter> interpreter);
 
   // InterpreterWrapper is not copyable or assignable. We avoid the use of
   // InterpreterWrapper() = delete here for SWIG compatibility.
   InterpreterWrapper();
   InterpreterWrapper(const InterpreterWrapper& rhs);
 
+  // Helper function to resize an input tensor.
+  PyObject* ResizeInputTensorImpl(int i, PyObject* value);
+
   // The public functions which creates `InterpreterWrapper` should ensure all
   // these member variables are initialized successfully. Otherwise it should
   // report the error and return `nullptr`.
-  const std::unique_ptr<tflite_api_dispatcher::TfLiteModel> model_;
+  const std::unique_ptr<Model> model_;
   const std::unique_ptr<PythonErrorReporter> error_reporter_;
-  const std::unique_ptr<tflite::ops::builtin::BuiltinOpResolver> resolver_;
-  const std::unique_ptr<tflite_api_dispatcher::Interpreter> interpreter_;
+  const std::unique_ptr<tflite::MutableOpResolver> resolver_;
+  const std::unique_ptr<Interpreter> interpreter_;
 };
 
 }  // namespace interpreter_wrapper

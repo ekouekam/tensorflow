@@ -16,54 +16,60 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PLATFORM_TYPES_H_
 #define TENSORFLOW_CORE_PLATFORM_TYPES_H_
 
+#include <cstdint>
 #include <string>
 
+#include "absl/base/macros.h"
+#include "xla/tsl/platform/types.h"
+#include "tensorflow/core/platform/bfloat16.h"
 #include "tensorflow/core/platform/platform.h"
 #include "tensorflow/core/platform/tstring.h"
-
-// Include appropriate platform-dependent implementations
-#if defined(PLATFORM_GOOGLE) || defined(GOOGLE_INTEGRAL_TYPES)
-#include "tensorflow/core/platform/google/integral_types.h"
-#elif defined(PLATFORM_POSIX) || defined(PLATFORM_POSIX_ANDROID) ||    \
-    defined(PLATFORM_GOOGLE_ANDROID) || defined(PLATFORM_POSIX_IOS) || \
-    defined(PLATFORM_GOOGLE_IOS) || defined(PLATFORM_WINDOWS)
-#include "tensorflow/core/platform/default/integral_types.h"
-#else
-#error Define the appropriate PLATFORM_<foo> macro for this platform
-#endif
+#include "tsl/platform/bfloat16.h"
+#include "tsl/platform/tstring.h"
 
 namespace tensorflow {
 
 // Alias tensorflow::string to std::string.
-using std::string;
+using string ABSL_DEPRECATE_AND_INLINE() = std::string;
 
-static const uint8 kuint8max = ((uint8)0xFF);
-static const uint16 kuint16max = ((uint16)0xFFFF);
-static const uint32 kuint32max = ((uint32)0xFFFFFFFF);
-static const uint64 kuint64max = ((uint64)0xFFFFFFFFFFFFFFFFull);
-static const int8 kint8min = ((int8)~0x7F);
-static const int8 kint8max = ((int8)0x7F);
-static const int16 kint16min = ((int16)~0x7FFF);
-static const int16 kint16max = ((int16)0x7FFF);
-static const int32 kint32min = ((int32)~0x7FFFFFFF);
-static const int32 kint32max = ((int32)0x7FFFFFFF);
-static const int64 kint64min = ((int64)~0x7FFFFFFFFFFFFFFFll);
-static const int64 kint64max = ((int64)0x7FFFFFFFFFFFFFFFll);
+using tsl::uint2;
+using tsl::uint4;
+using uint8 ABSL_DEPRECATE_AND_INLINE() = uint8_t;
+using uint16 ABSL_DEPRECATE_AND_INLINE() = uint16_t;
+using uint32 ABSL_DEPRECATE_AND_INLINE() = uint32_t;
+using uint64 ABSL_DEPRECATE_AND_INLINE() = uint64_t;
+
+using tsl::int2;
+using tsl::int4;
+using int8 ABSL_DEPRECATE_AND_INLINE() = int8_t;
+using int16 ABSL_DEPRECATE_AND_INLINE() = int16_t;
+using int32 ABSL_DEPRECATE_AND_INLINE() = int32_t;
+using int64 ABSL_DEPRECATE_AND_INLINE() = int64_t;
+
+using tsl::float4_e2m1fn;
+using tsl::float8_e4m3b11fnuz;
+using tsl::float8_e4m3fn;
+using tsl::float8_e4m3fnuz;
+using tsl::float8_e5m2;
+using tsl::float8_e5m2fnuz;
+
+using tsl::kint16max;
+using tsl::kint16min;
+using tsl::kint32max;
+using tsl::kint32min;
+using tsl::kint64max;
+using tsl::kint64min;
+using tsl::kint8max;
+using tsl::kint8min;
+using tsl::kuint16max;
+using tsl::kuint32max;
+using tsl::kuint64max;
+using tsl::kuint8max;
 
 // A typedef for a uint64 used as a short fingerprint.
-typedef uint64 Fprint;
-
+using tsl::bfloat16;
+using tsl::Fprint;
+using tsl::tstring;  // NOLINT: suppress 'using decl 'tstring' is unused'
 }  // namespace tensorflow
-
-// Alias namespace ::stream_executor as ::tensorflow::se.
-namespace stream_executor {}
-namespace tensorflow {
-namespace se = ::stream_executor;
-}  // namespace tensorflow
-
-#if defined(PLATFORM_WINDOWS)
-#include <cstddef>
-typedef std::ptrdiff_t ssize_t;
-#endif
 
 #endif  // TENSORFLOW_CORE_PLATFORM_TYPES_H_

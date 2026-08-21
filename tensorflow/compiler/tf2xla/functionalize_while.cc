@@ -22,13 +22,13 @@ limitations under the License.
 #include <vector>
 
 #include "absl/memory/memory.h"
+#include "absl/strings/match.h"
 #include "absl/types/optional.h"
-#include "tensorflow/compiler/jit/union_find.h"
 #include "tensorflow/compiler/tf2xla/frontend_attributes_util.h"
 #include "tensorflow/compiler/tf2xla/functionalize_cond.h"
-#include "tensorflow/compiler/tf2xla/functionalize_control_flow_util.h"
 #include "tensorflow/compiler/tf2xla/tf2xla_util.h"
-#include "tensorflow/compiler/xla/status_macros.h"
+#include "xla/status_macros.h"
+#include "xla/union_find.h"
 #include "tensorflow/core/common_runtime/function.h"
 #include "tensorflow/core/framework/graph_to_functiondef.h"
 #include "tensorflow/core/framework/node_def_builder.h"
@@ -40,8 +40,6 @@ limitations under the License.
 
 namespace tensorflow {
 namespace {
-
-using xla::StatusOr;
 
 // Copies a subgraph from `graph` to `output` by performing a reverse DFS
 // starting at nodes in vector `stack`.
@@ -58,10 +56,10 @@ using xla::StatusOr;
 // taking from the Switch node was not necessarily the first output, but _Arg
 // nodes only have one output. By adding the Switch node to `squash_src_outputs`
 // we rewrite the src_output of the corresponding edge to be 0.
-Status CopySubgraph(const Graph& graph, const WhileLoopFrame* frame,
-                    std::vector<Node*> stack,
-                    const std::vector<bool>& squash_src_outputs,
-                    std::vector<Node*>* node_map, Graph* output) {
+absl::Status CopySubgraph(const Graph& graph, const WhileLoopFrame* frame,
+                          std::vector<Node*> stack,
+                          const std::vector<bool>& squash_src_outputs,
+                          std::vector<Node*>* node_map, Graph* output) {
   VLOG(3) << "Stack: " << NodesToString(stack);
   std::vector<bool> visited(graph.num_node_ids(), false);
   while (!stack.empty()) {
@@ -81,7 +79,8 @@ Status CopySubgraph(const Graph& graph, const WhileLoopFrame* frame,
               [](const Edge* a, const Edge* b) {
                 int a_src_output = a->src_output(),
                     b_src_output = b->src_output();
-                StringPiece a_name(a->src()->name()), b_name(b->src()->name());
+                absl::string_view a_name(a->src()->name()),
+                    b_name(b->src()->name());
                 return std::tie(a_src_output, a_name) <
                        std::tie(b_src_output, b_name);
               });
@@ -89,9 +88,9 @@ Status CopySubgraph(const Graph& graph, const WhileLoopFrame* frame,
       Node* src = e->src();
       if (frame != nullptr && frame->nodes.find(src) == frame->nodes.end()) {
         // We traversed out of the loop frame, without encountering a cut node.
-        return errors::Internal("Graph traversal of loop frame ", frame->name,
-                                " escaped frame at ", src->name(),
-                                " without encountering an argument node.");
+        return absl::InternalError(absl::StrCat(
+            "Graph traversal of loop frame ", frame->name, " escaped frame at ",
+            src->name(), " without encountering an argument node."));
       }
       if ((*node_map)[src->id()] == nullptr) {
         (*node_map)[src->id()] = output->CopyNode(src);
@@ -105,24 +104,24 @@ Status CopySubgraph(const Graph& graph, const WhileLoopFrame* frame,
       output->AddEdge(src_copy, src_output, dst_copy, e->dst_input());
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-StatusOr<Node*> BuildArgNode(Graph* graph, DataType type, int index) {
+absl::StatusOr<Node*> BuildArgNode(Graph* graph, DataType type, int index) {
   const char* const kArgOp = "_Arg";
   NodeDef arg_def;
   NodeDefBuilder builder(absl::StrCat(kArgOp, index), kArgOp);
   builder.Attr("T", type);
   builder.Attr("index", index);
   TF_RETURN_IF_ERROR(builder.Finalize(&arg_def));
-  return AddNodeDefToGraph(arg_def, graph);
+  return graph->AddNode(arg_def);
 }
 
 // Builds a graph for the loop condition.
-Status BuildLoopCondition(const Graph& graph, WhileLoopFrame* frame,
-                          std::unique_ptr<Graph>* cond_output) {
+absl::Status BuildLoopCondition(const Graph& graph, WhileLoopFrame* frame,
+                                std::unique_ptr<Graph>* cond_output) {
   VLOG(2) << "Building loop condition for " << frame->name;
-  *cond_output = absl::make_unique<Graph>(graph.op_registry());
+  *cond_output = std::make_unique<Graph>(graph.op_registry());
   Graph* output = cond_output->get();
 
   // Map from nodes in the original graph to the condition graph.
@@ -130,7 +129,7 @@ Status BuildLoopCondition(const Graph& graph, WhileLoopFrame* frame,
   std::vector<bool> squash_src_outputs(graph.num_node_ids(), false);
 
   // Build one _Arg node for each Enter node.
-  for (int i = 0; i < frame->args.size(); ++i) {
+  for (int i = 0, end = frame->args.size(); i < end; ++i) {
     const WhileLoopArg& arg = frame->args[i];
 
     TF_ASSIGN_OR_RETURN(Node * arg_node,
@@ -155,14 +154,14 @@ Status BuildLoopCondition(const Graph& graph, WhileLoopFrame* frame,
 }
 
 // Builds a graph for the loop body.
-Status BuildLoopBody(const Graph& graph, WhileLoopFrame* frame,
-                     DataTypeVector* arg_types,
-                     std::unique_ptr<Graph>* body_output) {
+absl::Status BuildLoopBody(const Graph& graph, WhileLoopFrame* frame,
+                           DataTypeVector* arg_types,
+                           std::unique_ptr<Graph>* body_output) {
   VLOG(2) << "Building loop body for " << frame->name;
-  *body_output = absl::make_unique<Graph>(graph.op_registry());
+  *body_output = std::make_unique<Graph>(graph.op_registry());
   Graph* output = body_output->get();
 
-  // Map from nodes in the original graph to the condition graph.
+  // Map from nodes in the original graph to the body graph.
   std::vector<Node*> node_map(graph.num_node_ids(), nullptr);
   std::vector<bool> squash_src_outputs(graph.num_node_ids(), false);
 
@@ -170,7 +169,7 @@ Status BuildLoopBody(const Graph& graph, WhileLoopFrame* frame,
   std::vector<Node*> next_iterations;
   next_iterations.reserve(frame->args.size());
   arg_types->reserve(frame->args.size());
-  for (int i = 0; i < frame->args.size(); ++i) {
+  for (int i = 0, end = frame->args.size(); i < end; ++i) {
     const WhileLoopArg& arg = frame->args[i];
 
     DataType dtype = arg.enter->input_type(0);
@@ -187,9 +186,9 @@ Status BuildLoopBody(const Graph& graph, WhileLoopFrame* frame,
       if (dtype == DT_RESOURCE) {
         // DT_RESOURCE arguments should always be loop-invariant in the graphs
         // generated from TF.
-        return errors::Unimplemented("Loop-varying DT_RESOURCE Enter node ",
-                                     arg.enter->name(), " is currently not",
-                                     " supported.");
+        return absl::UnimplementedError(absl::StrCat(
+            "Loop-varying DT_RESOURCE Enter node ", arg.enter->name(),
+            " is currently not", " supported."));
       }
       node_map[arg.switch_node->id()] = arg_node;
       // The Switch node has two outputs, but _Arg only has one. This tells
@@ -208,11 +207,18 @@ Status BuildLoopBody(const Graph& graph, WhileLoopFrame* frame,
   TF_RETURN_IF_ERROR(CopySubgraph(graph, frame, std::move(next_iterations),
                                   squash_src_outputs, &node_map, output));
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
-                         FunctionLibraryDefinition* library) {
+absl::Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
+                               FunctionLibraryDefinition* library,
+                               const NodeFilter& node_filter) {
+  if (node_filter && !frame->should_be_functionalized) {
+    VLOG(2) << "Skipping functionalization for frame " << frame->name
+            << " because it has control flow nodes that are filtered out by "
+               "the specified node filter.";
+    return absl::OkStatus();
+  }
   VLOG(2) << "Frame " << frame->name << " before: "
           << DumpGraphToFile("functionalize_before", *graph, library);
 
@@ -222,13 +228,14 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   // maintain the invariant of a unique Enter node per argument of the final
   // loop.
   std::vector<WhileLoopArg> args;
+  args.reserve(frame->args.size());
   for (const WhileLoopArg& arg : frame->args) {
     if (arg.is_loop_invariant) {
       args.push_back(arg);
     } else {
       std::vector<const Edge*> edges(arg.enter->out_edges().begin(),
                                      arg.enter->out_edges().end());
-      for (int i = 0; i < edges.size(); ++i) {
+      for (int i = 0, end = edges.size(); i < end; ++i) {
         if (edges[i]->IsControlEdge() && edges[i]->dst()->IsSink()) {
           continue;
         }
@@ -261,8 +268,8 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
             });
 
   if (frame->loop_cond == nullptr) {
-    return errors::InvalidArgument("Loop ", frame->name,
-                                   " has no LoopCond node");
+    return absl::InvalidArgumentError(
+        absl::StrCat("Loop ", frame->name, " has no LoopCond node"));
   }
 
   // Find the set of Switch nodes that are successors of the LoopCond.
@@ -294,43 +301,43 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
           continue;
         }
         if (enter_merge != nullptr) {
-          return errors::Internal("Enter node for loop-varying argument ",
-                                  FormatNodeForError(*arg.enter),
-                                  " has multiple successors: ",
-                                  FormatNodeForError(*enter_merge->dst()),
-                                  " and ", FormatNodeForError(*e->dst()));
+          return absl::InternalError(absl::StrCat(
+              "Enter node for loop-varying argument ",
+              FormatNodeForError(*arg.enter), " has multiple successors: ",
+              FormatNodeForError(*enter_merge->dst()), " and ",
+              FormatNodeForError(*e->dst())));
         }
         enter_merge = e;
       }
       if (enter_merge == nullptr) {
-        return errors::Internal("Enter node for loop-varying argument ",
-                                FormatNodeForError(*arg.enter),
-                                " has zero successors");
+        return absl::InternalError(absl::StrCat(
+            "Enter node for loop-varying argument ",
+            FormatNodeForError(*arg.enter), " has zero successors"));
       }
       arg.merge = enter_merge->dst();
       if (!IsMerge(arg.merge)) {
-        return errors::InvalidArgument(
+        return absl::InvalidArgumentError(absl::StrCat(
             "Successor of Enter node for loop-varying argument ",
             FormatNodeForError(*arg.merge),
-            " is not a Merge node; got: ", arg.merge->type_string());
+            " is not a Merge node; got: ", arg.merge->type_string()));
       }
 
       // Find the NextIteration from the merge. There should be two inputs to
       // the Merge and the NextIteration should be the other input.
       if (arg.merge->input_types().size() != 2) {
-        return errors::InvalidArgument(
+        return absl::InvalidArgumentError(absl::StrCat(
             "Unexpected number of inputs to Merge node for loop-varying "
             "argument ",
             FormatNodeForError(*arg.merge), "; expected 2, got ",
-            arg.merge->input_types().size());
+            arg.merge->input_types().size()));
       }
       TF_RETURN_IF_ERROR(arg.merge->input_node(1 - enter_merge->dst_input(),
                                                &arg.next_iteration));
       if (!IsNextIteration(arg.next_iteration)) {
-        return errors::InvalidArgument(
+        return absl::InvalidArgumentError(absl::StrCat(
             "Expected NextIteration node as input to Merge node; got node ",
             FormatNodeForError(*arg.next_iteration), " with kind ",
-            arg.next_iteration->type_string());
+            arg.next_iteration->type_string()));
       }
 
       // Find the Switch successor of the Merge. There should be exactly one
@@ -339,20 +346,17 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
         if (edge->dst_input() == 0 && IsSwitch(edge->dst()) &&
             switches.find(edge->dst()) != switches.end()) {
           if (arg.switch_node != nullptr) {
-            return errors::InvalidArgument("Duplicate Switch successors to ",
-                                           FormatNodeForError(*arg.merge));
+            return absl::InvalidArgumentError(
+                absl::StrCat("Duplicate Switch successors to ",
+                             FormatNodeForError(*arg.merge)));
           }
           arg.switch_node = edge->dst();
         }
       }
       if (arg.switch_node == nullptr) {
-        return errors::InvalidArgument("Missing Switch successor to ",
-                                       FormatNodeForError(*arg.merge));
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Missing Switch successor to ", FormatNodeForError(*arg.merge)));
       }
-
-      // Update the device on the Identity outputs of the switch to match their
-      // target. These Identity outputs do not
-
       // Loop over the switch node's output to:
       // - Find the Exit successor.
       // - Set the sharding on all Identity outputs of the switch. These
@@ -375,17 +379,18 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
         possible_exit.pop_front();
         if (IsExit(edge->dst())) {
           if (arg.exit != nullptr) {
-            return errors::InvalidArgument(
-                "Duplicate Exit successors to ",
-                FormatNodeForError(*arg.switch_node));
+            return absl::InvalidArgumentError(
+                absl::StrCat("Duplicate Exit successors to ",
+                             FormatNodeForError(*arg.switch_node)));
           }
           arg.exit = edge->dst();
         } else {
           if (!IsIdentity(edge->dst())) {
-            return errors::Unimplemented("General graph between switch (",
-                                         FormatNodeForError(*arg.switch_node),
-                                         ") and exit node of frame ",
-                                         frame->name, " not supported yet.");
+            return absl::UnimplementedError(
+                absl::StrCat("General graph between switch (",
+                             FormatNodeForError(*arg.switch_node),
+                             ") and exit node of frame ", frame->name,
+                             " not supported yet."));
           }
           for (const Edge* out : edge->dst()->out_edges()) {
             possible_exit.push_back(out);
@@ -402,12 +407,12 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   std::unique_ptr<Graph> cond_graph;
   TF_RETURN_IF_ERROR(BuildLoopCondition(*graph, frame, &cond_graph));
   FixupSourceAndSinkEdges(cond_graph.get());
-  TF_RETURN_IF_ERROR(FunctionalizeCond(cond_graph.get(), library));
+  TF_RETURN_IF_ERROR(FunctionalizeCond(cond_graph.get(), library, node_filter));
   DataTypeVector arg_types;
   std::unique_ptr<Graph> body_graph;
   TF_RETURN_IF_ERROR(BuildLoopBody(*graph, frame, &arg_types, &body_graph));
   FixupSourceAndSinkEdges(body_graph.get());
-  TF_RETURN_IF_ERROR(FunctionalizeCond(body_graph.get(), library));
+  TF_RETURN_IF_ERROR(FunctionalizeCond(body_graph.get(), library, node_filter));
 
   VLOG(2) << "Frame " << frame->name << " condition: "
           << DumpGraphToFile("loop_condition", *cond_graph, library)
@@ -433,20 +438,15 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   builder.Attr("T", arg_types);
   builder.Attr("cond", cond_name);
   builder.Attr("body", body_name);
-  string outside_compilation;
-  string frontend_attributes;
-  if (GetNodeAttr(frame->loop_cond->def(), kXlaFrontendAttributesAttrName,
-                  &frontend_attributes)
-          .ok()) {
-    builder.Attr(kXlaFrontendAttributesAttrName, frontend_attributes);
-  }
-  if (GetNodeAttr(frame->loop_cond->def(), kXlaOutsideCompilationAttrName,
-                  &outside_compilation)
-          .ok()) {
-    builder.Attr(kXlaOutsideCompilationAttrName, outside_compilation);
+  // Add some internal attributes which need to be propagated.
+  for (absl::string_view attr_name : kAttrsToPropagate) {
+    std::string attr_val;
+    if (GetNodeAttr(frame->loop_cond->def(), attr_name, &attr_val).ok()) {
+      builder.Attr(attr_name, attr_val);
+    }
   }
   std::vector<NodeDefBuilder::NodeOut> inputs;
-  for (int i = 0; i < frame->args.size(); ++i) {
+  for (int i = 0, end = frame->args.size(); i < end; ++i) {
     const WhileLoopArg& arg = frame->args[i];
     const Edge* in_edge;
     TF_RETURN_IF_ERROR(arg.enter->input_edge(0, &in_edge));
@@ -459,10 +459,10 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   }
   builder.Input(inputs);
   TF_RETURN_IF_ERROR(builder.Finalize(&while_def));
-  TF_ASSIGN_OR_RETURN(Node * while_node, AddNodeDefToGraph(while_def, graph));
+  TF_ASSIGN_OR_RETURN(Node * while_node, graph->AddNode(while_def));
 
   // Copies edges to the Enter nodes and from the Exit nodes onto the While.
-  for (int i = 0; i < frame->args.size(); ++i) {
+  for (int i = 0, end = frame->args.size(); i < end; ++i) {
     const WhileLoopArg& arg = frame->args[i];
     const Edge* in_edge;
     TF_RETURN_IF_ERROR(arg.enter->input_edge(0, &in_edge));
@@ -495,6 +495,7 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   // Remove the old nodes from the graph, and add the while node to the parent
   // frame.
   for (Node* node : frame->nodes) {
+    VLOG(2) << "Removing obsolete node " << node->name();
     graph->RemoveNode(node);
   }
   frame->nodes.clear();
@@ -503,27 +504,29 @@ Status FunctionalizeLoop(Graph* graph, WhileLoopFrame* frame,
   VLOG(2) << "Frame " << frame->name << " after: "
           << DumpGraphToFile("functionalize_after", *graph, library);
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 }  // namespace
 
-Status FunctionalizeWhileLoop(Graph* graph,
-                              FunctionLibraryDefinition* library) {
+absl::Status FunctionalizeWhileLoop(Graph* graph,
+                                    FunctionLibraryDefinition* library,
+                                    const NodeFilter& node_filter) {
   // Note: BuildControlFlowInfo() requires that the graph's source node is
   // connected to all source nodes in the graph. Many graphs violate this
   // invariant.
   std::vector<ControlFlowInfo> cf_info;
-  std::vector<string> unreachable_nodes;
+  std::vector<std::string> unreachable_nodes;
   TF_RETURN_IF_ERROR(BuildControlFlowInfo(graph, &cf_info, &unreachable_nodes));
   if (!unreachable_nodes.empty()) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(absl::StrCat(
         "The following nodes are unreachable from the source in the graph: ",
-        errors::FormatNodeNamesForError(unreachable_nodes));
+        errors::FormatNodeNamesForError(unreachable_nodes)));
   }
 
   // Builds Frames, indexed by name.
-  std::unordered_map<string, WhileLoopFrame> frames;
-  TF_RETURN_IF_ERROR(ExtractWhileLoopFrames(cf_info, graph, &frames));
+  std::unordered_map<std::string, WhileLoopFrame> frames;
+  TF_RETURN_IF_ERROR(
+      ExtractWhileLoopFrames(cf_info, graph, &frames, node_filter));
 
   // Adds frames with no children (i.e., the innermost frames) to a worklist.
   std::deque<WhileLoopFrame*> worklist;
@@ -533,7 +536,9 @@ Status FunctionalizeWhileLoop(Graph* graph,
     }
   }
 
-  // Eliminate loops from innermost to outermost.
+  // Eliminate loops from innermost to outermost. Note that the precondition for
+  // `node_filter` in `FunctionalizeControlFlow` makes sure that this approach
+  // works.
   while (!worklist.empty()) {
     WhileLoopFrame* frame = worklist.front();
     worklist.pop_front();
@@ -542,7 +547,7 @@ Status FunctionalizeWhileLoop(Graph* graph,
       continue;
     }
 
-    TF_RETURN_IF_ERROR(FunctionalizeLoop(graph, frame, library));
+    TF_RETURN_IF_ERROR(FunctionalizeLoop(graph, frame, library, node_filter));
 
     // If the parent has no remaining children, add it to the worklist.
     --frame->parent->num_children;
@@ -551,18 +556,20 @@ Status FunctionalizeWhileLoop(Graph* graph,
     }
   }
 
-  // There should be no cycle at this point, since while loops have been removed
-  // from graph.
-  // Check that the newly added While nodes don't feed into themselves.
-  for (const Node* node : graph->op_nodes()) {
-    if (node->def().op() == "While") {
-      TF_RETURN_WITH_CONTEXT_IF_ERROR(
-          CheckNodeNotInCycle(node, graph->num_node_ids()),
-          "Functionalizing loop failed.");
+  if (!node_filter) {
+    // There should be no cycle at this point, since while loops have been
+    // removed from graph. Check that the newly added While nodes don't feed
+    // into themselves.
+    for (const Node* node : graph->op_nodes()) {
+      if (node->def().op() == "While") {
+        TF_RETURN_WITH_CONTEXT_IF_ERROR(
+            CheckNodeNotInCycle(node, graph->num_node_ids()),
+            "Functionalizing loop failed.");
+      }
     }
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace tensorflow

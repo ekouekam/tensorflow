@@ -15,16 +15,22 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/gl/kernels/mul.h"
 
-#include <algorithm>
-#include <cstdint>
-#include <cstring>
+#include <any>
+#include <memory>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
+#include "tensorflow/lite/delegates/gpu/common/convert.h"
+#include "tensorflow/lite/delegates/gpu/common/data_type.h"
+#include "tensorflow/lite/delegates/gpu/common/operations.h"
+#include "tensorflow/lite/delegates/gpu/common/shape.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
+#include "tensorflow/lite/delegates/gpu/common/tensor.h"
 #include "tensorflow/lite/delegates/gpu/common/types.h"
+#include "tensorflow/lite/delegates/gpu/common/util.h"
 
 namespace tflite {
 namespace gpu {
@@ -32,43 +38,48 @@ namespace gl {
 
 namespace {
 
-bool IsApplyMaskSupported(const NodeShader::GenerationContext& ctx) {
-  const auto inputs = ctx.graph->FindInputs(ctx.node->id);
-  if (inputs.size() != 2) return false;
-  const auto& shape0 = inputs[0]->tensor.shape;
-  const auto& shape1 = inputs[1]->tensor.shape;
-
-  // [H, W, C] x [H, W, 0][0]
-  if (shape0.h == shape1.h && shape0.w == shape1.w && shape1.c == 1) {
-    return true;
+// Returns the coordinate to iterate over the second runtime tensor.
+absl::Status GetCoordinate(const NodeShader::GenerationContext& ctx, int dim,
+                           const std::string& default_coord,
+                           std::string* coord) {
+  std::string result;
+  if (ctx.input_shapes[1][dim] == 1 && ctx.input_shapes[0][dim] != 1) {
+    result = "0";
+  } else if (ctx.input_shapes[0][dim] == ctx.input_shapes[1][dim]) {
+    result = default_coord;
+  } else {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Second runtime tensor dimension ", dim,
+                     " must either match "
+                     "first tensor's dimensions or be 1."));
   }
-
-  // [H, W, C] x [H, W, C]
-  if (shape0 == shape1) {
-    return true;
-  }
-
-  // [H, W, C] x [0, 0, C]
-  return shape1.h == 1 && shape1.w == 1 && shape0.c == shape1.c;
+  *coord = result;
+  return absl::OkStatus();
 }
 
-Status GenerateApplyMaskCode(const NodeShader::GenerationContext& ctx,
-                             GeneratedCode* generated_code) {
-  const auto inputs = ctx.graph->FindInputs(ctx.node->id);
-  const auto& shape0 = inputs[0]->tensor.shape;
-  const auto& shape1 = inputs[1]->tensor.shape;
+absl::Status GenerateMultiplyRuntimeTensorCode(
+    const NodeShader::GenerationContext& ctx, GeneratedCode* generated_code) {
+  std::string x_coord, y_coord, z_coord;
+  RETURN_IF_ERROR(
+      GetCoordinate(ctx, /*dim=*/2, /*default_coord=*/"gid.x", &x_coord));
+  RETURN_IF_ERROR(
+      GetCoordinate(ctx, /*dim=*/1, /*default_coord=*/"gid.y", &y_coord));
+  RETURN_IF_ERROR(
+      GetCoordinate(ctx, /*dim=*/3, /*default_coord=*/"gid.z", &z_coord));
 
-  std::string source = "value_0 = $input_data_0[gid.x, gid.y, gid.z]$ * ";
-  if (shape1.c == 1) {
-    // [H, W, C] x [H, W, 0][0]
-    absl::StrAppend(&source, "$input_data_1[gid.x, gid.y, 0]$.x;");
-  } else if (shape0.h == shape1.h && shape0.w == shape1.w) {
-    // [H, W, C] x [H, W, C]
-    absl::StrAppend(&source, "$input_data_1[gid.x, gid.y, gid.z]$;");
-  } else {
-    // [H, W, C] x [0, 0, C]
-    absl::StrAppend(&source, "$input_data_1[0, 0, gid.z]$;");
+  std::string source =
+      absl::StrCat("vec4 input1_value = $input_data_1[", x_coord, ", ", y_coord,
+                   ", ", z_coord, "]$;");
+  // Single channel mask support. Without this duplication, the rest of channels
+  // will be zeros, which will make the mul operation produce incorrect result.
+  if (ctx.input_shapes[1][3] == 1 && ctx.input_shapes[0][3] != 1) {
+    absl::StrAppend(
+        &source,
+        "\ninput1_value = vec4(input1_value.x, input1_value.x, input1_value.x, "
+        "input1_value.x);\n");
   }
+  absl::StrAppend(
+      &source, "value_0 = $input_data_0[gid.x, gid.y, gid.z]$ * input1_value;");
 
   *generated_code = {
       /*parameters=*/{},
@@ -80,19 +91,16 @@ Status GenerateApplyMaskCode(const NodeShader::GenerationContext& ctx,
       /*input=*/IOStructure::ONLY_DEFINITIONS,
       /*output=*/IOStructure::AUTO,
   };
-  return OkStatus();
+  return absl::OkStatus();
 }
 
-Status GenerateMultiplyScalarCode(const NodeShader::GenerationContext& ctx,
-                                  GeneratedCode* generated_code) {
-  auto attr =
-      absl::any_cast<MultiplyAttributes>(ctx.node->operation.attributes);
-  auto muls = absl::get_if<Tensor<Linear, DataType::FLOAT32>>(&attr.param);
-  auto scalar = absl::get_if<float>(&attr.param);
+absl::Status GenerateMultiplyConstantTensorCode(
+    const NodeShader::GenerationContext& ctx, GeneratedCode* generated_code) {
+  const auto& attr = std::any_cast<const ElementwiseAttributes&>(ctx.op_attr);
 
-  if (scalar) {
+  if (std::holds_alternative<float>(attr.param)) {
     *generated_code = {
-        /*parameters=*/{{"scalar", *scalar}},
+        /*parameters=*/{{"scalar", std::get<float>(attr.param)}},
         /*objects=*/{},
         /*shared_variables=*/{},
         /*workload=*/uint3(),
@@ -101,36 +109,94 @@ Status GenerateMultiplyScalarCode(const NodeShader::GenerationContext& ctx,
         /*input=*/IOStructure::AUTO,
         /*output=*/IOStructure::AUTO,
     };
-  } else {
-    if (!muls) {
-      return InvalidArgumentError("Empty parameters for Multiplication.");
-    }
-    auto shape = ctx.graph->FindInputs(ctx.node->id)[0]->tensor.shape;
+    return absl::OkStatus();
+  }
+
+  if (std::holds_alternative<Tensor<Linear, DataType::FLOAT32>>(attr.param)) {
     *generated_code = {
         /*parameters=*/{},
-        /*objects=*/{{"mul_buffer", MakeReadonlyObject(muls->data)}},
+        /*objects=*/
+        {{"mul_buffer",
+          MakeReadonlyObject(
+              std::get<Tensor<Linear, DataType::FLOAT32>>(attr.param).data)}},
         /*shared_variables=*/{},
         // Declare workload explicitly because shader depends on gid.z.
         /*workload=*/
-        uint3(shape.w, shape.h, IntegralDivideRoundUp(shape.c, 4)),
+        uint3(static_cast<int>(ctx.input_shapes[0][2]),
+              static_cast<int>(ctx.input_shapes[0][1]),
+              DivideRoundUp(static_cast<int>(ctx.input_shapes[0][3]), 4)),
         /*workgroup=*/uint3(),
         /*source_code=*/"value_0 *= $mul_buffer[gid.z]$;",
         /*input=*/IOStructure::AUTO,
         /*output=*/IOStructure::AUTO,
     };
+    return absl::OkStatus();
   }
 
-  return OkStatus();
+  if (std::holds_alternative<Tensor<HWC, DataType::FLOAT32>>(attr.param)) {
+    std::string source;
+    if (ctx.input_shapes[0][1] == 1 && ctx.input_shapes[0][2] == 1 &&
+        ctx.input_shapes[0][3] == 1) {
+      source = R"(
+        value_0 = $input_data_0[0, 0, 0]$;
+        value_0 = vec4(value_0.x, value_0.x, value_0.x, value_0.x);
+      )";
+    }
+
+    auto param_shape =
+        std::get<Tensor<HWC, DataType::FLOAT32>>(attr.param).shape;
+
+    if (param_shape.c == 1) {
+      if (param_shape.h == 1 && param_shape.w == 1) {
+        absl::StrAppend(&source, "vec4 const_val = $hwc_buffer[0, 0, 0]$;");
+      } else {
+        absl::StrAppend(&source,
+                        "vec4 const_val = $hwc_buffer[gid.x, gid.y, 0]$;");
+      }
+      absl::StrAppend(&source,
+                      "const_val = vec4(const_val.x, const_val.x, const_val.x, "
+                      "const_val.x);");
+    } else {
+      source += "vec4 const_val = $hwc_buffer[gid.x, gid.y, gid.z]$;";
+    }
+
+    absl::StrAppend(&source, "value_0 *= const_val;");
+
+    *generated_code = {
+        /*parameters=*/{},
+        /*objects=*/
+        {{"hwc_buffer",
+          MakeReadonlyObject(
+              uint3(param_shape.w, param_shape.h,
+                    DivideRoundUp(param_shape.c, 4)),
+              ConvertToPHWC4(
+                  std::get<Tensor<HWC, DataType::FLOAT32>>(attr.param)))}},
+        /*shared_variables=*/{},
+        // Declare workload explicitly because shader depends on gid.z.
+        /*workload=*/
+        uint3(static_cast<int>(ctx.input_shapes[0][2]),
+              static_cast<int>(ctx.input_shapes[0][1]),
+              DivideRoundUp(static_cast<int>(ctx.input_shapes[0][3]), 4)),
+        /*workgroup=*/uint3(),
+        /*source_code=*/
+        std::move(source),
+        /*input=*/IOStructure::AUTO,
+        /*output=*/IOStructure::AUTO,
+    };
+    return absl::OkStatus();
+  }
+
+  return absl::InvalidArgumentError("Unsupported Multiplication case.");
 }
 
 class Multiply : public NodeShader {
  public:
-  Status GenerateCode(const GenerationContext& ctx,
-                      GeneratedCode* generated_code) const final {
-    if (IsApplyMaskSupported(ctx)) {
-      return GenerateApplyMaskCode(ctx, generated_code);
+  absl::Status GenerateCode(const GenerationContext& ctx,
+                            GeneratedCode* generated_code) const final {
+    if (ctx.input_shapes.size() == 2) {
+      return GenerateMultiplyRuntimeTensorCode(ctx, generated_code);
     } else {
-      return GenerateMultiplyScalarCode(ctx, generated_code);
+      return GenerateMultiplyConstantTensorCode(ctx, generated_code);
     }
   }
 };
@@ -138,7 +204,7 @@ class Multiply : public NodeShader {
 }  // namespace
 
 std::unique_ptr<NodeShader> NewMultiplyNodeShader() {
-  return absl::make_unique<Multiply>();
+  return std::make_unique<Multiply>();
 }
 
 }  // namespace gl

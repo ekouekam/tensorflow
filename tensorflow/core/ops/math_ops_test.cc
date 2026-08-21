@@ -120,7 +120,7 @@ TEST(MathOpsTest, BroadcastBinaryOps_ShapeFn) {
     INFER_OK(op, "[1];[?]", "[d1_0]");
     INFER_OK(op, "[?];[2]", incompatible_shape_error ? "[d1_0]" : "?");
     INFER_OK(op, "[2];[?]", incompatible_shape_error ? "[d0_0]" : "?");
-    INFER_OK(op, "[?];[?]", incompatible_shape_error ? "[?]" : "?");
+    INFER_OK(op, "[?];[?]", "[?]");
     INFER_OK(op, "[];[?]", "[d1_0]");
     INFER_OK(op, "[?];[]", "[d0_0]");
 
@@ -160,18 +160,18 @@ TEST(MathOpsTest, BroadcastBinaryOps_ShapeFn) {
     }
   };
 
-  for (string op_name : {"Add",        "Complex",
-                         "Div",        "Equal",
-                         "Greater",    "GreaterEqual",
-                         "Igamma",     "Igammac",
-                         "Zeta",       "Polygamma",
-                         "Less",       "LessEqual",
-                         "LogicalAnd", "LogicalOr",
-                         "Maximum",    "Minimum",
-                         "Mod",        "Mul",
-                         "NotEqual",   "Pow",
-                         "Sub",        "SquaredDifference",
-                         "DivNoNan"}) {
+  for (std::string op_name : {"Add",        "Complex",
+                              "Div",        "Equal",
+                              "Greater",    "GreaterEqual",
+                              "Igamma",     "Igammac",
+                              "Zeta",       "Polygamma",
+                              "Less",       "LessEqual",
+                              "LogicalAnd", "LogicalOr",
+                              "Maximum",    "Minimum",
+                              "Mod",        "Mul",
+                              "NotEqual",   "Pow",
+                              "Sub",        "SquaredDifference",
+                              "DivNoNan"}) {
     ShapeInferenceTestOp op(op_name);
     AddNodeAttr("incompatible_shape_error", true, &op.node_def);
     test_shapes(op, true);
@@ -226,18 +226,18 @@ TEST(MathOpsTest, Select_ShapeFn) {
   typedef std::vector<std::pair<PartialTensorShape, DataType>> ShapeDtypeV;
   std::vector<std::unique_ptr<ShapeDtypeV>> handle_data;
   std::unique_ptr<shape_inference::InferenceContext> c;
-  auto run_inference_for_handles = [&]() -> Status {
+  auto run_inference_for_handles = [&]() -> absl::Status {
     CHECK(op_reg_data->shape_inference_fn != nullptr);
     c.reset(new shape_inference::InferenceContext(
         TF_GRAPH_DEF_VERSION, op.node_def, op_reg_data->op_def,
         {PartialTensorShape(), PartialTensorShape(), PartialTensorShape()}, {},
         {}, handle_data));
     TF_CHECK_OK(c->construction_status());
-    Status s = c->Run(op_reg_data->shape_inference_fn);
+    absl::Status s = c->Run(op_reg_data->shape_inference_fn);
     LOG(INFO) << "Inference got " << s;
     return s;
   };
-  auto shape_proto = [](std::initializer_list<int64> dim_sizes) {
+  auto shape_proto = [](std::initializer_list<int64_t> dim_sizes) {
     TensorShapeProto p;
     for (auto i : dim_sizes) p.add_dim()->set_size(i);
     return p;
@@ -264,19 +264,19 @@ TEST(MathOpsTest, Select_ShapeFn) {
 
   // Expect an error when the shapes can't be merged.
   handle_data[2]->at(0).first = shape_proto({2, 2});
-  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().error_message(),
+  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().message(),
                                 "must be equal, but are 1 and 2"));
   handle_data[2]->at(0).first = i1;  // restore to valid
 
   // Expect an error when the types can't be merged.
   handle_data[2]->at(1).second = DT_INT64;
-  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().error_message(),
+  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().message(),
                                 "pointing to different dtypes"));
   handle_data[2]->at(1).second = DT_INT32;  // restore to valid
 
   // Expect an error when different numbers of tensors are merged.
   handle_data[2]->push_back({i1, DT_FLOAT});
-  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().error_message(),
+  EXPECT_TRUE(absl::StrContains(run_inference_for_handles().message(),
                                 "pointing to different numbers of tensors"));
   handle_data[2]->pop_back();  // restore to valid.
 }
@@ -603,5 +603,23 @@ TEST(MathOpsTest, SobolSample) {
   INFER_ERROR("must be rank 0", op, "?;?;[1]");
 
   INFER_OK(op, "[];[];[]", "[?,?]");
+}
+
+TEST(MathOpsTest, EqualOp) {
+  ShapeInferenceTestOp op("Equal");
+  AddNodeAttr("incompatible_shape_error", true, &op.node_def);
+
+  INFER_OK(op, "?;?", "?");
+  INFER_OK(op, "[1,2];?", "?");
+  INFER_OK(op, "?;[1,2]", "?");
+
+  INFER_OK(op, "[1,2,3];[1]", "[d0_0,d0_1,d0_2]");
+  INFER_OK(op, "[?,2,1];[1,3]", "[d0_0,d0_1,d1_1]");
+  INFER_OK(op, "[1,?,3];[3,1]", "[d0_0,d1_0,d0_2]");
+  INFER_OK(op, "[1,2,3];[2,1,3]", "[d1_0,d0_1,d0_2]");
+
+  // Note: Test case for GitHub issue 40471
+  INFER_OK(op, "[?,10,1];[?,1,4]", "[?,d0_1,d1_2]");
+  INFER_OK(op, "[10,?,1];[1,?,4]", "[d0_0,?,d1_2]");
 }
 }  // end namespace tensorflow

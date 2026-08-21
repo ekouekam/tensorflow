@@ -19,9 +19,14 @@ limitations under the License.
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
 #include "absl/base/casts.h"
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "Eigen/Core"  // from @eigen_archive
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/stream_executor.h"
@@ -106,7 +111,12 @@ https://github.com/tensorflow/tensorflow/blob/master/tensorflow/core/util/gpu_ke
 
 namespace tensorflow {
 
-inline int DivUp(int a, int b) { return (a + b - 1) / b; }
+using Eigen::numext::div_ceil;
+
+[[deprecated("Use Eigen::numext::div_ceil instead.")]]
+inline int DivUp(int a, int b) {
+  return div_ceil(a, b);
+}
 
 struct GpuLaunchConfig {
   // Logical number of thread that works on the elements. If each logical
@@ -120,13 +130,20 @@ struct GpuLaunchConfig {
 };
 CREATE_CUDA_TYPE_ALIAS(GpuLaunchConfig, CudaLaunchConfig);
 
+// GPU launch configuration for 64-bit work element counts.
+struct GpuLaunchConfig64 {
+  int64_t virtual_thread_count = -1;
+  int thread_per_block = -1;
+  int block_count = -1;
+};
+
 // Calculate the GPU launch config we should use for a kernel launch.
 // This is assuming the kernel is quite simple and will largely be
 // memory-limited.
-// REQUIRES: work_element_count > 0.
+// REQUIRES: work_element_count >= 0.
 inline GpuLaunchConfig GetGpuLaunchConfig(int work_element_count,
                                           const Eigen::GpuDevice& d) {
-  CHECK_GT(work_element_count, 0);
+  CHECK_GE(work_element_count, 0);
   GpuLaunchConfig config;
   const int virtual_thread_count = work_element_count;
   const int physical_thread_count = std::min(
@@ -134,7 +151,7 @@ inline GpuLaunchConfig GetGpuLaunchConfig(int work_element_count,
       virtual_thread_count);
   const int thread_per_block = std::min(1024, d.maxGpuThreadsPerBlock());
   const int block_count =
-      std::min(DivUp(physical_thread_count, thread_per_block),
+      std::min(div_ceil(physical_thread_count, thread_per_block),
                d.getNumGpuMultiProcessors());
 
   config.virtual_thread_count = virtual_thread_count;
@@ -149,15 +166,47 @@ inline CudaLaunchConfig GetCudaLaunchConfig(int work_element_count,
 }
 #endif
 
+// Calculate the GPU launch config for 64-bit work element counts.
+inline absl::StatusOr<GpuLaunchConfig64> GetGpuLaunchConfig64(
+    int64_t work_element_count, const Eigen::GpuDevice& d) {
+  if (work_element_count < 0) {
+    return absl::InvalidArgumentError("work_element_count must be >= 0");
+  }
+
+  const int64_t virtual_thread_count = work_element_count;
+  const int64_t physical_thread_count =
+      std::min(static_cast<int64_t>(d.getNumGpuMultiProcessors()) *
+                   d.maxGpuThreadsPerMultiProcessor(),
+               virtual_thread_count);
+  const int64_t thread_per_block =
+      std::min(1024L, static_cast<int64_t>(d.maxGpuThreadsPerBlock()));
+  const int64_t block_count =
+      std::min(div_ceil(physical_thread_count, thread_per_block),
+               static_cast<int64_t>(d.getNumGpuMultiProcessors()));
+
+  if (thread_per_block > std::numeric_limits<int>::max()) {
+    return absl::InternalError("thread_per_block exceeds int limit");
+  }
+  if (block_count > std::numeric_limits<int>::max()) {
+    return absl::InternalError("block_count exceeds int limit");
+  }
+
+  GpuLaunchConfig64 config;
+  config.virtual_thread_count = virtual_thread_count;
+  config.thread_per_block = static_cast<int>(thread_per_block);
+  config.block_count = static_cast<int>(block_count);
+  return config;
+}
+
 // Calculate the GPU launch config we should use for a kernel launch. This
 // variant takes the resource limits of func into account to maximize occupancy.
-// REQUIRES: work_element_count > 0.
+// REQUIRES: work_element_count >= 0.
 template <typename DeviceFunc>
 GpuLaunchConfig GetGpuLaunchConfig(int work_element_count,
                                    const Eigen::GpuDevice& d, DeviceFunc func,
                                    size_t dynamic_shared_memory_size,
                                    int block_size_limit) {
-  CHECK_GT(work_element_count, 0);
+  CHECK_GE(work_element_count, 0);
   GpuLaunchConfig config;
   int block_count = 0;
   int thread_per_block = 0;
@@ -168,22 +217,14 @@ GpuLaunchConfig GetGpuLaunchConfig(int work_element_count,
       block_size_limit);
   CHECK_EQ(err, cudaSuccess);
 #elif TENSORFLOW_USE_ROCM
-  // Earlier versions of this HIP routine incorrectly returned void.
-  // TODO re-enable hipError_t error checking when HIP is fixed.
-  // ROCm interface uses unsigned int, convert after checking
-  uint32_t block_count_uint = 0;
-  uint32_t thread_per_block_uint = 0;
-  CHECK_GE(block_size_limit, 0);
-  uint32_t block_size_limit_uint = static_cast<uint32_t>(block_size_limit);
-  hipOccupancyMaxPotentialBlockSize(&block_count_uint, &thread_per_block_uint,
-                                    func, dynamic_shared_memory_size,
-                                    block_size_limit_uint);
-  block_count = static_cast<int>(block_count_uint);
-  thread_per_block = static_cast<int>(thread_per_block_uint);
+  hipError_t err = hipOccupancyMaxPotentialBlockSize(
+      &block_count, &thread_per_block, func, dynamic_shared_memory_size,
+      block_size_limit);
+  CHECK_EQ(err, hipSuccess);
 #endif
 
   block_count =
-      std::min(block_count, DivUp(work_element_count, thread_per_block));
+      std::min(block_count, div_ceil(work_element_count, thread_per_block));
 
   config.virtual_thread_count = work_element_count;
   config.thread_per_block = thread_per_block;
@@ -192,15 +233,57 @@ GpuLaunchConfig GetGpuLaunchConfig(int work_element_count,
 }
 CREATE_CUDA_HOST_FUNCTION_ALIAS(GetGpuLaunchConfig, GetCudaLaunchConfig);
 
+// Calculate the GPU launch config for 64-bit work element counts using
+// occupancy API.
+template <typename DeviceFunc>
+absl::StatusOr<GpuLaunchConfig64> GetGpuLaunchConfig64(
+    int64_t work_element_count, const Eigen::GpuDevice& d, DeviceFunc func,
+    size_t dynamic_shared_memory_size, int block_size_limit) {
+  if (work_element_count < 0) {
+    return absl::InvalidArgumentError("work_element_count must be >= 0");
+  }
+  int block_count = 0;
+  int thread_per_block = 0;
+
+#if GOOGLE_CUDA
+  cudaError_t err = cudaOccupancyMaxPotentialBlockSize(
+      &block_count, &thread_per_block, func, dynamic_shared_memory_size,
+      block_size_limit);
+  if (err != cudaSuccess) {
+    return absl::InternalError("cudaOccupancyMaxPotentialBlockSize failed");
+  }
+#elif TENSORFLOW_USE_ROCM
+  hipError_t err = hipOccupancyMaxPotentialBlockSize(
+      &block_count, &thread_per_block, func, dynamic_shared_memory_size,
+      block_size_limit);
+  if (err != hipSuccess) {
+    return absl::InternalError("hipOccupancyMaxPotentialBlockSize failed");
+  }
+#endif
+
+  int64_t block_count_int64 = std::min(
+      static_cast<int64_t>(block_count),
+      div_ceil(work_element_count, static_cast<int64_t>(thread_per_block)));
+  if (block_count_int64 > std::numeric_limits<int>::max()) {
+    return absl::InternalError("block_count exceeds int limit");
+  }
+
+  GpuLaunchConfig64 config;
+  config.virtual_thread_count = work_element_count;
+  config.thread_per_block = thread_per_block;
+  config.block_count = static_cast<int>(block_count_int64);
+  return config;
+}
+
 // Calculate the GPU launch config we should use for a kernel launch. This
 // variant takes the resource limits of func into account to maximize occupancy.
 // The returned launch config has thread_per_block set to fixed_block_size.
-// REQUIRES: work_element_count > 0.
+// REQUIRES: work_element_count >= 0.
 template <typename DeviceFunc>
 GpuLaunchConfig GetGpuLaunchConfigFixedBlockSize(
     int work_element_count, const Eigen::GpuDevice& d, DeviceFunc func,
     size_t dynamic_shared_memory_size, int fixed_block_size) {
-  CHECK_GT(work_element_count, 0);
+  CHECK_GE(work_element_count, 0);
   GpuLaunchConfig config;
   int block_count = 0;
 
@@ -208,27 +291,13 @@ GpuLaunchConfig GetGpuLaunchConfigFixedBlockSize(
   cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
       &block_count, func, fixed_block_size, dynamic_shared_memory_size);
   CHECK_EQ(err, cudaSuccess);
-  block_count = std::min(block_count * d.getNumGpuMultiProcessors(),
-                         DivUp(work_element_count, fixed_block_size));
 #elif TENSORFLOW_USE_ROCM
-  // ROCM TODO re-enable this after hipOccupancyMaxActiveBlocksPerMultiprocessor
-  // is implemented
-  // hipError_t err = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-  //    &block_count, &thread_per_block, func, dynamic_shared_memory_size,
-  //    block_size_limit);
-  // CHECK_EQ(err, hipSuccess);
-
-  // Apply the heuristic in GetGpuLaunchConfig(int, const Eigen::GpuDevice&)
-  // that the kernel is quite simple and will largely be memory-limited.
-  const int physical_thread_count = std::min(
-      d.getNumGpuMultiProcessors() * d.maxGpuThreadsPerMultiProcessor(),
-      work_element_count);
-  // Assume the kernel be simple enough that it is okay to use 1024 threads
-  // per workgroup.
-  int thread_per_block = std::min(1024, d.maxGpuThreadsPerBlock());
-  block_count = std::min(DivUp(physical_thread_count, thread_per_block),
-                         d.getNumGpuMultiProcessors());
+  hipError_t err = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+      &block_count, func, fixed_block_size, dynamic_shared_memory_size);
+  CHECK_EQ(err, hipSuccess);
 #endif
+  block_count = std::min(block_count * d.getNumGpuMultiProcessors(),
+                         div_ceil(work_element_count, fixed_block_size));
 
   config.virtual_thread_count = work_element_count;
   config.thread_per_block = fixed_block_size;
@@ -266,7 +335,7 @@ inline Gpu2DLaunchConfig GetGpu2DLaunchConfig(int xdim, int ydim,
   config.virtual_thread_count = dim3(xdim, ydim, 1);
   config.thread_per_block = dim3(block_cols, block_rows, 1);
 
-  int grid_x = std::min(DivUp(xdim, block_cols), max_blocks);
+  int grid_x = std::min(div_ceil(xdim, block_cols), max_blocks);
 
   config.block_count = dim3(
       grid_x, std::min(max_blocks / grid_x, std::max(ydim / block_rows, 1)), 1);
@@ -298,21 +367,35 @@ Gpu3DLaunchConfig GetGpu3DLaunchConfig(int xdim, int ydim, int zdim,
   }
 
   int dev;
+  int xthreadlimit = 0, ythreadlimit = 0, zthreadlimit = 0;
+  int xgridlimit = 0, ygridlimit = 0, zgridlimit = 0;
 #if GOOGLE_CUDA
   cudaGetDevice(&dev);
-  cudaDeviceProp deviceProp;
-  cudaGetDeviceProperties(&deviceProp, dev);
+  cudaDeviceGetAttribute(&xthreadlimit, cudaDevAttrMaxBlockDimX, dev);
+  cudaDeviceGetAttribute(&ythreadlimit, cudaDevAttrMaxBlockDimY, dev);
+  cudaDeviceGetAttribute(&zthreadlimit, cudaDevAttrMaxBlockDimZ, dev);
+  cudaDeviceGetAttribute(&xgridlimit, cudaDevAttrMaxGridDimX, dev);
+  cudaDeviceGetAttribute(&ygridlimit, cudaDevAttrMaxGridDimY, dev);
+  cudaDeviceGetAttribute(&zgridlimit, cudaDevAttrMaxGridDimZ, dev);
 #elif TENSORFLOW_USE_ROCM
-  hipGetDevice(&dev);
-  hipDeviceProp_t deviceProp;
-  hipGetDeviceProperties(&deviceProp, dev);
+  hipError_t err = hipGetDevice(&dev);
+  CHECK_EQ(err, hipSuccess);
+  err =
+      hipDeviceGetAttribute(&xthreadlimit, hipDeviceAttributeMaxBlockDimX, dev);
+  CHECK_EQ(err, hipSuccess);
+  err =
+      hipDeviceGetAttribute(&ythreadlimit, hipDeviceAttributeMaxBlockDimY, dev);
+  CHECK_EQ(err, hipSuccess);
+  err =
+      hipDeviceGetAttribute(&zthreadlimit, hipDeviceAttributeMaxBlockDimZ, dev);
+  CHECK_EQ(err, hipSuccess);
+  err = hipDeviceGetAttribute(&xgridlimit, hipDeviceAttributeMaxGridDimX, dev);
+  CHECK_EQ(err, hipSuccess);
+  err = hipDeviceGetAttribute(&ygridlimit, hipDeviceAttributeMaxGridDimY, dev);
+  CHECK_EQ(err, hipSuccess);
+  err = hipDeviceGetAttribute(&zgridlimit, hipDeviceAttributeMaxGridDimZ, dev);
+  CHECK_EQ(err, hipSuccess);
 #endif
-  int xthreadlimit = deviceProp.maxThreadsDim[0];
-  int ythreadlimit = deviceProp.maxThreadsDim[1];
-  int zthreadlimit = deviceProp.maxThreadsDim[2];
-  int xgridlimit = deviceProp.maxGridSize[0];
-  int ygridlimit = deviceProp.maxGridSize[1];
-  int zgridlimit = deviceProp.maxGridSize[2];
 
   int block_count = 0;
   int thread_per_block = 0;
@@ -333,7 +416,7 @@ Gpu3DLaunchConfig GetGpu3DLaunchConfig(int xdim, int ydim, int zdim,
   const int physical_thread_count =
       d.getNumGpuMultiProcessors() * d.maxGpuThreadsPerMultiProcessor();
   thread_per_block = std::min(1024, d.maxGpuThreadsPerBlock());
-  block_count = std::min(DivUp(physical_thread_count, thread_per_block),
+  block_count = std::min(div_ceil(physical_thread_count, thread_per_block),
                          d.getNumGpuMultiProcessors());
 #endif
 
@@ -344,11 +427,11 @@ Gpu3DLaunchConfig GetGpu3DLaunchConfig(int xdim, int ydim, int zdim,
       std::min({zdim, std::max(thread_per_block / (threadsx * threadsy), 1),
                 zthreadlimit});
 
-  int blocksx = std::min({block_count, DivUp(xdim, threadsx), xgridlimit});
+  int blocksx = std::min({block_count, div_ceil(xdim, threadsx), xgridlimit});
   int blocksy = std::min(
-      {DivUp(block_count, blocksx), DivUp(ydim, threadsy), ygridlimit});
-  int blocksz = std::min({DivUp(block_count, (blocksx * blocksy)),
-                          DivUp(zdim, threadsz), zgridlimit});
+      {div_ceil(block_count, blocksx), div_ceil(ydim, threadsy), ygridlimit});
+  int blocksz = std::min({div_ceil(block_count, (blocksx * blocksy)),
+                          div_ceil(zdim, threadsz), zgridlimit});
 
   config.virtual_thread_count = dim3(xdim, ydim, zdim);
   config.thread_per_block = dim3(threadsx, threadsy, threadsz);

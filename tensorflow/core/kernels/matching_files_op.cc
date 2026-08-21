@@ -37,13 +37,13 @@ class MatchingFilesOp : public OpKernel {
         context,
         TensorShapeUtils::IsScalar(patterns_t->shape()) ||
             TensorShapeUtils::IsVector(patterns_t->shape()),
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(absl::StrCat(
             "Input patterns tensor must be scalar or vector, but had shape: ",
-            patterns_t->shape().DebugString()));
+            patterns_t->shape().DebugString())));
     const auto patterns = patterns_t->flat<tstring>();
     int num_patterns = patterns.size();
     int num_files = 0;
-    std::vector<std::vector<string>> all_fnames(num_patterns);
+    std::vector<std::vector<std::string>> all_fnames(num_patterns);
     for (int i = 0; i < num_patterns; i++) {
       OP_REQUIRES_OK(context, context->env()->GetMatchingPaths(patterns(i),
                                                                &all_fnames[i]));
@@ -54,13 +54,15 @@ class MatchingFilesOp : public OpKernel {
         context, context->allocate_output("filenames", TensorShape({num_files}),
                                           &output_t));
     auto output = output_t->vec<tstring>();
-    int index = 0;
-    for (int i = 0; i < num_patterns; ++i) {
-      for (int j = 0; j < all_fnames[i].size(); j++) {
-        output(index++) = all_fnames[i][j];
+    if (output.size() > 0) {
+      int index = 0;
+      for (int i = 0; i < num_patterns; ++i) {
+        for (int j = 0; j < all_fnames[i].size(); j++) {
+          output(index++) = all_fnames[i][j];
+        }
       }
+      std::sort(&output(0), &output(0) + num_files);
     }
-    std::sort(&output(0), &output(0) + num_files);
   }
 };
 

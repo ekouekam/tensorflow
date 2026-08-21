@@ -16,15 +16,14 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_EAGER_SERVICE_IMPL_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_EAGER_SERVICE_IMPL_H_
 
+#include <memory>
+#include <unordered_map>
+#include <utility>
+
 #include "tensorflow/core/common_runtime/eager/context.h"
-#include "tensorflow/core/common_runtime/eager/tensor_handle.h"
 #include "tensorflow/core/distributed_runtime/eager/remote_mgr.h"
 #include "tensorflow/core/distributed_runtime/eager/remote_tensor_handle.h"
 #include "tensorflow/core/distributed_runtime/worker_env.h"
-#include "tensorflow/core/lib/core/refcount.h"
-#include "tensorflow/core/lib/gtl/array_slice.h"
-#include "tensorflow/core/lib/strings/stringprintf.h"
-#include "tensorflow/core/protobuf/eager_service.pb.h"
 
 namespace tensorflow {
 namespace eager {
@@ -37,7 +36,7 @@ namespace eager {
 // over this (e.g. gRPC).
 class EagerServiceImpl {
  public:
-  explicit EagerServiceImpl(const WorkerEnv* env) : env_(env) {
+  explicit EagerServiceImpl(WorkerEnv* env) : env_(env) {
     gc_thread_.reset(
         env_->env->StartThread({}, "EagerServiceContextGC", [this]() {
           while (true) {
@@ -77,30 +76,36 @@ class EagerServiceImpl {
     }
   }
 
-  Status CreateContext(const CreateContextRequest* request,
-                       CreateContextResponse* response);
+  absl::Status CreateContext(const CreateContextRequest* request,
+                             CreateContextResponse* response);
 
-  Status UpdateContext(const UpdateContextRequest* request,
-                       UpdateContextResponse* response);
+  absl::Status UpdateContext(const UpdateContextRequest* request,
+                             UpdateContextResponse* response);
 
   // Create a ServerContext for master eager context.
-  Status CreateMasterContext(const tensorflow::uint64 context_id,
-                             EagerContext* context);
+  absl::Status CreateMasterContext(const uint64_t context_id,
+                                   EagerContext* context);
 
-  static const uint64 kInvalidStreamId = 0;
+  static constexpr uint64_t kInvalidStreamId = 0;
 
   // Used by both Enqueue and StreamingEnqueue RPCs.
-  Status Enqueue(const EnqueueRequest* request, EnqueueResponse* response,
-                 uint64 stream_id = kInvalidStreamId);
+  absl::Status Enqueue(CallOptions* call_opts, const EnqueueRequest* request,
+                       EnqueueResponse* response,
+                       uint64_t stream_id = kInvalidStreamId);
 
-  Status WaitQueueDone(const WaitQueueDoneRequest* request,
-                       WaitQueueDoneResponse* response);
+  absl::Status WaitQueueDone(const WaitQueueDoneRequest* request,
+                             WaitQueueDoneResponse* response);
 
-  Status KeepAlive(const KeepAliveRequest* request,
-                   KeepAliveResponse* response);
+  void RunComponentFunction(CallOptions* call_opts,
+                            const RunComponentFunctionRequest* request,
+                            RunComponentFunctionResponse* response,
+                            StatusCallback done);
 
-  Status CloseContext(const CloseContextRequest* request,
-                      CloseContextResponse* response);
+  absl::Status KeepAlive(const KeepAliveRequest* request,
+                         KeepAliveResponse* response);
+
+  absl::Status CloseContext(const CloseContextRequest* request,
+                            CloseContextResponse* response);
 
  protected:
   // This is the server-side execution context. All state regarding execution of
@@ -115,7 +120,7 @@ class EagerServiceImpl {
     }
 
     explicit ServerContext(tensorflow::EagerContext* ctx,
-                           int64 destroy_after_secs, const WorkerEnv* env,
+                           int64_t destroy_after_secs, const WorkerEnv* env,
                            const bool is_master = false)
         : ctx_(ctx), env_(env), is_master_(is_master) {
       ctx->Ref();
@@ -143,9 +148,9 @@ class EagerServiceImpl {
 
     bool IsStale() {
       mutex_lock l(last_accessed_mu_);
-      return (destroy_after_micros_ > 0 &&
-              (env_->env->NowMicros() - last_accessed_micros_) >
-                  destroy_after_micros_);
+      const int64_t time_passed =
+          env_->env->NowMicros() - last_accessed_micros_;
+      return (destroy_after_micros_ > 0 && time_passed > destroy_after_micros_);
     }
 
    private:
@@ -155,13 +160,13 @@ class EagerServiceImpl {
     const WorkerEnv* const env_;  // Not owned.
 
     mutex last_accessed_mu_;
-    int64 last_accessed_micros_ GUARDED_BY(last_accessed_mu_);
-    int64 destroy_after_micros_;
+    int64_t last_accessed_micros_ TF_GUARDED_BY(last_accessed_mu_);
+    int64_t destroy_after_micros_;
 
     const bool is_master_;
   };
   // The returned ServerContext will need to be Unrefed.
-  tensorflow::Status GetServerContext(uint64, ServerContext**);
+  absl::Status GetServerContext(uint64_t, ServerContext**);
 
   class ClientTensorHandleDeleteNode : public EagerNode {
    public:
@@ -176,7 +181,7 @@ class EagerServiceImpl {
 
     ~ClientTensorHandleDeleteNode() override { context_->Unref(); }
 
-    Status Run() override {
+    absl::Status Run() override {
       VLOG(3) << "ServerContext: Deleting tensor handle "
               << handle_to_delete_->op_id << ":"
               << handle_to_delete_->output_num;
@@ -184,12 +189,15 @@ class EagerServiceImpl {
           *handle_to_delete_);
     }
 
-    void Abort(Status status) override {}
+    void Abort(absl::Status status) override {}
 
-    string DebugString() const override {
-      string out = "[ClientTensorHandleDeleteNode]";
-      strings::StrAppend(&out, " op_id: ", handle_to_delete_->op_id);
-      strings::StrAppend(&out, ", output_num: ", handle_to_delete_->output_num);
+    // Remote node deletions are best effort
+    bool Fatal() const override { return false; }
+
+    std::string DebugString() const override {
+      std::string out = "[ClientTensorHandleDeleteNode]";
+      absl::StrAppend(&out, " op_id: ", handle_to_delete_->op_id);
+      absl::StrAppend(&out, ", output_num: ", handle_to_delete_->output_num);
       return out;
     }
 
@@ -200,31 +208,33 @@ class EagerServiceImpl {
   };
 
  private:
-  Status ExecuteOp(const Operation& operation, EagerContext* eager_context,
-                   EagerExecutor* eager_executor,
-                   QueueResponse* queue_response);
-  Status SendTensor(const SendTensorOp& send_tensor,
-                    EagerContext* eager_context);
-  Status RegisterFunction(const RegisterFunctionOp& register_function,
+  absl::Status ExecuteOp(CallOptions* call_opts, const Operation& operation,
+                         EagerContext* eager_context,
+                         EagerExecutor* eager_executor,
+                         QueueResponse* queue_response);
+  absl::Status SendTensor(const SendTensorOp& send_tensor,
                           EagerContext* eager_context);
-  Status CleanupFunction(const CleanupFunctionOp& cleanup_function);
-  const WorkerEnv* const env_;  // Not owned.
+  absl::Status SendPackedHandle(const SendPackedHandleOp& send_packed_handle,
+                                EagerContext* eager_context);
+  absl::Status RegisterFunction(const RegisterFunctionOp& register_function,
+                                EagerContext* eager_context);
+  absl::Status RemoveFunction(const RemoveFunctionOp& remove_function,
+                              EagerContext* eager_context);
+  absl::Status CleanupFunction(const CleanupFunctionOp& cleanup_function);
+
+  WorkerEnv* const env_;  // Not owned.
 
   mutex contexts_mu_;
-  std::unordered_map<uint64, ServerContext*> contexts_ GUARDED_BY(contexts_mu_);
-
-  // Mutex to guard access to EagerContext in `contexts_`. Different from
-  // `contexts_mu_` which guards adding / removing item from the map, this mutex
-  // is supposed to be used to avoid concurrent reading/updating the state of an
-  // EagerContext inside the map.
-  mutex context_update_mu_;
+  std::unordered_map<uint64_t, ServerContext*> contexts_
+      TF_GUARDED_BY(contexts_mu_);
 
   std::unique_ptr<Thread> gc_thread_;
   mutex gc_thread_shutdown_mu_;
   condition_variable gc_thread_cv_;
-  bool shutting_down_ GUARDED_BY(gc_thread_shutdown_mu_) = false;
+  bool shutting_down_ TF_GUARDED_BY(gc_thread_shutdown_mu_) = false;
 
-  TF_DISALLOW_COPY_AND_ASSIGN(EagerServiceImpl);
+  EagerServiceImpl(const EagerServiceImpl&) = delete;
+  void operator=(const EagerServiceImpl&) = delete;
 };
 
 }  // namespace eager

@@ -28,7 +28,7 @@ namespace tensorflow {
 namespace {
 
 // Tests of all the error paths in log_reader.cc follow:
-static void ExpectHasSubstr(StringPiece s, StringPiece expected) {
+static void ExpectHasSubstr(absl::string_view s, absl::string_view expected) {
   EXPECT_TRUE(absl::StrContains(s, expected))
       << s << " does not contain " << expected;
 }
@@ -44,10 +44,10 @@ TEST(TestReporter, UsesEnv) {
 
   // Set a file we can't possibly create, check for failure
   setenv(TestReporter::kTestReporterEnv, "/cant/find/me:!", 1);
-  CHECK_EQ(string(std::getenv(TestReporter::kTestReporterEnv)),
-           string("/cant/find/me:!"));
+  CHECK_EQ(std::string(std::getenv(TestReporter::kTestReporterEnv)),
+           std::string("/cant/find/me:!"));
   TestReporter test_reporter("b1");
-  Status s = test_reporter.Initialize();
+  absl::Status s = test_reporter.Initialize();
   ExpectHasSubstr(s.ToString(), "/cant/find/me");
 
   // Remove the env variable, no logging is performed
@@ -69,38 +69,38 @@ TEST(TestReporter, UsesEnv) {
 TEST(TestReporter, CreateTwiceFails) {
   {
     TestReporter test_reporter(
-        strings::StrCat(testing::TmpDir(), "/test_reporter_dupe"), "t1");
+        absl::StrCat(testing::TmpDir(), "/test_reporter_dupe"), "t1");
     TF_EXPECT_OK(test_reporter.Initialize());
   }
   {
     TestReporter test_reporter(
-        strings::StrCat(testing::TmpDir(), "/test_reporter_dupe"), "t1");
-    Status s = test_reporter.Initialize();
+        absl::StrCat(testing::TmpDir(), "/test_reporter_dupe"), "t1");
+    absl::Status s = test_reporter.Initialize();
     ExpectHasSubstr(s.ToString(), "file exists:");
   }
 }
 
 TEST(TestReporter, CreateCloseCreateAgainSkipsSecond) {
   TestReporter test_reporter(
-      strings::StrCat(testing::TmpDir(), "/test_reporter_create_close"), "t1");
+      absl::StrCat(testing::TmpDir(), "/test_reporter_create_close"), "t1");
   TF_EXPECT_OK(test_reporter.Initialize());
   TF_EXPECT_OK(test_reporter.Close());
   TF_EXPECT_OK(test_reporter.Benchmark(1, 1.0, 2.0, 3.0));  // No-op, closed
   TF_EXPECT_OK(test_reporter.Close());                      // No-op, closed
-  Status s = test_reporter.Initialize();  // Try to reinitialize
+  absl::Status s = test_reporter.Initialize();  // Try to reinitialize
   ExpectHasSubstr(s.ToString(), "file exists:");
 }
 
 TEST(TestReporter, Benchmark) {
-  string fname =
-      strings::StrCat(testing::TmpDir(), "/test_reporter_benchmarks_");
+  std::string fname =
+      absl::StrCat(testing::TmpDir(), "/test_reporter_benchmarks_");
   TestReporter test_reporter(fname, "b1/2/3");
   TF_EXPECT_OK(test_reporter.Initialize());
   TF_EXPECT_OK(test_reporter.Benchmark(1, 1.0, 2.0, 3.0));
   TF_EXPECT_OK(test_reporter.Close());
 
-  string expected_fname = strings::StrCat(fname, "b1__2__3");
-  string read;
+  std::string expected_fname = absl::StrCat(fname, "b1__2__3");
+  std::string read;
   TF_EXPECT_OK(ReadFileToString(Env::Default(), expected_fname, &read));
 
   BenchmarkEntries benchmark_entries;
@@ -116,16 +116,16 @@ TEST(TestReporter, Benchmark) {
 }
 
 TEST(TestReporter, SetProperties) {
-  string fname =
-      strings::StrCat(testing::TmpDir(), "/test_reporter_benchmarks_");
+  std::string fname =
+      absl::StrCat(testing::TmpDir(), "/test_reporter_benchmarks_");
   TestReporter test_reporter(fname, "b2/3/4");
   TF_EXPECT_OK(test_reporter.Initialize());
   TF_EXPECT_OK(test_reporter.SetProperty("string_prop", "abc"));
   TF_EXPECT_OK(test_reporter.SetProperty("double_prop", 4.0));
 
   TF_EXPECT_OK(test_reporter.Close());
-  string expected_fname = strings::StrCat(fname, "b2__3__4");
-  string read;
+  std::string expected_fname = absl::StrCat(fname, "b2__3__4");
+  std::string read;
   TF_EXPECT_OK(ReadFileToString(Env::Default(), expected_fname, &read));
 
   BenchmarkEntries benchmark_entries;
@@ -136,6 +136,31 @@ TEST(TestReporter, SetProperties) {
   ASSERT_EQ(2, extras.size());
   EXPECT_EQ("abc", extras.at("string_prop").string_value());
   EXPECT_EQ(4.0, extras.at("double_prop").double_value());
+}
+
+TEST(TestReporter, AddMetrics) {
+  std::string fname =
+      absl::StrCat(testing::TmpDir(), "/test_reporter_benchmarks_");
+  TestReporter test_reporter(fname, "b3/4/5");
+  TF_EXPECT_OK(test_reporter.Initialize());
+  TF_EXPECT_OK(test_reporter.AddMetric("metric1", 2.0));
+  TF_EXPECT_OK(test_reporter.AddMetric("metric2", 3.0));
+
+  TF_EXPECT_OK(test_reporter.Close());
+  std::string expected_fname = absl::StrCat(fname, "b3__4__5");
+  std::string read;
+  TF_EXPECT_OK(ReadFileToString(Env::Default(), expected_fname, &read));
+
+  BenchmarkEntries benchmark_entries;
+  ASSERT_TRUE(benchmark_entries.ParseFromString(read));
+  ASSERT_EQ(1, benchmark_entries.entry_size());
+  const BenchmarkEntry& benchmark_entry = benchmark_entries.entry(0);
+  const auto& metrics = benchmark_entry.metrics();
+  ASSERT_EQ(2, metrics.size());
+  EXPECT_EQ("metric1", metrics.at(0).name());
+  EXPECT_EQ(2.0, metrics.at(0).value());
+  EXPECT_EQ("metric2", metrics.at(1).name());
+  EXPECT_EQ(3.0, metrics.at(1).value());
 }
 
 }  // namespace

@@ -15,9 +15,15 @@ limitations under the License.
 
 #include "tensorflow/core/grappler/optimizers/arithmetic_optimizer.h"
 
+#include <complex>
+
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "tensorflow/cc/ops/array_ops.h"
 #include "tensorflow/cc/ops/math_ops.h"
+#include "tensorflow/cc/ops/nn_ops.h"
+#include "tensorflow/cc/ops/resource_variable_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
@@ -28,6 +34,7 @@ limitations under the License.
 #include "tensorflow/core/grappler/utils.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
 
 namespace tensorflow {
 namespace grappler {
@@ -41,7 +48,7 @@ constexpr char kHoistFactorOptimizerMul[] =
     "ArithmeticOptimizer/HoistCommonFactor_Mul_";
 
 constexpr char kHoistFactorOptimizerAdd[] =
-    "ArithmeticOptimizer/HoistCommonFactor_Add_";
+    "ArithmeticOptimizer/HoistCommonFactor_AddV2_";
 
 constexpr char kSimplifyAggregationConst[] =
     "ArithmeticOptimizer/SimplifyAggregation_Const_";
@@ -50,27 +57,27 @@ constexpr char kSimplifyAggregationMul[] =
     "ArithmeticOptimizer/SimplifyAggregation_Mul_";
 
 // Optimized name of outer Mul node by HoistCommonFactorOutOfAggregation.
-string HoistMulName(const string& name) {
+std::string HoistMulName(const std::string& name) {
   return AddPrefixToNodeName(name, kHoistFactorOptimizerMul, "");
 }
 
 // Optimized name of outer Div node by HoistCommonFactorOutOfAggregation.
-string HoistDivName(const string& name) {
+std::string HoistDivName(const std::string& name) {
   return AddPrefixToNodeName(name, kHoistFactorOptimizerDiv, "");
 }
 
 // Optimized name of inner Add node by HoistCommonFactorOutOfAggregation.
-string HoistAddName(const string& name) {
+std::string HoistAddName(const std::string& name) {
   return AddPrefixToNodeName(name, kHoistFactorOptimizerAdd, "");
 }
 
 // Optimized name of Const node by SimplifyAggregation.
-string AggregationConstName(const string& name) {
+std::string AggregationConstName(const std::string& name) {
   return AddPrefixToNodeName(name, kSimplifyAggregationConst, "");
 }
 
 // Optimized name of Mul node by SimplifyAggregation.
-string AggregationMulName(const string& name) {
+std::string AggregationMulName(const std::string& name) {
   return AddPrefixToNodeName(name, kSimplifyAggregationMul, "");
 }
 
@@ -88,6 +95,18 @@ void VerifyGraphsMatch(const GraphDef& original_graph,
     }
   }
 }
+
+void VerifyTensorContent(const TensorProto& proto,
+                         const std::string& expected_content) {
+  if (port::kLittleEndian) {
+    EXPECT_EQ(proto.tensor_content(), expected_content);
+  } else {
+    TensorProto protoCopy;
+    protoCopy.CopyFrom(proto);
+    TF_EXPECT_OK(ByteSwapTensorProto(&protoCopy));
+    EXPECT_EQ(protoCopy.tensor_content(), expected_content);
+  }
+}
 }  // namespace
 
 TEST_F(ArithmeticOptimizerTest, NoOp) {
@@ -98,118 +117,245 @@ TEST_F(ArithmeticOptimizerTest, NoOp) {
 
   ArithmeticOptimizer optimizer;
   GraphDef output;
-  Status status = optimizer.Optimize(nullptr, item, &output);
+  absl::Status status = optimizer.Optimize(nullptr, item, &output);
   TF_EXPECT_OK(status);
   VerifyGraphsMatch(item.graph, output, __LINE__);
 }
 
-TEST_F(ArithmeticOptimizerTest, OpDedupping) {
+TEST_F(ArithmeticOptimizerTest, ReplaceMulWithBroadcastByTile) {
+  // Graph from b/176172427
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output c1 = ops::Const(s.WithOpName("c1"), {3.14, 2.7}, {1, 2});
-  Output c2 = ops::Const(s.WithOpName("c2"), {3.14, 2.7}, {1, 2});
-  Output div = ops::Div(s.WithOpName("div"), c1, c2);
+  Output input =
+      ops::Placeholder(s.WithOpName("input"), DT_FLOAT,
+                       ops::Placeholder::Shape({1, 44, 1, 96, 1, 64}));
+  Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {1, 1, 2, 1, 2, 1});
+  Output multiply = ops::Mul(s.WithOpName("mul"), input, ones);
+  Output output = ops::Identity(s.WithOpName("output"), multiply);
+
   GrapplerItem item;
+  item.fetch = {"output"};
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  item.fetch = {"div"};
+  auto tensor =
+      GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 44, 1, 96, 1, 64}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"input", tensor}});
+  ASSERT_EQ(expected.size(), 1);
 
-  auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
-  ASSERT_EQ(tensors_expected.size(), 1);
-
+  GraphDef g;
   ArithmeticOptimizer optimizer;
-  GraphDef output;
-  OptimizeTwice(&optimizer, &item, &output);
-  NodeMap node_map(&output);
-  EXPECT_EQ(output.node_size(), 2);
-  const NodeDef* new_c1 = node_map.GetNode("c1");
-  ASSERT_NE(new_c1, nullptr);
+  EnableOnlyReplaceMulWithBroadcastByTile(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 4);
 
-  const NodeDef* new_div = node_map.GetNode("div");
-  ASSERT_NE(new_div, nullptr);
-  ASSERT_EQ(new_div->input_size(), 2);
-  EXPECT_EQ(new_div->input(0), "c1");
-  EXPECT_EQ(new_div->input(1), "c1");
+  ASSERT_EQ(CountOpNodes(g, "Mul"), 0);
+  ASSERT_EQ(CountOpNodes(g, "Tile"), 1);
 
-  auto tensors = EvaluateNodes(output, item.fetch);
-  ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorNear<double>(tensors[0], tensors_expected[0], 1e-6);
+  NodeMap node_map(&g);
+  const std::string p = "ArithmeticOptimizer/ReplaceMulWithBroadcastByTile";
+  const NodeDef* t = node_map.GetNode(absl::StrCat(p, "_", "Tile_mul"));
+  const NodeDef* c = node_map.GetNode(absl::StrCat(p, "_", "Const_mul"));
+  ASSERT_NE(t, nullptr);
+  ASSERT_NE(c, nullptr);
+  EXPECT_EQ(t->op(), "Tile");
+  ASSERT_EQ(t->input_size(), 2);
+  EXPECT_EQ(t->input(0), "input");
+  EXPECT_EQ(t->input(1), c->name());
+  EXPECT_EQ(t->attr().at("T").type(), DT_FLOAT);
+  EXPECT_EQ(t->attr().at("Tmultiples").type(), c->attr().at("dtype").type());
+
+  auto result = EvaluateNodes(g, item.fetch, {{"input", tensor}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
 }
 
-TEST_F(ArithmeticOptimizerTest, OpDeduppingAssertAndCheckNumerics) {
+TEST_F(ArithmeticOptimizerTest, ReplaceMulWithBroadcastByTilePreserveControl) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output p = ops::Placeholder(s, DT_BOOL, ops::Placeholder::Shape({}));
-  Output c = ops::Const(s.WithOpName("c"), {3.14, 2.7}, {1, 2});
-  auto check1 = ops::CheckNumerics(s.WithOpName("check1"), c, "foo");
-  auto check2 = ops::CheckNumerics(s.WithOpName("check2"), c, "foo");
-  auto assert1 = ops::Assert(s.WithOpName("assert1"), p, {c});
-  auto assert2 = ops::Assert(s.WithOpName("assert2"), p, {c});
-  Output div = ops::Div(s.WithOpName("div").WithControlDependencies(
-                            {assert1.operation, assert2.operation}),
-                        check1, check2);
+  Output input = ops::Placeholder(s.WithOpName("input"), DT_FLOAT,
+                                  ops::Placeholder::Shape({1, 1, 1}));
+  Output ones = ops::Const(s.WithOpName("ones").WithControlDependencies(input),
+                           1.0f, {1, 2, 1});
+  Output multiply = ops::Mul(s.WithOpName("mul"), input, ones);
+  Output output = ops::Identity(s.WithOpName("output"), multiply);
+
   GrapplerItem item;
+  item.fetch = {"output"};
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  item.fetch = {"div"};
-  Tensor bool_t(DT_BOOL, TensorShape({}));
-  bool_t.scalar<bool>().setConstant(true);
-  auto tensors_expected =
-      EvaluateNodes(item.graph, item.fetch, {{"Placeholder", bool_t}});
-  ASSERT_EQ(tensors_expected.size(), 1);
+  auto tensor = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 1, 1}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"input", tensor}});
+  ASSERT_EQ(expected.size(), 1);
 
+  GraphDef g;
   ArithmeticOptimizer optimizer;
-  GraphDef output;
+  EnableOnlyReplaceMulWithBroadcastByTile(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 4);
 
-  OptimizeTwice(&optimizer, &item, &output);
-  NodeMap node_map(&output);
+  ASSERT_EQ(CountOpNodes(g, "Mul"), 0);
+  ASSERT_EQ(CountOpNodes(g, "Tile"), 1);
 
-  EXPECT_EQ(output.node_size(), 6);
-  const NodeDef* new_div = node_map.GetNode("div");
-  ASSERT_NE(new_div, nullptr);
-  ASSERT_EQ(new_div->input_size(), 3);
-  EXPECT_EQ(new_div->input(0), "check1");
-  EXPECT_EQ(new_div->input(1), "check2");
-  EXPECT_EQ(new_div->input(2), "^assert1");
-
-  auto tensors = EvaluateNodes(output, item.fetch, {{"Placeholder", bool_t}});
-  EXPECT_EQ(tensors.size(), 1);
-  test::ExpectTensorNear<double>(tensors[0], tensors_expected[0], 1e-6);
+  NodeMap node_map(&g);
+  const std::string p = "ArithmeticOptimizer/ReplaceMulWithBroadcastByTile";
+  const NodeDef* c = node_map.GetNode(absl::StrCat(p, "_", "Const_mul"));
+  ASSERT_NE(c, nullptr);
+  ASSERT_EQ(c->input_size(), 1);
+  EXPECT_TRUE(IsControlInput(c->input(0)));
+  EXPECT_EQ(c->input(0), "^input");
 }
 
-TEST_F(ArithmeticOptimizerTest, OpDedupCommutative) {
+TEST_F(ArithmeticOptimizerTest, ReplaceMulWithBroadcastByTileNoBroadcast) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output c1 = ops::Const(s.WithOpName("c1"), {1.0f, 2.0f}, {1, 2});
-  Output c2 = ops::Const(s.WithOpName("c2"), {3.0f, 4.0f}, {1, 2});
-  Output mul1 = ops::Mul(s.WithOpName("mul1"), c1, c2);
-  Output mul2 = ops::Mul(s.WithOpName("mul2"), c2, c1);
-  Output div1 = ops::Div(s.WithOpName("div1"), mul1, mul2);
+  Output input =
+      ops::Placeholder(s, DT_FLOAT, ops::Placeholder::Shape({1, 2, 1}));
+  Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {1, 2, 1});
+  Output multiply = ops::Mul(s.WithOpName("multiply"), input, ones);
+  Output output = ops::Identity(s.WithOpName("output"), multiply);
+
   GrapplerItem item;
+  item.fetch = {"output"};
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  item.fetch = {"div1"};
-  auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
-  ASSERT_EQ(tensors_expected.size(), 1);
+  auto tensor = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 2, 1}));
+  auto expected =
+      EvaluateNodes(item.graph, item.fetch, {{"Placeholder", tensor}});
+  ASSERT_EQ(expected.size(), 1);
 
+  GraphDef g;
   ArithmeticOptimizer optimizer;
-  GraphDef output;
-  OptimizeTwice(&optimizer, &item, &output);
-  NodeMap node_map(&output);
+  EnableOnlyReplaceMulWithBroadcastByTile(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 4);
 
-  EXPECT_EQ(output.node_size(), 4);
-  const NodeDef* new_c1 = node_map.GetNode("c1");
-  ASSERT_NE(new_c1, nullptr);
-  const NodeDef* new_c2 = node_map.GetNode("c2");
-  ASSERT_NE(new_c2, nullptr);
-  const NodeDef* new_mul1 = node_map.GetNode("mul1");
-  ASSERT_NE(new_mul1, nullptr);
-  ASSERT_EQ(new_mul1->input_size(), 2);
-  EXPECT_EQ(new_mul1->input(0), "c1");
-  EXPECT_EQ(new_mul1->input(1), "c2");
-  const NodeDef* new_div1 = node_map.GetNode("div1");
-  ASSERT_NE(new_div1, nullptr);
-  ASSERT_EQ(new_div1->input_size(), 2);
-  EXPECT_EQ(new_div1->input(0), "mul1");
-  EXPECT_EQ(new_div1->input(1), "mul1");
+  VerifyGraphsMatch(item.graph, g, __LINE__);
 
-  auto tensors = EvaluateNodes(output, item.fetch);
-  ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+  auto result = EvaluateNodes(g, item.fetch, {{"Placeholder", tensor}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReplaceMulWithBroadcastByTileNotConst) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output input1 = ops::Placeholder(s.WithOpName("input1"), DT_FLOAT,
+                                   ops::Placeholder::Shape({1, 1, 1}));
+  Output input2 = ops::Placeholder(s.WithOpName("input2"), DT_FLOAT,
+                                   ops::Placeholder::Shape({1, 2, 1}));
+  Output multiply = ops::Mul(s.WithOpName("multiply"), input1, input2);
+  Output output = ops::Identity(s.WithOpName("output"), multiply);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensor1 = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 1, 1}));
+  auto tensor2 = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 2, 1}));
+  auto expected = EvaluateNodes(item.graph, item.fetch,
+                                {{"input1", tensor1}, {"input2", tensor2}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplaceMulWithBroadcastByTile(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 4);
+
+  VerifyGraphsMatch(item.graph, g, __LINE__);
+
+  auto result = EvaluateNodes(item.graph, item.fetch,
+                              {{"input1", tensor1}, {"input2", tensor2}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReplaceMulWithBroadcastByTileNotOnes) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output input =
+      ops::Placeholder(s, DT_FLOAT, ops::Placeholder::Shape({1, 1, 1}));
+  Output ones = ops::Const(s.WithOpName("ones"), 2.0f, {1, 2, 1});
+  Output multiply = ops::Mul(s.WithOpName("multiply"), input, ones);
+  Output output = ops::Identity(s.WithOpName("output"), multiply);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensor = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 1, 1}));
+  auto expected =
+      EvaluateNodes(item.graph, item.fetch, {{"Placeholder", tensor}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplaceMulWithBroadcastByTile(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 4);
+
+  VerifyGraphsMatch(item.graph, g, __LINE__);
+
+  auto result = EvaluateNodes(g, item.fetch, {{"Placeholder", tensor}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReduceUpsamplingDims) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output input = ops::Placeholder(s.WithOpName("input"), DT_FLOAT,
+                                  ops::Placeholder::Shape({1, 22, 48, 64}));
+  Output reshape_a = ops::Reshape(
+      s.WithOpName("reshape_a"), input,
+      ops::Const(s.WithOpName("shape_a"), {1, 22, 1, 48, 1, 64}, {6}));
+  Output tile =
+      ops::Tile(s.WithOpName("tile"), reshape_a,
+                ops::Const(s.WithOpName("multiples"), {1, 1, 2, 1, 2, 1}, {6}));
+  Output reshape_b =
+      ops::Reshape(s.WithOpName("reshape_b"), tile,
+                   ops::Const(s.WithOpName("shape_b"), {1, 44, 96, 64}));
+  Output output = ops::Identity(s.WithOpName("output"), reshape_b);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensor = GenerateRandomTensor<DT_FLOAT>(TensorShape({1, 22, 48, 64}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"input", tensor}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReduceUpsamplingDims(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 8);
+
+  ASSERT_EQ(CountOpNodes(g, "Tile"), 1);
+  ASSERT_EQ(CountOpNodes(g, "Reshape"), 2);
+  ASSERT_EQ(CountOpNodes(g, "Const"), 3);
+
+  NodeMap node_map(&g);
+  const std::string p = "ArithmeticOptimizer/ReduceUpsamplingDims";
+  const NodeDef* ra =
+      node_map.GetNode(absl::StrCat(p, "_", "Reshape_reshape_b"));
+  const NodeDef* rb = node_map.GetNode("reshape_b");
+  const NodeDef* t = node_map.GetNode(absl::StrCat(p, "_", "Tile_reshape_b"));
+  ASSERT_NE(ra, nullptr);
+  ASSERT_NE(rb, nullptr);
+  ASSERT_NE(t, nullptr);
+
+  ASSERT_EQ(rb->input_size(), 2);
+  EXPECT_EQ(rb->input(0), t->name());
+  ASSERT_EQ(t->input_size(), 2);
+  EXPECT_EQ(t->input(0), ra->name());
+  ASSERT_EQ(ra->input_size(), 2);
+  EXPECT_EQ(ra->input(0), "input");
+
+  {
+    auto result = EvaluateNodes(g, item.fetch, {{"input", tensor}});
+    ASSERT_EQ(result.size(), 1);
+    test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+  }
+
+  // Check to make sure the first reshape is removed
+  EnableOnlyRemoveRedundantReshape(&optimizer);
+  OptimizeTwiceAndPrune(&optimizer, &item, &g);
+  EXPECT_EQ(g.node_size(), 6);
+
+  {
+    auto result = EvaluateNodes(g, item.fetch, {{"input", tensor}});
+    ASSERT_EQ(result.size(), 1);
+    test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+  }
 }
 
 TEST_F(ArithmeticOptimizerTest, ReplaceMulWithSquare) {
@@ -235,7 +381,7 @@ TEST_F(ArithmeticOptimizerTest, ReplaceMulWithSquare) {
   EXPECT_EQ(output.node_size(), 6);
 
   NodeMap node_map(&output);
-  const string p = "ArithmeticOptimizer/ReplaceMulWithSquare";
+  const std::string p = "ArithmeticOptimizer/ReplaceMulWithSquare";
   const NodeDef* square_node = node_map.GetNode(absl::StrCat(p, "_", "mul"));
 
   ASSERT_NE(square_node, nullptr);
@@ -256,15 +402,202 @@ TEST_F(ArithmeticOptimizerTest, ReplaceMulWithSquare) {
   test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
 }
 
+TEST_F(ArithmeticOptimizerTest, ReplacePackWithTileReshape) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output a = ops::Placeholder(s.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Shape({3, 5, 7, 11}));
+  // Stack creates Pack nodes
+  Output b = ops::Stack(s.WithOpName("b"), {a, a}, ops::Stack::Axis(3));
+  Output c = ops::Stack(s.WithOpName("c"), {b, b}, ops::Stack::Axis(2));
+  Output o = ops::Identity(s.WithOpName("output"), c);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({3, 5, 7, 11}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplacePackWithTileReshape(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &g);
+
+  EXPECT_EQ(g.node_size(), 6);
+  EXPECT_EQ(CountOpNodes(g, "Pack"), 0);
+  EXPECT_EQ(CountOpNodes(g, "Tile"), 1);
+  EXPECT_EQ(CountOpNodes(g, "Const"), 2);
+  EXPECT_EQ(CountOpNodes(g, "Reshape"), 1);
+
+  NodeMap node_map(&g);
+  const std::string p = "ArithmeticOptimizer/ReplacePackWithTileReshape";
+  const NodeDef* t_node = node_map.GetNode(absl::StrCat(p, "_", "Tile_c"));
+  const NodeDef* c_node = node_map.GetNode(absl::StrCat(p, "_", "Multiples_c"));
+  const NodeDef* s_node = node_map.GetNode(absl::StrCat(p, "_", "Shape_c"));
+  const NodeDef* r_node = node_map.GetNode(absl::StrCat(p, "_", "Reshape_c"));
+  const NodeDef* a_node = node_map.GetNode("a");
+  ASSERT_NE(t_node, nullptr);
+  ASSERT_NE(c_node, nullptr);
+  ASSERT_NE(s_node, nullptr);
+  ASSERT_NE(r_node, nullptr);
+  ASSERT_NE(a_node, nullptr);
+
+  EXPECT_EQ(c_node->op(), "Const");
+  EXPECT_EQ(s_node->op(), "Const");
+
+  // Check Reshape properties
+  ASSERT_EQ(r_node->input_size(), 2);
+  EXPECT_EQ(r_node->op(), "Reshape");
+  EXPECT_EQ(r_node->input(0), t_node->name());
+  EXPECT_EQ(r_node->input(1), s_node->name());
+
+  // Check Tile properties
+  ASSERT_EQ(t_node->input_size(), 2);
+  EXPECT_EQ(t_node->op(), "Tile");
+  EXPECT_EQ(t_node->input(0), a_node->name());
+  EXPECT_EQ(t_node->input(1), c_node->name());
+  EXPECT_EQ(t_node->attr().at("T").type(), DT_FLOAT);
+  EXPECT_EQ(t_node->attr().at("Tmultiples").type(),
+            c_node->attr().at("dtype").type());
+
+  auto result = EvaluateNodes(g, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReplacePackWithTileReshapeControlDeps) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output a = ops::Placeholder(s.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Shape({3, 5, 7, 11}));
+
+  Output x = ops::Identity(s.WithOpName("x"), a);
+  Output y = ops::Identity(s.WithOpName("y"), a);
+
+  Output b = ops::Stack(s.WithOpName("b").WithControlDependencies(x), {a, a},
+                        ops::Stack::Axis(3));
+  Output c = ops::Stack(s.WithOpName("c").WithControlDependencies(y), {b, b},
+                        ops::Stack::Axis(2));
+  Output o = ops::Identity(s.WithOpName("output"), c);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  item.keep_ops = {"x", "y"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({3, 5, 7, 11}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplacePackWithTileReshape(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &g);
+
+  EXPECT_EQ(g.node_size(), 8);
+  EXPECT_EQ(CountOpNodes(g, "Pack"), 0);
+  EXPECT_EQ(CountOpNodes(g, "Tile"), 1);
+  EXPECT_EQ(CountOpNodes(g, "Const"), 2);
+  EXPECT_EQ(CountOpNodes(g, "Reshape"), 1);
+  EXPECT_EQ(CountOpNodes(g, "Identity"), 3);
+
+  NodeMap node_map(&g);
+  const std::string p = "ArithmeticOptimizer/ReplacePackWithTileReshape";
+  const NodeDef* t_node = node_map.GetNode(absl::StrCat(p, "_", "Tile_c"));
+  const NodeDef* c_node = node_map.GetNode(absl::StrCat(p, "_", "Multiples_c"));
+  const NodeDef* s_node = node_map.GetNode(absl::StrCat(p, "_", "Shape_c"));
+  const NodeDef* a_node = node_map.GetNode("a");
+  ASSERT_NE(t_node, nullptr);
+  ASSERT_NE(c_node, nullptr);
+  ASSERT_NE(s_node, nullptr);
+  ASSERT_NE(a_node, nullptr);
+
+  ASSERT_EQ(t_node->input_size(), 4);
+  EXPECT_EQ(t_node->op(), "Tile");
+  EXPECT_EQ(t_node->input(0), a_node->name());
+  EXPECT_EQ(t_node->input(1), c_node->name());
+  EXPECT_EQ(t_node->input(2), "^y");
+  EXPECT_EQ(t_node->input(3), "^x");
+
+  ASSERT_EQ(c_node->input_size(), 1);
+  EXPECT_EQ(c_node->input(0), "^a");
+
+  ASSERT_EQ(s_node->input_size(), 1);
+  ASSERT_EQ(s_node->input(0), "^a");
+
+  auto result = EvaluateNodes(g, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReplacePackWithTileRemoveReshape) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output a = ops::Placeholder(s.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Shape({3, 5, 7, 11}));
+  // Stack creates Pack nodes
+  Output b = ops::Stack(s.WithOpName("b"), {a, a}, ops::Stack::Axis(3));
+  Output c = ops::Stack(s.WithOpName("c"), {b, b}, ops::Stack::Axis(2));
+  Output r =
+      ops::Reshape(s.WithOpName("r"), c, ops::Const(s, {3, 10, 14, 11}, {4}));
+  Output o = ops::Identity(s.WithOpName("output"), r);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({3, 5, 7, 11}));
+  auto expected = EvaluateNodes(item.graph, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(expected.size(), 1);
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplacePackWithTileReshape(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &g);
+
+  EXPECT_EQ(g.node_size(), 8);
+  EXPECT_EQ(CountOpNodes(g, "Pack"), 0);
+  EXPECT_EQ(CountOpNodes(g, "Tile"), 1);
+  EXPECT_EQ(CountOpNodes(g, "Const"), 3);
+  EXPECT_EQ(CountOpNodes(g, "Reshape"), 2);
+
+  EnableOnlyRemoveRedundantReshape(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &g);
+
+  EXPECT_EQ(g.node_size(), 6);
+  EXPECT_EQ(CountOpNodes(g, "Pack"), 0);
+  EXPECT_EQ(CountOpNodes(g, "Tile"), 1);
+  EXPECT_EQ(CountOpNodes(g, "Const"), 2);
+  EXPECT_EQ(CountOpNodes(g, "Reshape"), 1);
+
+  auto result = EvaluateNodes(g, item.fetch, {{"a", a_t}});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear<float>(result[0], expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, ReplacePackWithTileReshapeOutOfRange) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output a = ops::Placeholder(s.WithOpName("a"), DT_FLOAT,
+                              ops::Placeholder::Shape({3, 5, 7, 11}));
+  // Stack creates Pack nodes
+  Output b = ops::Stack(s.WithOpName("b"), {a, a}, ops::Stack::Axis(4));
+  Output o = ops::Identity(s.WithOpName("output"), b);
+
+  GrapplerItem item;
+  item.fetch = {"output"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef g;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyReplacePackWithTileReshape(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &g);
+
+  VerifyGraphsMatch(item.graph, g, __LINE__);
+}
+
 TEST_F(ArithmeticOptimizerTest, RemoveInvolutionAdjacentNodes) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
 
   auto c = ops::Const(s.WithOpName("c"), {1.0f, 2.0f}, {1, 2});
   auto neg1 = ops::Neg(s.WithOpName("neg1"), c);
   auto neg2 = ops::Neg(s.WithOpName("neg2"), neg1);
-  auto recip1 = ops::Reciprocal(s.WithOpName("recip1"), neg2);
-  auto recip2 = ops::Reciprocal(s.WithOpName("recip2"), recip1);
-  auto id = ops::Identity(s.WithOpName("id"), recip2);
+  auto id = ops::Identity(s.WithOpName("id"), neg2);
 
   GrapplerItem item;
   item.fetch = {"id"};
@@ -277,7 +610,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveInvolutionAdjacentNodes) {
   EnableOnlyRemoveInvolution(&optimizer);
   OptimizeAndPrune(&optimizer, &item, &output);
 
-  // Negation and Reciprocal nodes cancelled each other.
+  // The two adjacent Neg nodes cancelled each other.
   ASSERT_EQ(output.node_size(), 2);
   EXPECT_EQ(output.node(1).name(), "id");
   ASSERT_EQ(output.node(1).input_size(), 1);
@@ -292,13 +625,13 @@ TEST_F(ArithmeticOptimizerTest, RemoveInvolutionAroundValuePreservingChain) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
 
   auto c = ops::Const(s.WithOpName("c"), {1.0f, 2.0f}, {1, 2});
-  auto recip1 = ops::Reciprocal(s.WithOpName("recip1"), c);
-  auto id1 = ops::Identity(s.WithOpName("id1"), recip1);
+  auto neg1 = ops::Neg(s.WithOpName("neg1"), c);
+  auto id1 = ops::Identity(s.WithOpName("id1"), neg1);
   auto squeeze = ops::Squeeze(s.WithOpName("squeeze"), id1);
-  auto recip2 = ops::Reciprocal(s.WithOpName("recip2"), squeeze);
-  auto id2 = ops::Identity(s.WithOpName("id2"), recip2);
+  auto neg2 = ops::Neg(s.WithOpName("neg2"), squeeze);
+  auto id2 = ops::Identity(s.WithOpName("id2"), neg2);
 
-  std::vector<string> fetch = {"id2"};
+  std::vector<std::string> fetch = {"id2"};
 
   GrapplerItem item;
   item.fetch = fetch;
@@ -311,7 +644,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveInvolutionAroundValuePreservingChain) {
   EnableOnlyRemoveInvolution(&optimizer);
   OptimizeTwiceAndPrune(&optimizer, &item, &output);
 
-  // Check that Reciprocal nodes were removed from the graph.
+  // Check that the Neg nodes were removed from the graph.
   EXPECT_EQ(output.node_size(), 3);
 
   // And const directly flows into squeeze.
@@ -338,14 +671,14 @@ TEST_F(ArithmeticOptimizerTest, RemoveInvolutionSkipControlDependencies) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
 
   auto c = ops::Const(s.WithOpName("c"), {1.0f, 2.0f}, {1, 2});
-  auto recip1 = ops::Reciprocal(s.WithOpName("recip1"), c);
-  auto id1 = ops::Identity(s.WithOpName("id1"), recip1);
+  auto neg1 = ops::Neg(s.WithOpName("neg1"), c);
+  auto id1 = ops::Identity(s.WithOpName("id1"), neg1);
   auto squeeze = ops::Squeeze(s.WithOpName("squeeze"), id1);
-  auto recip2 = ops::Reciprocal(
-      s.WithOpName("recip2").WithControlDependencies(squeeze), c);
-  auto id2 = ops::Identity(s.WithOpName("id2"), recip2);
+  auto neg2 =
+      ops::Neg(s.WithOpName("neg2").WithControlDependencies(squeeze), c);
+  auto id2 = ops::Identity(s.WithOpName("id2"), neg2);
 
-  std::vector<string> fetch = {"id2"};
+  std::vector<std::string> fetch = {"id2"};
 
   GrapplerItem item;
   item.fetch = fetch;
@@ -365,6 +698,39 @@ TEST_F(ArithmeticOptimizerTest, RemoveInvolutionSkipControlDependencies) {
   auto tensors = EvaluateNodes(output, fetch);
   ASSERT_EQ(tensors.size(), 1);
   test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+}
+
+TEST_F(ArithmeticOptimizerTest, DoNotRemoveReciprocalInvolution) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+
+  // reciprocal(reciprocal(x)) is not the identity in floating point: the first
+  // reciprocal is already rounded, so the second cannot recover x exactly.
+  // The two ops must therefore survive the involution removal pass.
+  auto c = ops::Const(s.WithOpName("c"), {1.0f, 2.0f, 7.0f}, {1, 3});
+  auto recip1 = ops::Reciprocal(s.WithOpName("recip1"), c);
+  auto recip2 = ops::Reciprocal(s.WithOpName("recip2"), recip1);
+  auto id = ops::Identity(s.WithOpName("id"), recip2);
+
+  GrapplerItem item;
+  item.fetch = {"id"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+  ASSERT_EQ(tensors_expected.size(), 1);
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyRemoveInvolution(&optimizer);
+  OptimizeTwice(&optimizer, &item, &output);
+
+  // Both Reciprocal nodes are preserved.
+  VerifyGraphsMatch(item.graph, output, __LINE__);
+
+  auto tensors = EvaluateNodes(output, item.fetch);
+  ASSERT_EQ(tensors.size(), 1);
+  // The graphs are identical, so the results must match bitwise. A tolerance
+  // here (e.g. 1e-6) would be looser than the ~5e-7 rounding error for 7.0f and
+  // would fail to catch the involution being incorrectly applied.
+  test::ExpectTensorEqual<float>(tensors[0], tensors_expected[0]);
 }
 
 TEST_F(ArithmeticOptimizerTest, TrivialSumsSimple) {
@@ -387,15 +753,15 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsSimple) {
 
   EXPECT_EQ(output.node_size(), 5);
 
-  const string optimized_const_name = AggregationConstName("add");
-  const string optimized_mul_name = AggregationMulName("add");
+  const std::string optimized_const_name = AggregationConstName("add");
+  const std::string optimized_mul_name = AggregationMulName("add");
 
   const NodeDef* new_const = node_map.GetNode(optimized_const_name);
   ASSERT_NE(new_const, nullptr);
   ASSERT_EQ(new_const->input_size(), 1);
   EXPECT_EQ(new_const->input(0), "^x");
-  EXPECT_EQ(new_const->attr().at("value").tensor().tensor_content(),
-            string("\0\0\0@", 4));
+  VerifyTensorContent(new_const->attr().at("value").tensor(),
+                      std::string("\0\0\0@", 4));
 
   const NodeDef* new_mul = node_map.GetNode(optimized_mul_name);
   ASSERT_NE(new_mul, nullptr);
@@ -423,7 +789,7 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsSimpleWithControlDep) {
   GrapplerItem item;
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
 
-  std::vector<string> fetch = {"id"};
+  std::vector<std::string> fetch = {"id"};
   auto tensors_expected = EvaluateNodes(item.graph, fetch);
   ASSERT_EQ(tensors_expected.size(), 1);
 
@@ -434,15 +800,15 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsSimpleWithControlDep) {
 
   EXPECT_EQ(output.node_size(), 6);
 
-  const string optimized_const_name = AggregationConstName("add");
-  const string optimized_mul_name = AggregationMulName("add");
+  const std::string optimized_const_name = AggregationConstName("add");
+  const std::string optimized_mul_name = AggregationMulName("add");
 
   const NodeDef* new_const = node_map.GetNode(optimized_const_name);
   ASSERT_NE(new_const, nullptr);
   ASSERT_EQ(new_const->input_size(), 1);
   EXPECT_EQ(new_const->input(0), "^x");
-  EXPECT_EQ(new_const->attr().at("value").tensor().tensor_content(),
-            string("\0\0\0@", 4));
+  VerifyTensorContent(new_const->attr().at("value").tensor(),
+                      std::string("\0\0\0@", 4));
 
   const NodeDef* new_mul = node_map.GetNode(optimized_mul_name);
   ASSERT_NE(new_mul, nullptr);
@@ -473,9 +839,10 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsRepeatedAdd) {
   Output id = ops::Identity(s.WithOpName("id"), add6);
 
   GrapplerItem item;
+  item.fetch = {"id"};
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
 
-  const std::vector<string> devices{
+  const std::vector<std::string> devices{
       "/device:CPU:0", "/device:GPU:0", "/device:CPU:0", "/device:GPU:1",
       "/device:CPU:0", "/device:CPU:0", "/device:CPU:0",
   };
@@ -483,20 +850,20 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsRepeatedAdd) {
     item.graph.mutable_node(i)->set_device(devices[i]);
   }
 
-  ArithmeticOptimizer optimizer;
+  ArithmeticOptimizer optimizer(RewriterConfig::AGGRESSIVE);
   DisableAddToAddNCombining(&optimizer);
 
   GraphDef output;
-  OptimizeTwice(&optimizer, &item, &output);
+  DedupAndOptimizeTwiceAndPrune(&optimizer, &item, &output);
 
   // We expect the following rewrite(s) to occur:
   //
   // Mul(p,
   //     Add_6(Add_4(Const(2), Const(2)),
-  //           Add_5(Const(2), Const(2))))
+  //           Add_5(Const(2), Const(2)))
   NodeMap node_map(&output);
 
-  EXPECT_EQ(output.node_size(), 17);
+  EXPECT_EQ(output.node_size(), 8);
 
   const NodeDef* id_node = node_map.GetNode("id");
   ASSERT_NE(id_node, nullptr);
@@ -506,8 +873,8 @@ TEST_F(ArithmeticOptimizerTest, TrivialSumsRepeatedAdd) {
   const NodeDef* mul_node = node_map.GetNode(HoistMulName("Add_6"));
   ASSERT_NE(mul_node, nullptr);
   ASSERT_EQ(mul_node->input_size(), 2);
-  EXPECT_EQ(mul_node->input(0), HoistAddName("Add_6"));
-  EXPECT_EQ(mul_node->input(1), "Placeholder");
+  EXPECT_EQ(mul_node->input(0), "Placeholder");
+  EXPECT_EQ(mul_node->input(1), HoistAddName("Add_6"));
 
   const NodeDef* add_6_node = node_map.GetNode(HoistAddName("Add_6"));
   ASSERT_NE(add_6_node, nullptr);
@@ -565,7 +932,7 @@ TEST_F(ArithmeticOptimizerTest, HoistFactorMul) {
       TF_CHECK_OK(s.ToGraphDef(&item.graph));
       auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
       ASSERT_EQ(tensors_expected.size(), 1);
-      ArithmeticOptimizer optimizer;
+      ArithmeticOptimizer optimizer(RewriterConfig::AGGRESSIVE);
       EnableOnlyHoistCommonFactor(&optimizer);
 
       GraphDef output;
@@ -648,7 +1015,7 @@ TEST_F(ArithmeticOptimizerTest, HoistFactorDiv) {
         auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
         ASSERT_EQ(tensors_expected.size(), 1);
 
-        ArithmeticOptimizer optimizer;
+        ArithmeticOptimizer optimizer(RewriterConfig::AGGRESSIVE);
         EnableOnlyHoistCommonFactor(&optimizer);
 
         GraphDef output;
@@ -692,7 +1059,7 @@ TEST_F(ArithmeticOptimizerTest, HoistFactorDiv) {
         auto tensors = EvaluateNodes(output, item.fetch);
         ASSERT_EQ(tensors.size(), 1);
         if (use_ints) {
-          test::ExpectTensorEqual<int32>(tensors[0], tensors_expected[0]);
+          test::ExpectTensorEqual<int32_t>(tensors[0], tensors_expected[0]);
         } else {
           test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
         }
@@ -724,8 +1091,8 @@ TEST_F(ArithmeticOptimizerTest, FuseConjAndTranspose) {
 
   EXPECT_EQ(output.node_size(), 7);
 
-  const string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
-  const string optimized_name = absl::StrCat(p, "_", "trans");
+  const std::string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
+  const std::string optimized_name = absl::StrCat(p, "_", "trans");
 
   const NodeDef* trans_fused_node = node_map.GetNode(optimized_name);
   ASSERT_NE(trans_fused_node, nullptr);
@@ -764,8 +1131,8 @@ TEST_F(ArithmeticOptimizerTest, FuseConjAndConjugateTranspose) {
 
   EXPECT_EQ(output.node_size(), 7);
 
-  const string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
-  const string optimized_name = absl::StrCat(p, "_", "conjugate_trans");
+  const std::string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
+  const std::string optimized_name = absl::StrCat(p, "_", "conjugate_trans");
 
   const NodeDef* conjugate_trans_fused_node = node_map.GetNode(optimized_name);
   ASSERT_NE(conjugate_trans_fused_node, nullptr);
@@ -802,8 +1169,8 @@ TEST_F(ArithmeticOptimizerTest, FuseTransposeAndConj) {
 
   EXPECT_EQ(output.node_size(), 7);
 
-  const string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
-  const string optimized_name = absl::StrCat(p, "_", "conj");
+  const std::string p = "ArithmeticOptimizer/FoldConjugateIntoTranspose";
+  const std::string optimized_name = absl::StrCat(p, "_", "conj");
 
   const NodeDef* conj_fused_node = node_map.GetNode(optimized_name);
   ASSERT_NE(conj_fused_node, nullptr);
@@ -818,7 +1185,7 @@ TEST_F(ArithmeticOptimizerTest, FuseTransposeAndConj) {
 }
 
 TEST_F(ArithmeticOptimizerTest, FoldTransposeIntoMatMul) {
-  for (const string matmul_type :
+  for (const std::string matmul_type :
        {"MatMul", "SparseMatMul", "BatchMatMul", "BatchMatMulV2"}) {
     tensorflow::Scope s = tensorflow::Scope::NewRootScope();
 
@@ -843,7 +1210,7 @@ TEST_F(ArithmeticOptimizerTest, FoldTransposeIntoMatMul) {
     auto identity = ops::Identity(s.WithOpName("identity"), matmul);
 
     GrapplerItem item;
-    item.fetch = {"matmul"};
+    item.fetch = {"identity"};
     TF_CHECK_OK(s.ToGraphDef(&item.graph));
 
     auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
@@ -857,8 +1224,8 @@ TEST_F(ArithmeticOptimizerTest, FoldTransposeIntoMatMul) {
 
     EXPECT_EQ(output.node_size(), 8);
 
-    const string p = "ArithmeticOptimizer/FoldTransposeIntoMatMul";
-    const string optimized_name = absl::StrCat(p, "_", "matmul");
+    const std::string p = "ArithmeticOptimizer/FoldTransposeIntoMatMul";
+    const std::string optimized_name = absl::StrCat(p, "_", "matmul");
 
     const NodeDef* matmul_fused_node = node_map.GetNode(optimized_name);
     ASSERT_NE(matmul_fused_node, nullptr);
@@ -902,9 +1269,10 @@ TEST_F(ArithmeticOptimizerTest, FoldConjugateTransposeIntoBatchMatMul) {
   Output trans_a = ops::ConjugateTranspose(s.WithOpName("trans_a"), a, perm);
   Output trans_b = ops::ConjugateTranspose(s.WithOpName("trans_b"), b, perm);
   Output matmul = ops::BatchMatMul(s.WithOpName("matmul"), trans_a, trans_b);
+  Output identity = ops::Identity(s.WithOpName("identity"), matmul);
 
   GrapplerItem item;
-  item.fetch = {"matmul"};
+  item.fetch = {"identity"};
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
 
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
@@ -915,10 +1283,10 @@ TEST_F(ArithmeticOptimizerTest, FoldConjugateTransposeIntoBatchMatMul) {
   OptimizeTwice(&optimizer, &item, &output);
 
   NodeMap node_map(&output);
-  EXPECT_EQ(output.node_size(), 11);
+  EXPECT_EQ(output.node_size(), 12);
 
-  const string p = "ArithmeticOptimizer/FoldTransposeIntoMatMul";
-  const string optimized_name = absl::StrCat(p, "_", "matmul");
+  const std::string p = "ArithmeticOptimizer/FoldTransposeIntoMatMul";
+  const std::string optimized_name = absl::StrCat(p, "_", "matmul");
 
   const NodeDef* optimized_matmul = node_map.GetNode(optimized_name);
   ASSERT_NE(optimized_matmul, nullptr);
@@ -934,37 +1302,45 @@ TEST_F(ArithmeticOptimizerTest, FoldConjugateTransposeIntoBatchMatMul) {
 }
 
 TEST_F(ArithmeticOptimizerTest, RemoveRedundantReshapeIdentityReshape) {
-  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output inputs =
-      ops::Placeholder(s, DT_FLOAT, ops::Placeholder::Shape({-1, 3, 28, 28}));
-  Output inputs_shape = ops::Shape(s, inputs);
-  // The target shape of the reshape is the concatenation of `batch_size` and
-  // [3,28,28].
-  Output batch_size = ops::Slice(s, inputs_shape, ops::Const(s, {0}, {1}),
-                                 ops::Const(s, {1}, {1}));
-  Output target_shape = ops::Concat(
-      s.WithOpName("target_shape"),
-      {batch_size, ops::Const(s, {3, 28, 28}, {3})}, ops::Const(s, {0}, {}));
-  Output reshape = ops::Reshape(s, inputs, target_shape);
-  Output outputs = ops::Identity(s.WithOpName("outputs"), reshape);
+  for (bool is_broadcastto : {false, true}) {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output inputs =
+        ops::Placeholder(s, DT_FLOAT, ops::Placeholder::Shape({-1, 3, 28, 28}));
+    Output inputs_shape = ops::Shape(s, inputs);
+    // The target shape of the reshape is the concatenation of `batch_size` and
+    // [3,28,28].
+    Output batch_size = ops::Slice(s, inputs_shape, ops::Const(s, {0}, {1}),
+                                   ops::Const(s, {1}, {1}));
+    Output target_shape = ops::Concat(
+        s.WithOpName("target_shape"),
+        {batch_size, ops::Const(s, {3, 28, 28}, {3})}, ops::Const(s, {0}, {}));
+    if (is_broadcastto) {
+      Output outputs = ops::Identity(s.WithOpName("outputs"),
+                                     ops::BroadcastTo(s, inputs, target_shape));
+    } else {
+      Output outputs = ops::Identity(s.WithOpName("outputs"),
+                                     ops::Reshape(s, inputs, target_shape));
+    }
 
-  GrapplerItem item;
-  item.fetch = {"outputs"};
-  TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({3, 3, 28, 28}));
-  auto tensors_expected =
-      EvaluateNodes(item.graph, item.fetch, {{"Placeholder", x_t}});
-  ASSERT_EQ(tensors_expected.size(), 1);
+    GrapplerItem item;
+    item.fetch = {"outputs"};
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({3, 3, 28, 28}));
+    auto tensors_expected =
+        EvaluateNodes(item.graph, item.fetch, {{"Placeholder", x_t}});
+    ASSERT_EQ(tensors_expected.size(), 1);
 
-  GraphDef output;
-  ArithmeticOptimizer optimizer;
-  EnableOnlyRemoveRedundantReshape(&optimizer);
-  OptimizeTwiceAndPrune(&optimizer, &item, &output);
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyRemoveRedundantReshape(&optimizer);
+    OptimizeTwiceAndPrune(&optimizer, &item, &output);
 
-  EXPECT_EQ(CountOpNodes(output, "Reshape"), 0);
-  auto tensors = EvaluateNodes(output, item.fetch, {{"Placeholder", x_t}});
-  ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+    EXPECT_EQ(CountOpNodes(output, "Reshape"), 0);
+    EXPECT_EQ(CountOpNodes(output, "BroadcastTo"), 0);
+    auto tensors = EvaluateNodes(output, item.fetch, {{"Placeholder", x_t}});
+    ASSERT_EQ(tensors.size(), 1);
+    test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+  }
 }
 
 TEST_F(ArithmeticOptimizerTest,
@@ -1107,51 +1483,106 @@ TEST_F(ArithmeticOptimizerTest,
 
   GrapplerItem item;
   item.fetch = {"outputs"};
-  TF_CHECK_OK(s.ToGraphDef(&item.graph));
-
-  GraphDef output;
-  ArithmeticOptimizer optimizer;
-  EnableOnlyRemoveRedundantReshape(&optimizer);
-  OptimizeTwiceAndPrune(&optimizer, &item, &output);
-
-  EXPECT_EQ(CountOpNodes(output, "Reshape"), 1);
+  Status s2 = s.ToGraphDef(&item.graph);
+  EXPECT_FALSE(s2.ok());
+  EXPECT_EQ(s2.code(), absl::StatusCode::kInvalidArgument);
 }
 
 TEST_F(ArithmeticOptimizerTest, RemoveRedundantReshapeCombineReshapes) {
-  // Converts an NCHW_VECT_C tensor to NHWC and then flattens it to 2D. The two
-  // reshapes should be combined.
-  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  Output nchw_vect_c =
-      ops::Placeholder(s.WithOpName("nchw_vect_c"), DT_INT8,
-                       ops::Placeholder::Shape({8, 3, 28, 28, 4}));
-  Output transpose =
-      ops::Transpose(s.WithOpName("transpose"), nchw_vect_c,
-                     ops::Const(s.WithOpName("perm"), {0, 2, 3, 1, 4}, {5}));
-  Output nhwc = ops::Reshape(
-      s.WithOpName("nhwc"), transpose,
-      ops::Const(s.WithOpName("nhwc_shape"), {8, 28, 28, 12}, {4}));
-  Output flatten = ops::Reshape(
-      s.WithOpName("flatten"), nhwc,
-      ops::Const(s.WithOpName("flatten_shape"), {8, 28 * 28 * 12}, {2}));
-  Output outputs = ops::Identity(s.WithOpName("outputs"), flatten);
+  for (bool include_unary_chain : {false, true}) {
+    // Converts an NCHW_VECT_C tensor to NHWC and then flattens it to 2D. The
+    // two reshapes should be combined.
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output nchw_vect_c =
+        ops::Placeholder(s.WithOpName("nchw_vect_c"), DT_FLOAT,
+                         ops::Placeholder::Shape({8, 3, 28, 28, 4}));
+    Output transpose =
+        ops::Transpose(s.WithOpName("transpose"), nchw_vect_c,
+                       ops::Const(s.WithOpName("perm"), {0, 2, 3, 1, 4}, {5}));
+    Output nhwc = ops::Reshape(
+        s.WithOpName("nhwc"), transpose,
+        ops::Const(
+            s.WithControlDependencies(nchw_vect_c).WithOpName("nhwc_shape"),
+            {8, 28, 28, 12}, {4}));
+    Output flatten = ops::Reshape(
+        s.WithOpName("flatten"),
+        (include_unary_chain ? ops::Cos(s.WithOpName("Cos"), nhwc) : nhwc),
+        ops::Const(s.WithOpName("flatten_shape"), {8, 28 * 28 * 12}, {2}));
+    Output output0 = ops::Identity(s.WithOpName("output0"), flatten);
+    Output output1 = ops::Identity(s.WithOpName("output1"), flatten);
 
-  GrapplerItem item;
-  item.fetch = {"outputs"};
-  TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  auto x_t = GenerateRandomTensor<DT_INT8>(TensorShape({8, 3, 28, 28, 4}));
-  item.feed = {{"nchw_vect_c", x_t}};
-  auto tensors_expected = EvaluateNodes(item.graph, item.fetch, item.feed);
-  ASSERT_EQ(tensors_expected.size(), 1);
+    GraphDef graph;
+    TF_CHECK_OK(s.ToGraphDef(&graph));
+    auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({8, 3, 28, 28, 4}));
+    auto eval =
+        EvaluateNodes(graph, {"output0", "nhwc"}, {{"nchw_vect_c", x_t}});
 
-  GraphDef output;
-  ArithmeticOptimizer optimizer;
-  EnableOnlyRemoveRedundantReshape(&optimizer);
-  OptimizeTwiceAndPrune(&optimizer, &item, &output);
+    ASSERT_EQ(eval.size(), 2);
+    auto expected_output_t = eval[0];
+    auto nhwc_t = eval[1];
 
-  EXPECT_EQ(CountOpNodes(output, "Reshape"), 1);
-  auto tensors = EvaluateNodes(output, item.fetch, item.feed);
-  ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorEqual<int8>(tensors[0], tensors_expected[0]);
+    {
+      GrapplerItem item;
+      item.graph = graph;
+      item.fetch = {"output0", "output1"};
+      item.feed = {{"nchw_vect_c", x_t}};
+
+      GraphDef output;
+      ArithmeticOptimizer optimizer;
+      EnableOnlyRemoveRedundantReshape(&optimizer);
+      OptimizeTwiceAndPrune(&optimizer, &item, &output);
+
+      EXPECT_EQ(CountOpNodes(output, "Reshape"), 1);
+      auto tensors = EvaluateNodes(output, item.fetch, item.feed);
+      ASSERT_EQ(tensors.size(), 2);
+      test::ExpectTensorEqual<float>(tensors[0], expected_output_t);
+      test::ExpectTensorEqual<float>(tensors[1], expected_output_t);
+    }
+
+    // Test when the first reshape node output is the feed tensor.
+    // (Expected no reshape removal to happen.)
+    {
+      GrapplerItem item;
+      item.graph = graph;
+      item.fetch = {"output0", "output1"};
+      item.feed = {{"nhwc", nhwc_t}};
+
+      GraphDef output;
+      ArithmeticOptimizer optimizer;
+      EnableOnlyRemoveRedundantReshape(&optimizer);
+      OptimizeTwiceAndPrune(&optimizer, &item, &output);
+
+      EXPECT_EQ(CountOpNodes(output, "Reshape"), 2);
+      auto tensors = EvaluateNodes(output, item.fetch, item.feed);
+      ASSERT_EQ(tensors.size(), 2);
+      test::ExpectTensorEqual<float>(tensors[0], expected_output_t);
+      test::ExpectTensorEqual<float>(tensors[1], expected_output_t);
+    }
+
+    // Test when the first reshape node output is consumed by multiple nodes
+    // (Expected no reshape removal to happen.)
+    {
+      Output output2 = ops::Identity(s.WithOpName("output2"), nhwc);
+      GraphDef graph;
+      TF_CHECK_OK(s.ToGraphDef(&graph));
+      GrapplerItem item;
+      item.graph = graph;
+      item.fetch = {"output0", "output1", "output2"};
+      item.feed = {{"nchw_vect_c", x_t}};
+
+      GraphDef output;
+      ArithmeticOptimizer optimizer;
+      EnableOnlyRemoveRedundantReshape(&optimizer);
+      OptimizeTwiceAndPrune(&optimizer, &item, &output);
+
+      EXPECT_EQ(CountOpNodes(output, "Reshape"), 2);
+      auto tensors = EvaluateNodes(output, item.fetch, item.feed);
+      ASSERT_EQ(tensors.size(), 3);
+      test::ExpectTensorEqual<float>(tensors[0], expected_output_t);
+      test::ExpectTensorEqual<float>(tensors[1], expected_output_t);
+      test::ExpectTensorEqual<float>(tensors[2], nhwc_t);
+    }
+  }
 }
 
 TEST_F(ArithmeticOptimizerTest, ReorderTransposeCastProducerIsCast) {
@@ -1291,7 +1722,7 @@ TEST_F(ArithmeticOptimizerTest, ReorderTransposeCastProducerIsTranspose) {
   auto tensors =
       EvaluateNodes(item.graph, item.fetch, {{"Placeholder", input_t}});
   ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorEqual<uint8>(tensors[0], tensors_expected[0]);
+  test::ExpectTensorEqual<uint8_t>(tensors[0], tensors_expected[0]);
 }
 
 TEST_F(ArithmeticOptimizerTest, ReorderTransposeReverseCast) {
@@ -1429,12 +1860,43 @@ TEST_F(ArithmeticOptimizerTest, RemoveIdentityTransposes) {
   EnableOnlyRemoveIdentityTranspose(&optimizer);
   OptimizeAndPrune(&optimizer, &item, &output);
 
-  std::set<string> nodes_after_optimization;
+  std::set<std::string> nodes_after_optimization;
   for (const NodeDef& node : output.node()) {
     nodes_after_optimization.insert(node.name());
   }
   EXPECT_EQ(nodes_after_optimization,
-            std::set<string>({"id1", "id2", "inputs_shape", "inputs"}));
+            std::set<std::string>({"id1", "id2", "inputs_shape", "inputs"}));
+}
+
+TEST_F(ArithmeticOptimizerTest, RemoveIdentityConjugateTransposes) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output re = ops::Const(s.WithOpName("re"), {1.0f, 2.0f, 3.0f, 4.0f}, {2, 2});
+  Output im = ops::Const(s.WithOpName("im"), {5.0f, 6.0f, 7.0f, 8.0f}, {2, 2});
+  Output z = ops::Complex(s.WithOpName("z"), re, im);
+  Output perm = ops::Const(s.WithOpName("perm"), {0, 1}, {2});
+  Output transpose = ops::ConjugateTranspose(s.WithOpName("trans"), z, perm);
+  Output id = ops::Identity(s.WithOpName("id"), transpose);
+
+  GrapplerItem item;
+  item.fetch = {"id"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyRemoveIdentityTranspose(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &output);
+  NodeMap node_map(&output);
+
+  EXPECT_EQ(output.node_size(), 5);
+
+  const std::string p = "ArithmeticOptimizer/RemoveIdentityTranspose";
+  const std::string optimized_name = absl::StrCat(p, "_", "trans");
+
+  const NodeDef* conj = node_map.GetNode(optimized_name);
+  ASSERT_NE(conj, nullptr);
+  EXPECT_EQ(conj->op(), "Conj");
+  ASSERT_EQ(conj->input_size(), 1);
+  EXPECT_EQ(conj->input(0), "z");
 }
 
 TEST_F(ArithmeticOptimizerTest, RemoveIdentityTransposesMultipleOutputs) {
@@ -1563,7 +2025,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveIdentityTransposesThroughChain) {
   EnableOnlyRemoveIdentityTranspose(&optimizer);
   OptimizeAndPrune(&optimizer, &item, &output);
 
-  std::set<string> nodes_after_optimization;
+  std::set<std::string> nodes_after_optimization;
   for (const NodeDef& node : output.node()) {
     nodes_after_optimization.insert(node.name());
     if (node.name() == "id") {
@@ -1576,7 +2038,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveIdentityTransposesThroughChain) {
     }
   }
   EXPECT_EQ(nodes_after_optimization,
-            std::set<string>({"id", "id1", "inputs_shape", "inputs"}));
+            std::set<std::string>({"id", "id1", "inputs_shape", "inputs"}));
 }
 
 TEST_F(ArithmeticOptimizerTest, FoldMulToTransposeConv) {
@@ -1739,12 +2201,14 @@ TEST_F(ArithmeticOptimizerTest, OptimizeCastMulTransposeConv) {
   NodeMap node_map(&output);
 
   // Expected names for reordered cast and transpose.
-  const string p = "ArithmeticOptimizer/ReorderCastLikeAndValuePreserving_";
-  const string optimized_cast_name = absl::StrCat(p, "float_Cast");
-  const string optimized_transpose_name = absl::StrCat(p, "uint8_Transpose");
+  const std::string p =
+      "ArithmeticOptimizer/ReorderCastLikeAndValuePreserving_";
+  const std::string optimized_cast_name = absl::StrCat(p, "float_Cast");
+  const std::string optimized_transpose_name =
+      absl::StrCat(p, "uint8_Transpose");
 
   // Expected names for folded multiply and conv.
-  const string optimized_weights =
+  const std::string optimized_weights =
       "ArithmeticOptimizer/FoldMultiplyIntoConv_scaled_Conv2D_weights";
 
   const NodeDef* inputs_node = node_map.GetNode("Placeholder");
@@ -1800,9 +2264,10 @@ TEST_F(ArithmeticOptimizerTest, OptimizeMultipleMulTransposeConv) {
   NodeMap node_map(&output);
 
   using absl::StrCat;
-  const string p = "ArithmeticOptimizer/FoldMultiplyIntoConv_";
-  const string optimized_weights = StrCat(p, "scaled_Conv2D_weights");
-  const string optimized_weights_1 = StrCat(p, "scaled_Conv2D_1_weights_1");
+  const std::string p = "ArithmeticOptimizer/FoldMultiplyIntoConv_";
+  const std::string optimized_weights = StrCat(p, "scaled_Conv2D_weights");
+  const std::string optimized_weights_1 =
+      StrCat(p, "scaled_Conv2D_1_weights_1");
 
   const NodeDef* weights_node = node_map.GetNode(optimized_weights);
   const NodeDef* weights_node_1 = node_map.GetNode(optimized_weights_1);
@@ -1851,7 +2316,7 @@ TEST_F(ArithmeticOptimizerTest, CombineBitcasts) {
 
   auto tensors = EvaluateNodes(output, item.fetch, item.feed);
   ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorEqual<int8>(tensors[0], tensors_expected[0]);
+  test::ExpectTensorEqual<int8_t>(tensors[0], tensors_expected[0]);
 }
 
 TEST_F(ArithmeticOptimizerTest, CombineAndRemoveBitcasts) {
@@ -1885,7 +2350,7 @@ TEST_F(ArithmeticOptimizerTest, CombineAndRemoveBitcasts) {
 
   auto tensors = EvaluateNodes(output, item.fetch, item.feed);
   ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorEqual<int8>(tensors[0], tensors_expected[0]);
+  test::ExpectTensorEqual<int8_t>(tensors[0], tensors_expected[0]);
 }
 
 TEST_F(ArithmeticOptimizerTest, RemoveRedundantCast) {
@@ -1918,7 +2383,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveRedundantCast) {
 
   auto tensors = EvaluateNodes(output, item.fetch, item.feed);
   ASSERT_EQ(tensors.size(), 1);
-  test::ExpectTensorEqual<int8>(tensors[0], tensors_expected[0]);
+  test::ExpectTensorEqual<int8_t>(tensors[0], tensors_expected[0]);
 }
 
 TEST_F(ArithmeticOptimizerTest, AddOpsRewriteAddOpsOfIdenticalShape) {
@@ -1941,7 +2406,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteAddOpsOfIdenticalShape) {
   auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto b_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto c_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -2013,7 +2478,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMultiplePasses) {
   auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto y_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto z_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}, {"x", x_t}, {"y", y_t}, {"z", z_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -2091,7 +2556,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteAddInputMultipleTimes) {
   auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto b_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto c_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -2152,7 +2617,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteAddOpsOfSymbolicallyEqualShape) {
   TF_CHECK_OK(s.ToGraphDef(&item.graph));
 
   auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
-  std::vector<std::pair<string, Tensor>> feed = {{"input", x_t}};
+  std::vector<std::pair<std::string, Tensor>> feed = {{"input", x_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
 
@@ -2222,7 +2687,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCast) {
   auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32}));
   auto y_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32, 32}));
   auto z_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32, 32, 32}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}, {"x", x_t}, {"y", y_t}, {"z", z_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -2248,12 +2713,15 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCast) {
   NodeMap node_map(&output);
 
   // expected names of outer and inner nodes
-  string outer_add_name = "ArithmeticOptimizer/AddOpsRewrite_AddAll";
-  string outer_0_add_name =
+  std::string outer_add_name = "ArithmeticOptimizer/AddOpsRewrite_AddAll";
+  std::string outer_0_add_name =
       "ArithmeticOptimizer/AddOpsRewrite_Internal_0_AddAll";
-  string inner_0_add_name = "ArithmeticOptimizer/AddOpsRewrite_Leaf_0_AddAll";
-  string inner_1_add_name = "ArithmeticOptimizer/AddOpsRewrite_Leaf_1_AddAll";
-  string inner_2_add_name = "ArithmeticOptimizer/AddOpsRewrite_Leaf_2_AddAll";
+  std::string inner_0_add_name =
+      "ArithmeticOptimizer/AddOpsRewrite_Leaf_0_AddAll";
+  std::string inner_1_add_name =
+      "ArithmeticOptimizer/AddOpsRewrite_Leaf_1_AddAll";
+  std::string inner_2_add_name =
+      "ArithmeticOptimizer/AddOpsRewrite_Leaf_2_AddAll";
 
   // Add [a, x] first
   const NodeDef* add_ax_node = node_map.GetNode(inner_0_add_name);
@@ -2282,7 +2750,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCast) {
   // Then add results together starting from smaller shapes [a, x] + [b, y]
   const NodeDef* outer_0_node = node_map.GetNode(outer_0_add_name);
   ASSERT_NE(outer_0_node, nullptr);
-  EXPECT_EQ(outer_0_node->op(), "Add");
+  EXPECT_EQ(outer_0_node->op(), "AddV2");
   ASSERT_EQ(outer_0_node->input_size(), 2);
   EXPECT_EQ(outer_0_node->input(0), inner_0_add_name);
   EXPECT_EQ(outer_0_node->input(1), inner_1_add_name);
@@ -2290,7 +2758,7 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCast) {
   // And finally top level Add node
   const NodeDef* outer_node = node_map.GetNode(outer_add_name);
   ASSERT_NE(outer_node, nullptr);
-  EXPECT_EQ(outer_node->op(), "Add");
+  EXPECT_EQ(outer_node->op(), "AddV2");
   ASSERT_EQ(outer_node->input_size(), 2);
   EXPECT_EQ(outer_node->input(0), outer_0_add_name);
   EXPECT_EQ(outer_node->input(1), inner_2_add_name);
@@ -2335,7 +2803,8 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCastWithSymbolicShapes) {
 
   auto s_t = GenerateRandomTensor<DT_DOUBLE>(TensorShape({8, 1, 1}));
   auto v_t = GenerateRandomTensor<DT_DOUBLE>(TensorShape({1, 32, 32}));
-  std::vector<std::pair<string, Tensor>> feed = {{"small", s_t}, {"v", v_t}};
+  std::vector<std::pair<std::string, Tensor>> feed = {{"small", s_t},
+                                                      {"v", v_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
 
@@ -2356,13 +2825,14 @@ TEST_F(ArithmeticOptimizerTest, AddOpsRewriteMinimizeBCastWithSymbolicShapes) {
   NodeMap node_map(&output);
 
   // expected names of outer and inner nodes
-  string outer_add_name = "ArithmeticOptimizer/AddOpsRewrite_Add_abc";
-  string inner_add_name = "ArithmeticOptimizer/AddOpsRewrite_Leaf_0_Add_abc";
+  std::string outer_add_name = "ArithmeticOptimizer/AddOpsRewrite_Add_abc";
+  std::string inner_add_name =
+      "ArithmeticOptimizer/AddOpsRewrite_Leaf_0_Add_abc";
 
   // outer Add node
   const NodeDef* outer_add = node_map.GetNode(outer_add_name);
   ASSERT_NE(outer_add, nullptr);
-  EXPECT_EQ(outer_add->op(), "Add");
+  EXPECT_EQ(outer_add->op(), "AddV2");
   ASSERT_EQ(outer_add->input_size(), 2);
   EXPECT_EQ(outer_add->input(0), inner_add_name);
   EXPECT_EQ(outer_add->input(1), "b");
@@ -2414,7 +2884,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveNegation) {
 
   auto x_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
   auto y_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
-  std::vector<std::pair<string, Tensor>> feed = {{"x", x_t}, {"y", y_t}};
+  std::vector<std::pair<std::string, Tensor>> feed = {{"x", x_t}, {"y", y_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
 
@@ -2447,7 +2917,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveNegation) {
       EXPECT_EQ(node.input(1), "y");
     } else if (node.name() == "Sub_x_negy") {
       ++found;
-      EXPECT_EQ(node.op(), "Add");
+      EXPECT_EQ(node.op(), "AddV2");
       ASSERT_EQ(node.input_size(), 2);
       EXPECT_EQ(node.input(0), "x");
       EXPECT_EQ(node.input(1), "y");
@@ -2590,38 +3060,51 @@ TEST_F(ArithmeticOptimizerTest, ConvertSqrtDivToRsqrtMulExcludeFloorDiv) {
 }
 
 TEST_F(ArithmeticOptimizerTest, FuseSquaredDiff) {
-  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
-  auto x = ops::Const(s.WithOpName("x"), {1.0f, 2.0f}, {1, 2});
-  auto y = ops::Const(s.WithOpName("y"), {3.0f, 4.0f}, {1, 2});
-  Output sub_x_y = ops::Sub(s.WithOpName("sub_x_y"), x, y);
-  Output square_sub_x_y = ops::Square(s.WithOpName("output"), sub_x_y);
+  for (bool is_complex : {false, true}) {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output x = ops::Const(s.WithOpName("x"), {1.0f, 2.0f}, {1, 2});
+    Output y = ops::Const(s.WithOpName("y"), {3.0f, 4.0f}, {1, 2});
+    Output complex_x = ops::Complex(s.WithOpName("complex_x"), x, x);
+    Output complex_y = ops::Complex(s.WithOpName("complex_y"), y, y);
+    Output sub_x_y =
+        is_complex ? ops::Sub(s.WithOpName("sub_x_y"), complex_x, complex_y)
+                   : ops::Sub(s.WithOpName("sub_x_y"), x, y);
+    Output square_sub_x_y = ops::Square(s.WithOpName("output"), sub_x_y);
 
-  GrapplerItem item;
-  item.fetch = {"output"};
-  TF_CHECK_OK(s.ToGraphDef(&item.graph));
-  const auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
-  ASSERT_EQ(tensors_expected.size(), 1);
+    GrapplerItem item;
+    item.fetch = {"output"};
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    const auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+    ASSERT_EQ(tensors_expected.size(), 1);
 
-  GraphDef output;
-  ArithmeticOptimizer optimizer;
-  EnableOnlyFuseSquaredDiff(&optimizer);
-  OptimizeAndPrune(&optimizer, &item, &output);
-  const auto tensors = EvaluateNodes(output, item.fetch);
-  ASSERT_EQ(tensors.size(), 1);
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyFuseSquaredDiff(&optimizer);
+    OptimizeAndPrune(&optimizer, &item, &output);
+    const auto tensors = EvaluateNodes(output, item.fetch);
+    ASSERT_EQ(tensors.size(), 1);
 
-  test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
-  EXPECT_EQ(output.node_size(), item.graph.node_size());
-  for (int i = 0; i < output.node_size(); ++i) {
-    const NodeDef& node = output.node(i);
-    if (node.name() == "output") {
-      EXPECT_EQ(node.op(), "Identity");
-      ASSERT_EQ(node.input_size(), 1);
-      EXPECT_EQ(node.input(0), "sub_x_y");
-    } else if (node.name() == "sub_x_y") {
-      EXPECT_EQ(node.op(), "SquaredDifference");
-      ASSERT_EQ(node.input_size(), 2);
-      EXPECT_EQ(node.input(0), "x");
-      EXPECT_EQ(node.input(1), "y");
+    if (is_complex) {
+      test::ExpectTensorNear<std::complex<float>>(tensors[0],
+                                                  tensors_expected[0], 1e-6);
+      EXPECT_EQ(output.node_size(), item.graph.node_size());
+    } else {
+      test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+      // The two unused Complex nodes should get pruned.
+      EXPECT_EQ(output.node_size(), item.graph.node_size() - 2);
+    }
+    for (int i = 0; i < output.node_size(); ++i) {
+      const NodeDef& node = output.node(i);
+      if (node.name() == "output") {
+        EXPECT_EQ(node.op(), is_complex ? "Square" : "Identity");
+        ASSERT_EQ(node.input_size(), 1);
+        EXPECT_EQ(node.input(0), "sub_x_y");
+      } else if (node.name() == "sub_x_y") {
+        EXPECT_EQ(node.op(), is_complex ? "Sub" : "SquaredDifference");
+        ASSERT_EQ(node.input_size(), 2);
+        EXPECT_EQ(node.input(0), is_complex ? "complex_x" : "x");
+        EXPECT_EQ(node.input(1), is_complex ? "complex_y" : "y");
+      }
     }
   }
 }
@@ -2893,7 +3376,7 @@ TEST_F(ArithmeticOptimizerTest, MinimizeBroadcasts_SimpleSwap) {
   auto a_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32}));
   auto b_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32, 32}));
   auto c_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -2955,7 +3438,7 @@ TEST_F(ArithmeticOptimizerTest, MinimizeBroadcasts_FlattenTallGraph) {
   auto c_t = GenerateRandomTensor<DT_DOUBLE>(TensorShape({32}));
   auto d_t = GenerateRandomTensor<DT_DOUBLE>(TensorShape({32}));
   auto e_t = GenerateRandomTensor<DT_DOUBLE>(TensorShape({32}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}, {"d", d_t}, {"e", e_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -3032,7 +3515,7 @@ TEST_F(ArithmeticOptimizerTest, MinimizeBroadcasts_BuildTreeUp) {
   auto b_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32}));
   auto c_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32}));
   auto d_t = GenerateRandomTensor<DT_FLOAT>(TensorShape({32, 32}));
-  std::vector<std::pair<string, Tensor>> feed = {
+  std::vector<std::pair<std::string, Tensor>> feed = {
       {"a", a_t}, {"b", b_t}, {"c", c_t}, {"D", d_t}};
   auto tensors_expected = EvaluateNodes(item.graph, item.fetch, feed);
   ASSERT_EQ(tensors_expected.size(), 1);
@@ -3564,7 +4047,7 @@ TEST_F(ArithmeticOptimizerTest, OptimizeArgMaxOrArgMinOfMonotonicElementWise) {
   const auto tensors = EvaluateNodes(output, item.fetch);
   ASSERT_EQ(tensors.size(), 1);
 
-  test::ExpectTensorEqual<int64>(tensors[0], tensors_expected[0]);
+  test::ExpectTensorEqual<int64_t>(tensors[0], tensors_expected[0]);
   EXPECT_EQ(output.node_size(), item.graph.node_size() - 1);
   // Check if the inputs are switched
   int required_node_count = 0;
@@ -3583,6 +4066,230 @@ TEST_F(ArithmeticOptimizerTest, OptimizeArgMaxOrArgMinOfMonotonicElementWise) {
     }
   }
   EXPECT_EQ(required_node_count, 2);
+}
+
+// The following tests verify that ArgMax/ArgMin is not hoisted through ops
+// that are non-injective in float32.  Each op below can map two distinct
+// inputs to the same output (saturation, overflow, or clamp), so removing
+// the op from the ArgMax/ArgMin graph would change the result.  Each test
+// runs the optimizer exactly once and compares the result against the
+// untouched input graph with the name-sorted CompareGraphs helper: both the
+// optimizer itself and a follow-up ModelPruner pass topologically sort the
+// graph, which can reorder nodes and break an index-by-index comparison
+// even when no rewrite fired.
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Tanh) {
+  // tanh saturates to 1.0 in float32 for inputs >= ~9, so tanh([10, 20])
+  // produces equal outputs; the argmax of the transformed values differs
+  // from the argmax of the original values.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {10.0f, 20.0f}, {1, 2});
+  Output tanh_op = ops::Tanh(s.WithOpName("tanh"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), tanh_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  // The graph must not be rewritten: Tanh is non-injective over float32.
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Exp) {
+  // Exp overflows to +inf in float32 for inputs above ~89; two distinct
+  // large inputs produce equal +inf outputs.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {100.0f, 200.0f}, {1, 2});
+  Output exp_op = ops::Exp(s.WithOpName("exp"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), exp_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Sigmoid) {
+  // Sigmoid saturates to 1.0 in float32 for large positive inputs.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {20.0f, 40.0f}, {1, 2});
+  Output sigmoid_op = ops::Sigmoid(s.WithOpName("sigmoid"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), sigmoid_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Erf) {
+  // Erf saturates to 1.0 in float32 for inputs beyond ~3.5.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {4.0f, 8.0f}, {1, 2});
+  Output erf_op = ops::Erf(s.WithOpName("erf"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), erf_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMinOfSaturatingOpIsNotOptimized_Elu) {
+  // Elu saturates to -1.0 for sufficiently large negative inputs because
+  // exp(x) underflows to 0 in float32.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {-20.0f, -100.0f}, {1, 2});
+  Output elu_op = ops::Elu(s.WithOpName("elu"), x);
+  Output arg_min = ops::ArgMin(s.WithOpName("arg_min"), elu_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_min);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Relu6) {
+  // Relu6 clamps all inputs above 6 to exactly 6.0.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {7.0f, 100.0f}, {1, 2});
+  Output relu6_op = ops::Relu6(s.WithOpName("relu6"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), relu6_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+// Sinh overflows to +/-inf in float32 for |x| above ~89, so two distinct
+// large inputs can produce equal outputs; the op must not be removed from
+// ArgMax/ArgMin inputs.
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfSaturatingOpIsNotOptimized_Sinh) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {100.0f, 200.0f}, {1, 2});
+  Output sinh_op = ops::Sinh(s.WithOpName("sinh"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), sinh_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  CompareGraphs(item.graph, output);
+}
+
+// For value-producing reductions such as Max, plain monotonicity is
+// sufficient: max(tanh(x)) == tanh(max(x)) holds even where tanh saturates,
+// so the rewrite must still fire for these ops.
+TEST_F(ArithmeticOptimizerTest,
+       MaxOfSaturatingMonotonicOpIsStillOptimized_Tanh) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {1.0f, 2.0f}, {1, 2});
+  Output tanh_op = ops::Tanh(s.WithOpName("tanh"), x);
+  Output reduce_max = ops::Max(s.WithOpName("reduce_max"), tanh_op, {0});
+  Output final_out = ops::Identity(s.WithOpName("final_out"), reduce_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+  ASSERT_EQ(tensors_expected.size(), 1);
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &output);
+  auto tensors = EvaluateNodes(output, item.fetch);
+  ASSERT_EQ(tensors.size(), 1);
+
+  test::ExpectTensorNear<float>(tensors[0], tensors_expected[0], 1e-6);
+  EXPECT_EQ(output.node_size(), item.graph.node_size());
+  // Check if the inputs are switched
+  int required_node_count = 0;
+  for (int i = 0; i < output.node_size(); ++i) {
+    const NodeDef& node = output.node(i);
+    if (node.name() == "tanh") {
+      EXPECT_EQ(node.op(), "Tanh");
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), "reduce_max");
+      ++required_node_count;
+    } else if (node.name() == "reduce_max") {
+      EXPECT_EQ(node.op(), "Max");
+      ASSERT_EQ(node.input_size(), 2);
+      EXPECT_EQ(node.input(0), "x");
+      ++required_node_count;
+    }
+  }
+  EXPECT_EQ(required_node_count, 2);
+}
+
+TEST_F(ArithmeticOptimizerTest, ArgMaxOfNonInjectiveOpIsNotOptimized_Relu) {
+  // Relu maps every negative input to 0.0.  When all elements of x are
+  // negative, ArgMax(Relu(x)) returns the first index while ArgMax(x)
+  // returns the index of the least-negative element.
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto x = ops::Const(s.WithOpName("x"), {-2.0f, -1.0f}, {1, 2});
+  Output relu_op = ops::Relu(s.WithOpName("relu"), x);
+  Output arg_max = ops::ArgMax(s.WithOpName("arg_max"), relu_op, 1);
+  Output final_out = ops::Identity(s.WithOpName("final_out"), arg_max);
+
+  GrapplerItem item;
+  item.fetch = {"final_out"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+  TF_EXPECT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  // The graph must not be rewritten: Relu is non-injective.
+  CompareGraphs(item.graph, output);
 }
 
 TEST_F(ArithmeticOptimizerTest,
@@ -3636,6 +4343,51 @@ TEST_F(ArithmeticOptimizerTest,
   ASSERT_EQ(tensors.size(), 1);
   test::ExpectTensorEqual<int>(tensors[0], tensors_expected[0]);
   test::ExpectTensorEqual<int>(tensors[0], Tensor(-2));
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       OptimizeMaxOrMinOfMonotonicElementWiseDoNotChangeSegmentMaxOrMinOps) {
+  constexpr absl::string_view kSegmentMaxOpName = "SegmentMax";
+  constexpr absl::string_view kUnsortedSegmentMaxOpName = "UnsortedSegmentMax";
+  constexpr absl::string_view kSegmentMinOpName = "SegmentMin";
+  constexpr absl::string_view kUnsortedSegmentMinOpName = "UnsortedSegmentMin";
+  constexpr absl::string_view segment_max_or_min_op_names[] = {
+      kSegmentMaxOpName, kUnsortedSegmentMaxOpName, kSegmentMinOpName,
+      kUnsortedSegmentMinOpName};
+  for (const absl::string_view segment_op_name : segment_max_or_min_op_names) {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Input x = ops::Const(s.WithOpName("x"), {-1.0f, 2.0f, -3.0f, 4.0f}, {2, 2});
+    Input segment_ids = ops::Const(s.WithOpName("x"), {0, 2}, {2});
+    Output relu = ops::Relu(s.WithOpName("relu"), x);
+    Output segment_op;
+    if (segment_op_name == kSegmentMaxOpName) {
+      segment_op =
+          ops::SegmentMax(s.WithOpName(segment_op_name), relu, segment_ids);
+    } else if (segment_op_name == kUnsortedSegmentMaxOpName) {
+      segment_op = ops::UnsortedSegmentMax(s.WithOpName(segment_op_name), relu,
+                                           segment_ids, 3);
+    } else if (segment_op_name == kSegmentMinOpName) {
+      segment_op =
+          ops::SegmentMin(s.WithOpName(segment_op_name), relu, segment_ids);
+    } else {
+      segment_op = ops::UnsortedSegmentMin(s.WithOpName(segment_op_name), relu,
+                                           segment_ids, 3);
+    }
+    Output final_out = ops::Identity(s.WithOpName("final_out"), segment_op);
+
+    GrapplerItem item;
+    item.fetch = {"relu", "final_out"};
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+    EXPECT_EQ(tensors_expected.size(), 2);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyOptimizeMaxOrMinOfMonotonic(&optimizer);
+    OptimizeTwice(&optimizer, &item, &output);
+
+    VerifyGraphsMatch(item.graph, output, __LINE__);
+  }
 }
 
 TEST_F(ArithmeticOptimizerTest,
@@ -4002,7 +4754,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveStackStridedSliceSameAxis) {
 
   GraphDef output;
   ArithmeticOptimizer optimizer;
-  EnableOnlyRemoveStackStridedSliceSameAxis(&optimizer);
+  EnableOnlyRemoveStackSliceSameAxis(&optimizer);
   OptimizeAndPrune(&optimizer, &item, &output);
 
   for (const auto& node : output.node()) {
@@ -4015,7 +4767,7 @@ TEST_F(ArithmeticOptimizerTest, RemoveStackStridedSliceSameAxis) {
     } else if (node.name() == "pc_slice_out") {
       ASSERT_EQ(node.input_size(), 1);
       EXPECT_EQ(node.input(0), "c");
-    } else if (str_util::EndsWith(node.name(), "_out")) {
+    } else if (absl::EndsWith(node.name(), "_out")) {
       ASSERT_EQ(node.input_size(), 1);
       EXPECT_EQ(
           absl::StrCat(node.input(0), "_out"),
@@ -4050,6 +4802,122 @@ TEST_F(ArithmeticOptimizerTest, RemoveStackStridedSliceSameAxis) {
                                  tensors_expected[fExpandedC]);
 }
 
+TEST_F(ArithmeticOptimizerTest, RemoveStackSimpleSliceSameAxis) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  auto a_in =
+      ops::Const(s.WithOpName("a_in"), {1.0f, 2.0f, 3.0f, 4.0f}, {2, 2});
+  auto b_in =
+      ops::Const(s.WithOpName("b_in"), {-1.0f, -2.0f, -3.0f, -4.0f}, {2, 2});
+  auto c_in =
+      ops::Const(s.WithOpName("c_in"), {5.0f, 6.0f, 7.0f, 8.0f}, {2, 2});
+  auto a = ops::PlaceholderWithDefault(s.WithOpName("a"), a_in,
+                                       PartialTensorShape({-1, -1}));
+  auto b = ops::PlaceholderWithDefault(s.WithOpName("b"), b_in,
+                                       PartialTensorShape({-1, -1}));
+  auto c = ops::PlaceholderWithDefault(s.WithOpName("c"), c_in,
+                                       PartialTensorShape({-1, -1}));
+  // stacked = tf.stack((a, b, c), axis=1).
+  // stacked.shape == [2, 3, 2] (a, b, c are stacked along new axis 1)
+  auto stacked =
+      ops::Stack(s.WithOpName("stacked"), {a.output, b.output, c.output},
+                 ops::Stack::Axis(1));
+  auto expanded_a = ops::ExpandDims(s.WithOpName("expanded_a"), a, {1});
+  auto expanded_b = ops::ExpandDims(s.WithOpName("expanded_b"), b, {1});
+  auto expanded_c = ops::ExpandDims(s.WithOpName("expanded_c"), c, {1});
+  auto begin_a = ops::Const(s.WithOpName("begin_a"), {0, 0, 0}, {3});
+  auto begin_b = ops::Const(s.WithOpName("begin_b"), {0, 1, 0}, {3});
+  auto begin_c = ops::Const(s.WithOpName("begin_c"), {0, 2, 0}, {3});
+  auto sizes_to_end = ops::Const(s.WithOpName("size"), {-1, 1, -1}, {3});
+
+  // stacked[:, 0:1, :]
+  auto pa_slice = ops::Identity(
+      s.WithOpName("pa_slice_out"),
+      ops::Slice(s.WithOpName("pa_slice"), stacked, begin_a, sizes_to_end));
+
+  // stacked[:, 1:2, :]
+  auto pb_slice = ops::Identity(
+      s.WithOpName("pb_slice_out"),
+      ops::Slice(s.WithOpName("pb_slice"), stacked, begin_b, sizes_to_end));
+
+  // stacked[:, 2:3, :]
+  auto pc_slice = ops::Identity(
+      s.WithOpName("pc_slice_out"),
+      ops::Slice(s.WithOpName("pc_slice"), stacked, begin_c, sizes_to_end));
+
+  GrapplerItem item;
+  item.fetch = {"a",
+                "b",
+                "c",
+                "pa_slice_out",
+                "pb_slice_out",
+                "pc_slice_out",
+                "expanded_a",
+                "expanded_b",
+                "expanded_c"};
+  enum FetchItem {
+    fA,
+    fB,
+    fC,
+    fASliceOut,
+    fBSliceOut,
+    fCSliceOut,
+    fExpandedA,
+    fExpandedB,
+    fExpandedC,
+  };
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+  auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+
+  // stacked[:, 0:1, :] == a.
+  test::ExpectTensorEqual<float>(tensors_expected[fASliceOut],
+                                 tensors_expected[fExpandedA]);
+  // stacked[:, 1:2, :] == b.
+  test::ExpectTensorEqual<float>(tensors_expected[fBSliceOut],
+                                 tensors_expected[fExpandedB]);
+  // stacked[:, 2:3, :] == c.
+  test::ExpectTensorEqual<float>(tensors_expected[fCSliceOut],
+                                 tensors_expected[fExpandedC]);
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyRemoveStackSliceSameAxis(&optimizer);
+  OptimizeAndPrune(&optimizer, &item, &output);
+
+  const std::string kExpandDimsNamePrefix(
+      "ArithmeticOptimizer/RemoveStackStridedSliceSameAxis_p");
+
+  for (const auto& node : output.node()) {
+    if (node.name() == "pa_slice_out") {
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), absl::StrCat(kExpandDimsNamePrefix, "a_slice"));
+    } else if (node.name() == "pb_slice_out") {
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), absl::StrCat(kExpandDimsNamePrefix, "b_slice"));
+    } else if (node.name() == "pc_slice_out") {
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), absl::StrCat(kExpandDimsNamePrefix, "c_slice"));
+    } else if (absl::StartsWith(node.name(), kExpandDimsNamePrefix)) {
+      EXPECT_EQ(node.op(), "ExpandDims");
+      // The input is "a", "b", or "c", as appropriate.
+      EXPECT_EQ(node.input(0),
+                node.name().substr(kExpandDimsNamePrefix.size(), 1));
+    }
+  }
+
+  auto tensors = EvaluateNodes(output, item.fetch);
+
+  // stacked[:, 0:1, :] == a.
+  test::ExpectTensorEqual<float>(tensors[fASliceOut],
+                                 tensors_expected[fExpandedA]);
+
+  // stacked[:, 1:2, :] == b.
+  test::ExpectTensorEqual<float>(tensors[fBSliceOut],
+                                 tensors_expected[fExpandedB]);
+  // stacked[:, 2:3, :] == c.
+  test::ExpectTensorEqual<float>(tensors[fCSliceOut],
+                                 tensors_expected[fExpandedC]);
+}
+
 TEST_F(ArithmeticOptimizerTest, SimplifyAggregationBFloat16) {
   tensorflow::Scope s = tensorflow::Scope::NewRootScope();
   Output x = ops::Const(s.WithOpName("x"), {1.0f, 2.0f}, {1, 2});
@@ -4074,6 +4942,166 @@ TEST_F(ArithmeticOptimizerTest, SimplifyAggregationBFloat16) {
   auto tensors = EvaluateNodes(output, item.fetch);
   ASSERT_EQ(tensors.size(), 1);
   test::ExpectTensorEqual<bfloat16>(tensors[0], tensors_expected[0]);
+}
+
+TEST_F(ArithmeticOptimizerTest, SimplifyEmbeddingLookup) {
+  for (DataType unique_idx_type : {DT_INT32, DT_INT64}) {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output embeddings = ops::Const(s.WithOpName("embeddings"),
+                                   {1.0f, 2.0f, 3.0f, 4.0f}, {2, 2});
+    Output segment_ids =
+        ops::Const(s.WithOpName("segment_ids"), {0, 1, 1, 2, 2, 2, 2});
+    Output indices = ops::Const(s.WithOpName("indices"), {0, 0, 1, 0, 1, 0, 1});
+    auto unique = ops::Unique(s.WithOpName("unique"), indices,
+                              /*attrs=*/{unique_idx_type});
+    Output ids = unique.y;
+    Output idx = unique.idx;
+    Output gathered_rows =
+        ops::Gather(s.WithOpName("gathered_rows"), embeddings, ids);
+    Output result = ops::SparseSegmentSum(s.WithOpName("result"), gathered_rows,
+                                          idx, segment_ids);
+    Output id = ops::Identity(s.WithOpName("id"), result);
+
+    GrapplerItem item;
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    item.fetch = {"id"};
+    auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+    ASSERT_EQ(tensors_expected.size(), 1);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlySimplifyEmbeddingLookup(&optimizer);
+    OptimizeAndPrune(&optimizer, &item, &output);
+
+    for (const auto& node : output.node()) {
+      if (node.name() == "result") {
+        EXPECT_EQ(node.input(0), "embeddings");
+        EXPECT_EQ(node.input(1), "indices");
+      }
+      EXPECT_NE(node.op(), "Unique");
+      EXPECT_NE(node.op(), "Gather");
+    }
+
+    auto tensors = EvaluateNodes(output, item.fetch);
+    ASSERT_EQ(tensors.size(), 1);
+    test::ExpectTensorEqual<float>(tensors[0], tensors_expected[0]);
+  }
+}
+
+TEST_F(ArithmeticOptimizerTest, SimplifyResourceEmbeddingLookup) {
+  for (DataType unique_idx_type : {DT_INT32, DT_INT64}) {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output embeddings = ops::Const(s.WithOpName("embeddings"),
+                                   {1.0f, 2.0f, 3.0f, 4.0f}, {2, 2});
+    Output segment_ids =
+        ops::Const(s.WithOpName("segment_ids"), {0, 1, 1, 2, 2, 2, 2});
+    Output indices = ops::Const(s.WithOpName("indices"), {0, 0, 1, 0, 1, 0, 1});
+    auto unique = ops::Unique(s.WithOpName("unique"), indices,
+                              /*attrs=*/{unique_idx_type});
+    Output ids = unique.y;
+    Output idx = unique.idx;
+
+    auto var =
+        ops::VarHandleOp(s.WithOpName("var"), DT_FLOAT, TensorShape({2, 2}));
+    ops::AssignVariableOp assign_op(s.WithOpName("assign_var_handle"), var,
+                                    embeddings);
+
+    Output gathered_rows = ops::ResourceGather(
+        s.WithOpName("gathered_rows")
+            .WithControlDependencies(std::vector<Operation>{assign_op}),
+        var, ids, DT_FLOAT);
+    gathered_rows.node()->AddAttr("_class", {"test_class"});
+    Output result =
+        ops::SparseSegmentSum(s.WithOpName("result").WithControlDependencies(
+                                  std::vector<Operation>{assign_op}),
+                              gathered_rows, idx, segment_ids);
+    Output id = ops::Identity(s.WithOpName("id"), result);
+
+    GrapplerItem item;
+    item.init_ops.push_back("assign_var_handle");
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    item.fetch = {"id"};
+    auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+    ASSERT_EQ(tensors_expected.size(), 1);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlySimplifyEmbeddingLookup(&optimizer);
+    OptimizeAndPrune(&optimizer, &item, &output);
+    bool read_var_node_found = false;
+    for (const auto& node : output.node()) {
+      if (node.name() == "result") {
+        EXPECT_EQ(
+            node.input(0),
+            "ArithmeticOptimizer/SimplifyEmbeddingLookupStage_ReadVar_result");
+        EXPECT_EQ(node.input(1), "indices");
+      }
+      if (node.op() == "ReadVariableOp") {
+        read_var_node_found = true;
+        EXPECT_EQ(node.attr().at("_class").list().s(0), "test_class");
+      }
+      EXPECT_NE(node.op(), "Unique");
+      EXPECT_NE(node.op(), "Gather");
+    }
+    EXPECT_TRUE(read_var_node_found);
+    // Add a control dependency to the ReadVar to do the AssignVar first. This
+    // shouldn't be an issue in actual use as variables are assumed initialized
+    // during setup.
+    for (int i = 0; i < output.node_size(); ++i) {
+      if (output.node(i).name() ==
+          "ArithmeticOptimizer/SimplifyEmbeddingLookupStage_ReadVar_result") {
+        output.mutable_node(i)->add_input("^assign_var_handle");
+      }
+    }
+
+    auto tensors = EvaluateNodes(output, item.fetch);
+    ASSERT_EQ(tensors.size(), 1);
+    test::ExpectTensorEqual<float>(tensors[0], tensors_expected[0]);
+  }
+}
+
+TEST_F(ArithmeticOptimizerTest, RemoveCastIntoSegmentReduction) {
+  for (DataType indices_type : {DT_INT32, DT_INT64}) {
+    for (DataType segment_ids_type : {DT_INT32, DT_INT64}) {
+      tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+      Output embeddings = ops::Const(s.WithOpName("embeddings"),
+                                     {1.0f, 2.0f, 3.0f, 4.0f}, {2, 2});
+      Output indices =
+          ops::Cast(s.WithOpName("cast_indices"),
+                    ops::Const(s.WithOpName("indices"), {0, 0, 1, 0, 1, 0, 1}),
+                    indices_type);
+      Output segment_ids = ops::Cast(
+          s.WithOpName("cast_segment_ids"),
+          ops::Const(s.WithOpName("segment_ids"), {0, 1, 1, 2, 2, 2, 2}),
+          segment_ids_type);
+      Output result = ops::SparseSegmentSum(s.WithOpName("result"), embeddings,
+                                            indices, segment_ids);
+      Output id = ops::Identity(s.WithOpName("id"), result);
+
+      GrapplerItem item;
+      TF_CHECK_OK(s.ToGraphDef(&item.graph));
+      item.fetch = {"id"};
+      auto tensors_expected = EvaluateNodes(item.graph, item.fetch);
+      ASSERT_EQ(tensors_expected.size(), 1);
+
+      GraphDef output;
+      ArithmeticOptimizer optimizer;
+      EnableOnlyRemoveCastIntoSegmentReduction(&optimizer);
+      OptimizeAndPrune(&optimizer, &item, &output);
+
+      for (const auto& node : output.node()) {
+        if (node.name() == "result") {
+          EXPECT_EQ(node.input(1), "indices");
+          EXPECT_EQ(node.input(2), "segment_ids");
+        }
+        EXPECT_NE(node.op(), "Cast");
+      }
+
+      auto tensors = EvaluateNodes(output, item.fetch);
+      ASSERT_EQ(tensors.size(), 1);
+      test::ExpectTensorEqual<float>(tensors[0], tensors_expected[0]);
+    }
+  }
 }
 
 }  // namespace grappler

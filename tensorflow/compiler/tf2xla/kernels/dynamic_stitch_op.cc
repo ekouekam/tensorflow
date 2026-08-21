@@ -15,17 +15,25 @@ limitations under the License.
 
 // XLA-specific dynamic stitch Op.
 
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
-#include "tensorflow/compiler/xla/client/xla_builder.h"
-#include "tensorflow/compiler/xla/literal_util.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/literal_util.h"
+#include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/types.pb.h"
 
 namespace tensorflow {
 namespace {
@@ -35,9 +43,9 @@ class DynamicStitchOp : public XlaOpKernel {
   explicit DynamicStitchOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {
     OP_REQUIRES(
         ctx, ctx->num_inputs() > 0,
-        errors::InvalidArgument("DynamicStitchOp: Must have some inputs"));
+        absl::InvalidArgumentError("DynamicStitchOp: Must have some inputs"));
     OP_REQUIRES(ctx, ctx->num_inputs() % 2 == 0,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "DynamicStitchOp: Must have even number of arguments"));
     // Compute expected input signature
     const int n = ctx->num_inputs() / 2;
@@ -72,13 +80,22 @@ class DynamicStitchOp : public XlaOpKernel {
       OP_REQUIRES_OK(ctx,
                      XLAShapeToTensorShape(indices_input[input_num].shape(),
                                            &indices_shape));
-      const TensorShape& data_shape = data_shapes[input_num];
-      OP_REQUIRES(
-          ctx, TensorShapeUtils::StartsWith(data_shape, indices_shape),
-          errors::InvalidArgument("data[", input_num,
-                                  "].shape = ", data_shape.DebugString(),
-                                  " does not start with indices[", input_num,
-                                  "].shape = ", indices_shape.DebugString()));
+      TensorShape& data_shape = data_shapes[input_num];
+      if (!TensorShapeUtils::StartsWith(data_shape, indices_shape)) {
+        // This happens when data shape is a dynamic shape with bound with
+        // indices_shape is a concrete shape. We use slice to reconcile the
+        // mismatch.
+        for (int64_t i = 0; i < indices_shape.dims(); ++i) {
+          data_shape.set_dim(i, indices_shape.dim_size(i));
+          data[input_num] = xla::SliceInDim(data[input_num], 0,
+                                            indices_shape.dim_size(i), 1, i);
+        }
+      }
+      OP_REQUIRES(ctx, TensorShapeUtils::StartsWith(data_shape, indices_shape),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "data[", input_num, "].shape = ",
+                      data_shape.DebugString(), " does not start with indices[",
+                      input_num, "].shape = ", indices_shape.DebugString())));
       OP_REQUIRES(
           ctx,
           input_num == 0 || SameExtraShape(data0_shape, indices0_shape,
@@ -113,9 +130,9 @@ class DynamicStitchOp : public XlaOpKernel {
       }
     }
     int number_of_indices = max_index + 1;
-    int64 result_rank = 1 + data0_shape.dims() - indices0_shape.dims();
+    int64_t result_rank = 1 + data0_shape.dims() - indices0_shape.dims();
     if (number_of_indices == 0) {
-      std::vector<int64> result_shape(result_rank);
+      std::vector<int64_t> result_shape(result_rank);
       for (int d = indices0_shape.dims(); d < data0_shape.dims(); d++) {
         result_shape[d - indices0_shape.dims() + 1] = data0_shape.dim_size(d);
       }
@@ -129,13 +146,17 @@ class DynamicStitchOp : public XlaOpKernel {
 
     // Construct the reverse mapping, for each index, of which slice of which
     // input it comes from.
-    std::vector<int32> src_input_vector(number_of_indices);
-    std::vector<int32> src_slice_vector(number_of_indices);
+    std::vector<int32_t> src_input_vector(number_of_indices);
+    std::vector<int32_t> src_slice_vector(number_of_indices);
     std::vector<bool> src_index_used(number_of_indices);
     int index_used_count = 0;
     for (int input_num = 0; input_num < indices.size(); input_num++) {
       for (int i = 0; i < indices[input_num].shape().dimensions(0); ++i) {
         int index = indices[input_num].Get<int>({i});
+        OP_REQUIRES(ctx, index >= 0,
+                    absl::InvalidArgumentError(
+                        absl::StrCat("indices[", index, "] is out of range")));
+
         src_input_vector[index] = input_num;
         src_slice_vector[index] = i;
         if (!src_index_used[index]) {
@@ -145,7 +166,7 @@ class DynamicStitchOp : public XlaOpKernel {
       }
     }
     OP_REQUIRES(ctx, index_used_count == number_of_indices,
-                errors::InvalidArgument("not all indices are used"));
+                absl::InvalidArgumentError("not all indices are used"));
 
     // Look up all the children expressions that represent the data
     // inputs.
@@ -169,9 +190,9 @@ class DynamicStitchOp : public XlaOpKernel {
 
     // Set up the vectors for slicing: the first dimension will vary
     // slice by slice, and the rest take the full common extra shape.
-    std::vector<int64> slice_start(result_rank);
-    std::vector<int64> slice_limit(result_rank);
-    std::vector<int64> stride(result_rank, 1);
+    std::vector<int64_t> slice_start(result_rank);
+    std::vector<int64_t> slice_limit(result_rank);
+    std::vector<int64_t> stride(result_rank, 1);
     for (int d = indices0_shape.dims(); d < data0_shape.dims(); d++) {
       slice_limit[1 + d - indices0_shape.dims()] = data0_shape.dim_size(d);
     }

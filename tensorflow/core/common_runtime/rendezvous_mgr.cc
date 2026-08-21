@@ -15,13 +15,19 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/rendezvous_mgr.h"
 
-#include <unordered_set>
+#include <cstdint>
+#include <functional>
+#include <utility>
 
+#include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "tensorflow/core/common_runtime/copy_tensor.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/framework/allocator.h"
+#include "tensorflow/core/framework/device_factory.h"
 #include "tensorflow/core/framework/types.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/strings/numbers.h"
@@ -29,6 +35,7 @@ limitations under the License.
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/profiler/lib/scoped_memory_debug_annotation.h"
 
 namespace tensorflow {
 
@@ -45,8 +52,20 @@ void SameWorkerRecvDone(const DeviceMgr* device_mgr,
   const bool dst_host =
       (recv_args.alloc_attrs.on_host() || parsed.dst.type == "CPU");
   if (src_host && dst_host) {
+    if (VLOG_IS_ON(3)) {
+      bool src_override =
+          send_args.alloc_attrs.on_host() && !(parsed.src.type == "CPU");
+      bool dst_override =
+          recv_args.alloc_attrs.on_host() && !(parsed.dst.type == "CPU");
+      if (src_override || dst_override) {
+        VLOG(3) << "Shortcut to keep tensor on host (src_override "
+                << src_override << " and dst_override " << dst_override
+                << ") tensor dtype:" << DataTypeString(in.dtype()) << " "
+                << parsed.FullKey();
+      }
+    }
     *out = in;
-    done(Status::OK());
+    done(absl::OkStatus());
     return;
   }
 
@@ -55,14 +74,15 @@ void SameWorkerRecvDone(const DeviceMgr* device_mgr,
   // checks happen inside CopyTensor::ViaDMA.
   if (!DataTypeCanUseMemcpy(in.dtype()) && in.dtype() != DT_VARIANT &&
       in.dtype() != DT_RESOURCE) {
-    done(errors::InvalidArgument(
-        "Non-DMA-safe ", DataTypeString(in.dtype()),
-        " tensor may not be copied from/to a device. Key: ", parsed.FullKey()));
+    done(absl::InvalidArgumentError(
+        absl::StrCat("Non-DMA-safe ", DataTypeString(in.dtype()),
+                     " tensor may not be copied from/to a device. Key: ",
+                     parsed.FullKey())));
     return;
   }
 
   Device* src_device;
-  Status s = device_mgr->LookupDevice(parsed.src_device, &src_device);
+  absl::Status s = device_mgr->LookupDevice(parsed.src_device, &src_device);
   if (!s.ok()) {
     done(s);
     return;
@@ -74,7 +94,9 @@ void SameWorkerRecvDone(const DeviceMgr* device_mgr,
     return;
   }
 
-  MEMDEBUG_CACHE_OP("SameWorkerRecvDone");
+  tsl::profiler::ScopedMemoryDebugAnnotation op_annotation(
+      "SameWorkerRecvDone", 0, "dynamic", in.dtype(),
+      [&in]() { return in.shape().DebugString(); });
   AllocatorAttributes attr = recv_args.alloc_attrs;
   attr.set_gpu_compatible(send_args.alloc_attrs.gpu_compatible() ||
                           recv_args.alloc_attrs.gpu_compatible());
@@ -83,13 +105,15 @@ void SameWorkerRecvDone(const DeviceMgr* device_mgr,
   if (in.dtype() != DT_VARIANT) {
     // Variants are handled by CopyTensor::ViaDMA.
     AllocationAttributes aa;
-    uint64 safe_alloc_frontier = dst_device->SafeAllocFrontier(0);
-    std::function<uint64()> freed_by_func = [dst_device,
-                                             &safe_alloc_frontier]() {
+    uint64_t safe_alloc_frontier = dst_device->SafeAllocFrontier(0);
+    std::function<uint64_t()> freed_by_func = [dst_device,
+                                               &safe_alloc_frontier]() {
       safe_alloc_frontier = dst_device->SafeAllocFrontier(safe_alloc_frontier);
       return safe_alloc_frontier;
     };
-    if (parsed.dst.type == "GPU" && safe_alloc_frontier > 0) {
+    if ((parsed.dst.type == "GPU" ||
+         DeviceFactory::IsPluggableDevice(parsed.dst.type)) &&
+        safe_alloc_frontier > 0) {
       // There's a timestamped allocator at work, so use it instead
       // of sync_dst_compute.
       aa.freed_by_func = &freed_by_func;
@@ -97,6 +121,12 @@ void SameWorkerRecvDone(const DeviceMgr* device_mgr,
     }
     Tensor copy(out_allocator, in.dtype(), in.shape(), aa);
     *out = copy;
+    if (in.shape().num_elements() > 0 && out->data() == nullptr) {
+      done(absl::ResourceExhaustedError(absl::StrCat(
+          "SameWorkerRecvDone unable to allocate output tensor. Key: ",
+          parsed.FullKey())));
+      return;
+    }
   }
 
   CopyTensor::ViaDMA(
@@ -112,12 +142,12 @@ void IntraProcessRecvAsyncImpl(const DeviceMgr* device_mgr,
                                RendezvousInterface::DoneCallback done) {
   VLOG(1) << "IntraProcessRendezvous Recv " << local << " " << parsed.FullKey();
 
-  MEMDEBUG_CACHE_OP("RecvAsync");
+  tsl::profiler::ScopedMemoryDebugAnnotation op_annotation("RecvAsync");
   // Recv the tensor from local_.
   local->RecvAsync(
       parsed, recv_args,
       [device_mgr, parsed, done = std::move(done)](
-          const Status& status, const Rendezvous::Args& send_args,
+          const absl::Status& status, const Rendezvous::Args& send_args,
           const Rendezvous::Args& recv_args, const Tensor& in,
           bool is_dead) mutable {
         // If "in" is an uninitialized tensor, do copy-construction to
@@ -126,7 +156,7 @@ void IntraProcessRecvAsyncImpl(const DeviceMgr* device_mgr,
         Tensor* out = in.IsInitialized() ? new Tensor : new Tensor(in);
 
         auto final_callback = [send_args, recv_args, out, is_dead,
-                               done = std::move(done)](const Status& s) {
+                               done = std::move(done)](const absl::Status& s) {
           done(s, send_args, recv_args, *out, is_dead);
           delete out;
         };
@@ -144,14 +174,16 @@ void IntraProcessRecvAsyncImpl(const DeviceMgr* device_mgr,
 
 RefCountedIntraProcessRendezvous::RefCountedIntraProcessRendezvous(
     const DeviceMgr* device_mgr)
-    : device_mgr_(device_mgr) {}
+    : device_mgr_(device_mgr),
+      local_(this, /* num_shards= */ device_mgr->NumDevices()) {}
 
-RefCountedIntraProcessRendezvous::~RefCountedIntraProcessRendezvous() {}
+RefCountedIntraProcessRendezvous::~RefCountedIntraProcessRendezvous() {
+  VLOG(5) << "Destructor of IntraProcessRendezvous: " << this;
+}
 
-Status RefCountedIntraProcessRendezvous::Send(const ParsedKey& key,
-                                              const Rendezvous::Args& args,
-                                              const Tensor& val,
-                                              const bool is_dead) {
+absl::Status RefCountedIntraProcessRendezvous::Send(
+    const ParsedKey& key, const Rendezvous::Args& args, const Tensor& val,
+    const bool is_dead) {
   VLOG(1) << "IntraProcessRendezvous Send " << this << " " << key.FullKey();
   return local_.Send(key, args, val, is_dead);
 }
@@ -163,20 +195,26 @@ void RefCountedIntraProcessRendezvous::RecvAsync(const ParsedKey& key,
   IntraProcessRecvAsyncImpl(device_mgr_, &local_, key, args, std::move(done));
 }
 
-void RefCountedIntraProcessRendezvous::StartAbort(const Status& s) {
+void RefCountedIntraProcessRendezvous::StartAbort(const absl::Status& s) {
+  VLOG(1) << "IntraProcessRendezvous start Abort " << this;
   local_.StartAbort(s);
+}
+
+absl::Status RefCountedIntraProcessRendezvous::GetLocalRendezvousStatus() {
+  return local_.status();
 }
 
 PrivateIntraProcessRendezvous::PrivateIntraProcessRendezvous(
     const DeviceMgr* device_mgr)
-    : device_mgr_(device_mgr) {}
+    : device_mgr_(device_mgr),
+      local_(nullptr, /* num_shards= */ device_mgr->NumDevices()) {}
 
 PrivateIntraProcessRendezvous::~PrivateIntraProcessRendezvous() {}
 
-Status PrivateIntraProcessRendezvous::Send(const ParsedKey& key,
-                                           const Rendezvous::Args& args,
-                                           const Tensor& val,
-                                           const bool is_dead) {
+absl::Status PrivateIntraProcessRendezvous::Send(const ParsedKey& key,
+                                                 const Rendezvous::Args& args,
+                                                 const Tensor& val,
+                                                 const bool is_dead) {
   DVLOG(1) << "IntraProcessRendezvous Send " << this << " " << key.FullKey();
   return local_.Send(key, args, val, is_dead);
 }
@@ -189,7 +227,7 @@ void PrivateIntraProcessRendezvous::RecvAsync(const ParsedKey& key,
   IntraProcessRecvAsyncImpl(device_mgr_, &local_, key, args, std::move(done));
 }
 
-void PrivateIntraProcessRendezvous::StartAbort(const Status& s) {
+void PrivateIntraProcessRendezvous::StartAbort(const absl::Status& s) {
   local_.StartAbort(s);
 }
 

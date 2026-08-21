@@ -22,6 +22,7 @@ limitations under the License.
 #include <map>
 #include <vector>
 
+#include "tensorflow/core/common_runtime/composite_device.h"
 #include "tensorflow/core/common_runtime/device_set.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/graph/costmodel.h"
@@ -36,7 +37,7 @@ struct SessionOptions;
 // calls.
 struct GraphOptimizationPassOptions {
   // Filled in by DirectSession for PRE_PLACEMENT optimizations. Can be empty.
-  string session_handle;
+  std::string session_handle;
   const SessionOptions* session_options = nullptr;
   const CostModel* cost_model = nullptr;
 
@@ -48,6 +49,11 @@ struct GraphOptimizationPassOptions {
   // workers.
   const DeviceSet* device_set = nullptr;  // Not owned.
 
+  // Maps from a CompositeDevice name to a list of underlying physical
+  // devices.
+  const std::vector<CompositeDevice*>* composite_devices =
+      nullptr;  // Not owned.
+
   // The graph to optimize, for optimization passes that run before
   // partitioning. Null for post-partitioning passes.
   // An optimization pass may replace *graph with a new graph object.
@@ -56,11 +62,29 @@ struct GraphOptimizationPassOptions {
   // Graphs for each partition, if running post-partitioning. Optimization
   // passes may alter the graphs, but must not add or remove partitions.
   // Null for pre-partitioning passes.
-  std::unordered_map<string, std::unique_ptr<Graph>>* partition_graphs =
+  std::unordered_map<std::string, std::unique_ptr<Graph>>* partition_graphs =
       nullptr;
 
   // Indicator of whether or not the graph was derived from a function.
   bool is_function_graph = false;
+  // Set when is_function_graph is true. The default device where the function
+  // runs. If nullptr, it runs on the local host.
+  const Device* default_function_device = nullptr;
+  // Set when is_function_graph is true. The function where the graph was
+  // derived. `graph` doesn't contain all the information in the function_def,
+  // e.g. function attributes.
+  const FunctionDef* function_def = nullptr;
+
+  // TODO(b/176491312): Remove this if shape inference on import flag is
+  // removed. If True, allows mlir roundtrip to run shape inference on import.
+  bool shape_inference_on_tfe_dialect_import = true;
+
+  // A unique filename prefix (using hostname, process ID, thread ID and
+  // timestamp) for graph dumps.
+  std::string debug_filename_prefix;
+
+  // Whether to enable tf2xla mlir bridge in compiling SavedModel.
+  bool enable_tf2xla_mlir_bridge = true;
 };
 
 // Optimization passes are implemented by inheriting from
@@ -68,14 +92,14 @@ struct GraphOptimizationPassOptions {
 class GraphOptimizationPass {
  public:
   virtual ~GraphOptimizationPass() {}
-  virtual Status Run(const GraphOptimizationPassOptions& options) = 0;
-  void set_name(const string& name) { name_ = name; }
-  string name() const { return name_; }
+  virtual absl::Status Run(const GraphOptimizationPassOptions& options) = 0;
+  void set_name(const std::string& name) { name_ = name; }
+  std::string name() const { return name_; }
 
  private:
-  // The name of the opitimization pass, which is the same as the inherited
+  // The name of the optimization pass, which is the same as the inherited
   // class name.
-  string name_;
+  std::string name_;
 };
 
 // The key is a 'phase' number. Phases are executed in increasing
@@ -104,8 +128,8 @@ class OptimizationPassRegistry {
 
   // Run all passes in grouping, ordered by phase, with the same
   // options.
-  Status RunGrouping(Grouping grouping,
-                     const GraphOptimizationPassOptions& options);
+  absl::Status RunGrouping(Grouping grouping,
+                           const GraphOptimizationPassOptions& options);
 
   // Returns the global registry of optimization passes.
   static OptimizationPassRegistry* Global();
@@ -116,6 +140,20 @@ class OptimizationPassRegistry {
 
  private:
   std::map<Grouping, GraphOptimizationPasses> groups_;
+
+  const char* GetGroupingName(Grouping grouping) const {
+    switch (grouping) {
+      case PRE_PLACEMENT:
+        return "pre_placement";
+      case POST_PLACEMENT:
+        return "post_placement";
+      case POST_REWRITE_FOR_EXEC:
+        return "post_rewrite_for_exec";
+      case POST_PARTITIONING:
+        return "post_partitioning";
+    }
+    return "unknown";
+  }
 };
 
 namespace optimization_registration {
@@ -125,7 +163,7 @@ class OptimizationPassRegistration {
   OptimizationPassRegistration(OptimizationPassRegistry::Grouping grouping,
                                int phase,
                                std::unique_ptr<GraphOptimizationPass> pass,
-                               string optimization_pass_name) {
+                               std::string optimization_pass_name) {
     pass->set_name(optimization_pass_name);
     OptimizationPassRegistry::Global()->Register(grouping, phase,
                                                  std::move(pass));

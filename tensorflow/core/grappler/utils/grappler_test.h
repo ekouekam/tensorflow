@@ -37,31 +37,37 @@ class GrapplerTest : public ::testing::Test {
   GrapplerTest();
 
  protected:
-  std::vector<Tensor> EvaluateNodes(
-      const GraphDef& graph, const std::vector<string>& node_names) const;
+  void DisableAllOptimizers();
+  void EnableAllOptimizers();
 
   std::vector<Tensor> EvaluateNodes(
-      const GraphDef& graph, const std::vector<string>& node_names,
-      const std::vector<std::pair<string, Tensor>>& inputs) const;
+      const GraphDef& graph, const std::vector<std::string>& node_names) const;
+
+  std::vector<Tensor> EvaluateNodes(
+      const GraphDef& graph, const std::vector<std::string>& node_names,
+      const std::vector<std::pair<std::string, Tensor>>& inputs) const;
 
   std::vector<Tensor> EvaluateFetchNodes(const GrapplerItem& item) const;
 
-  NodeDef* AddNode(const string& name, const string& op,
-                   const std::vector<string>& inputs,
-                   const std::vector<std::pair<string, AttrValue>>& attributes,
-                   GraphDef* graph) const;
+  NodeDef* AddNode(
+      const std::string& name, const std::string& op,
+      const std::vector<std::string>& inputs,
+      const std::vector<std::pair<std::string, AttrValue>>& attributes,
+      GraphDef* graph) const;
+
+  void DisableAllOptimizers(RewriterConfig* cfg);
 
   // Checks if two graphs are equal. Both graphs must have the same set of nodes
   // with the same inputs and attributes. Nodes can be in different order.
   //
   // NOTE: This function uses EXPECT/ASSERT macros to check node properties
-  // equality, and adds all failuires to the current test.
+  // equality, and adds all failures to the current test.
   void CompareGraphs(GraphDef want, GraphDef got) const;
 
   // Checks if two nodes have the same name, op, inputs and attributes.
   //
   // NOTE: This function uses EXPECT/ASSERT macros to check node properties
-  // equality, and adds all failuires to the current test.
+  // equality, and adds all failures to the current test.
   void CompareNodes(const NodeDef& want, const NodeDef& got) const;
 
   // Checks if two functions are equal. Both functions must have the same set of
@@ -73,11 +79,11 @@ class GrapplerTest : public ::testing::Test {
 
   // Checks if node 'src' is directly connected to the input($position) of
   // 'dst'.
-  bool IsNodesDirectlyConnected(const NodeMap& node_map, const string& src,
-                                const string& dst, int position = 0);
+  bool IsNodesDirectlyConnected(const NodeMap& node_map, const std::string& src,
+                                const std::string& dst, int position = 0);
 
   // Counts nodes of the given op-type in a graph.
-  int CountOpNodes(const GraphDef& graph, const string& op);
+  int CountOpNodes(const GraphDef& graph, const std::string& op);
 
   // Get a random tensor with given shape.
   template <DataType DTYPE>
@@ -86,6 +92,15 @@ class GrapplerTest : public ::testing::Test {
     Tensor tensor(DTYPE, shape);
     for (auto i = 0; i < tensor.NumElements(); i++)
       tensor.flat<T>()(i) = i + random::New64() % 10;
+    return tensor;
+  }
+
+  // Creates a random tensor with given shape using `setRandom`.
+  template <DataType DTYPE>
+  Tensor GenerateTensorWithSetRandom(const TensorShape& shape) const {
+    typedef typename EnumToDataType<DTYPE>::Type T;
+    Tensor tensor(DTYPE, shape);
+    tensor.flat<T>().setRandom();
     return tensor;
   }
 
@@ -101,7 +116,7 @@ class GrapplerTest : public ::testing::Test {
   }
 
   inline tensorflow::Scope CreateScopeWithDevice(absl::string_view device) {
-    return tensorflow::Scope::NewRootScope().WithDevice(string(device));
+    return tensorflow::Scope::NewRootScope().WithDevice(std::string(device));
   }
 
  private:

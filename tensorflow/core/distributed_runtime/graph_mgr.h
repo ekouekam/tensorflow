@@ -16,9 +16,14 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_GRAPH_MGR_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_GRAPH_MGR_H_
 
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "tensorflow/core/common_runtime/costmodel_manager.h"
 #include "tensorflow/core/common_runtime/executor.h"
 #include "tensorflow/core/common_runtime/process_function_library_runtime.h"
@@ -32,10 +37,16 @@ limitations under the License.
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/protobuf/config.pb.h"
 #include "tensorflow/core/protobuf/debug.pb.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
+#include "tsl/platform/thread_annotations.h"
+
+namespace tsl {
+class CoordinationServiceAgent;
+}
 
 namespace tensorflow {
 
@@ -69,41 +80,43 @@ class WorkerSession;
 //   EXPECT_EQ(out["c"], Tensor({4, 6}));
 class GraphMgr {
  public:
-  explicit GraphMgr(const WorkerEnv* worker_env, DeviceMgr* device_mgr);
+  explicit GraphMgr(const WorkerEnv* worker_env, const DeviceMgr* device_mgr);
   ~GraphMgr();
 
   // Registers a graph. Fills in "handle". The registered graph retains a
   // reference to cluster_flr to do cross process function calls.
-  Status Register(const string& handle, const GraphDef& gdef,
-                  WorkerSession* session, const GraphOptions& graph_options,
-                  const DebugOptions& debug_options,
-                  const ConfigProto& config_proto, int64 collective_graph_key,
-                  DistributedFunctionLibraryRuntime* cluster_flr,
-                  string* graph_handle);
+  absl::Status Register(const std::string& handle, const GraphDef& gdef,
+                        const GraphOptions& graph_options,
+                        const DebugOptions& debug_options,
+                        const ConfigProto& config_proto,
+                        int64_t collective_graph_key, WorkerSession* session,
+                        DistributedFunctionLibraryRuntime* cluster_flr,
+                        std::string* graph_handle);
 
   // Executes one step of a registered graph "handle".
   //
   // If "out" is not nullptr, "out" specifies all keys the execution
   // should receive upon finish.
-  typedef std::map<string, Tensor> NamedTensors;
-  typedef std::function<void(const Status&)> StatusCallback;
-  void ExecuteAsync(const string& handle, const int64 step_id,
-                    WorkerSession* session, const ExecutorOpts& opts,
-                    StepStatsCollector* collector,
+  typedef std::map<std::string, Tensor> NamedTensors;
+  typedef std::function<void(const absl::Status&)> StatusCallback;
+  void ExecuteAsync(const std::string& handle, const int64_t step_id,
+                    const ExecutorOpts& opts, const NamedTensors& in,
+                    WorkerSession* session, StepStatsCollector* collector,
                     MutableRunGraphResponseWrapper* response,
                     CancellationManager* cancellation_manager,
-                    const NamedTensors& in, StatusCallback done);
+                    tsl::CoordinationServiceAgent* coordination_service_agent,
+                    StatusCallback done);
 
-  Status SendInputs(const int64 step_id, const NamedTensors& in);
-  Status RecvOutputs(const int64 step_id, NamedTensors* out);
-  void RecvOutputsAsync(const int64 step_id, NamedTensors* out,
+  absl::Status SendInputs(const int64_t step_id, const NamedTensors& in);
+  absl::Status RecvOutputs(const int64_t step_id, NamedTensors* out);
+  void RecvOutputsAsync(const int64_t step_id, NamedTensors* out,
                         StatusCallback done);
 
   // Deregisters a graph.
-  Status Deregister(const string& handle);
+  absl::Status Deregister(const std::string& handle);
 
   // Deregister all graphs.
-  Status DeregisterAll();
+  absl::Status DeregisterAll();
 
  private:
   typedef GraphMgr ME;
@@ -114,7 +127,7 @@ class GraphMgr {
     Executor* root = nullptr;               // not owned.
     FunctionLibraryRuntime* lib = nullptr;  // not owned.
     // Build the cost model if this value is strictly positive.
-    int64 build_cost_model = 0;
+    int64_t build_cost_model = 0;
   };
 
   struct Item : public core::RefCounted {
@@ -124,10 +137,13 @@ class GraphMgr {
     ~Item() override;
 
     // Session handle.
-    string session;
+    std::string session;
 
     // Graph handle.
-    string handle;
+    std::string handle;
+
+    // Session configuration options for the graph.
+    ConfigProto session_config;
 
     std::unique_ptr<FunctionLibraryDefinition> lib_def;
     // Owns the FunctionLibraryRuntime objects needed to execute functions, one
@@ -141,17 +157,17 @@ class GraphMgr {
     // manager.
     GraphMgr* graph_mgr;
 
-    int64 collective_graph_key;
+    int64_t collective_graph_key;
   };
 
   const WorkerEnv* worker_env_;  // Not owned.
-  DeviceMgr* device_mgr_;
+  const DeviceMgr* device_mgr_;
 
   CostModelManager cost_model_manager_;
 
   // Owned.
   mutex mu_;
-  int64 next_id_ GUARDED_BY(mu_) = 0;
+  int64_t next_id_ TF_GUARDED_BY(mu_) = 0;
 
   // If true, blocks until device has finished all queued operations in a step.
   bool sync_on_finish_ = true;
@@ -161,15 +177,16 @@ class GraphMgr {
   // TODO(zhifengc): If the client does not call Deregister, we'll
   // lose memory over time. We should implement a timeout-based
   // mechanism to gc these graphs.
-  std::unordered_map<string, Item*> table_;
+  std::unordered_map<std::string, Item*> table_;
 
-  void StartParallelExecutors(const string& handle, int64 step_id, Item* item,
-                              Rendezvous* rendezvous,
-                              CollectiveExecutor::Handle* ce_handle,
-                              StepStatsCollector* collector,
-                              CostGraphDef* cost_graph,
-                              CancellationManager* cancellation_manager,
-                              WorkerSession* session, StatusCallback done);
+  void StartParallelExecutors(
+      const std::string& handle, int64_t step_id, Item* item,
+      Rendezvous* rendezvous, CollectiveExecutor::Handle* ce_handle,
+      StepStatsCollector* collector, CostGraphDef* cost_graph,
+      CancellationManager* cancellation_manager, WorkerSession* session,
+      int64_t start_time_usecs,
+      tsl::CoordinationServiceAgent* coordination_service_agent,
+      StatusCallback done);
 
   // Don't attempt to process cost models unless explicitly requested for at
   // least one of the items.
@@ -178,16 +195,19 @@ class GraphMgr {
   void BuildCostModel(Item* item, StepStatsCollector* collector,
                       CostGraphDef* cost_graph);
 
-  Status InitItem(const string& handle, const GraphDef& gdef,
-                  WorkerSession* session, const GraphOptions& graph_options,
-                  const DebugOptions& debug_options,
-                  const ConfigProto& config_proto, int64 collective_graph_key,
-                  DistributedFunctionLibraryRuntime* cluster_flr, Item* item);
+  absl::Status InitItem(const std::string& handle, const GraphDef& gdef,
+                        const GraphOptions& graph_options,
+                        const DebugOptions& debug_options,
+                        const ConfigProto& config_proto,
+                        int64_t collective_graph_key, WorkerSession* session,
+                        DistributedFunctionLibraryRuntime* cluster_flr,
+                        Item* item);
 
-  Status DecorateAndPublishGraphForDebug(const DebugOptions& debug_options,
-                                         Graph* graph, Device* device);
+  absl::Status DecorateAndPublishGraphForDebug(
+      const DebugOptions& debug_options, Graph* graph, Device* device);
 
-  TF_DISALLOW_COPY_AND_ASSIGN(GraphMgr);
+  GraphMgr(const GraphMgr&) = delete;
+  void operator=(const GraphMgr&) = delete;
 };
 
 }  // end namespace tensorflow

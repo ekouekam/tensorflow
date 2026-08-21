@@ -14,36 +14,33 @@
 # =============================================================================
 """Functional operations."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from tensorflow.core.framework import attr_value_pb2
 from tensorflow.python.eager import context
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import function
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor
 from tensorflow.python.framework import tensor_shape
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import gen_functional_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import tensor_array_ops
 from tensorflow.python.ops import variable_scope as vs
+from tensorflow.python.ops import while_loop
 # pylint: disable=unused-import
 from tensorflow.python.ops.gen_functional_ops import remote_call
 # pylint: enable=unused-import
 from tensorflow.python.ops.gen_functional_ops import symbolic_gradient
-from tensorflow.python.util import compat
 from tensorflow.python.util import deprecation
-from tensorflow.python.util import function_utils
+from tensorflow.python.util import dispatch
 from tensorflow.python.util import nest
 from tensorflow.python.util.tf_export import tf_export
 
 
 # TODO(yuanbyu, mrry): Handle stride to support sliding windows.
 @tf_export(v1=["foldl"])
+@dispatch.add_dispatch_support
 def foldl(fn,
           elems,
           initializer=None,
@@ -100,7 +97,8 @@ def foldl(fn,
     ```
   """
   if not callable(fn):
-    raise TypeError("fn must be callable.")
+    raise TypeError(
+        f"{fn.__name__} is not callable. Please provide a callable function.")
 
   def create_ta(elem):
     return tensor_array_ops.TensorArray(
@@ -144,7 +142,7 @@ def foldl(fn,
       a = fn(a, elem_i)
       return [i + 1, a]
 
-    _, r_a = control_flow_ops.while_loop(
+    _, r_a = while_loop.while_loop(
         lambda i, a: i < n,
         compute, [i, a],
         parallel_iterations=parallel_iterations,
@@ -161,6 +159,7 @@ def foldl(fn,
 
 
 @tf_export("foldl", v1=[])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_arg_values(
     None,
     """back_prop=False is deprecated. Consider using tf.stop_gradient instead.
@@ -222,7 +221,7 @@ def foldl_v2(fn,
   Example:
     ```python
     elems = tf.constant([1, 2, 3, 4, 5, 6])
-    sum = foldl(lambda a, x: a + x, elems)
+    sum = tf.foldl(lambda a, x: a + x, elems)
     # sum == 21
     ```
   """
@@ -237,6 +236,7 @@ def foldl_v2(fn,
 
 
 @tf_export(v1=["foldr"])
+@dispatch.add_dispatch_support
 def foldr(fn,
           elems,
           initializer=None,
@@ -293,7 +293,8 @@ def foldr(fn,
     ```
   """
   if not callable(fn):
-    raise TypeError("fn must be callable.")
+    raise TypeError(
+        f"{fn.__name__} is not callable. Please provide a callable function.")
 
   def create_ta(elem):
     return tensor_array_ops.TensorArray(
@@ -338,7 +339,7 @@ def foldr(fn,
       a_out = fn(a, elem)
       return [i, a_out]
 
-    _, r_a = control_flow_ops.while_loop(
+    _, r_a = while_loop.while_loop(
         lambda i, a: i > 0,
         compute, [i, a],
         parallel_iterations=parallel_iterations,
@@ -355,6 +356,7 @@ def foldr(fn,
 
 
 @tf_export("foldr", v1=[])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_arg_values(
     None,
     """back_prop=False is deprecated. Consider using tf.stop_gradient instead.
@@ -416,7 +418,7 @@ def foldr_v2(fn,
   Example:
     ```python
     elems = [1, 2, 3, 4, 5, 6]
-    sum = foldr(lambda a, x: a + x, elems)
+    sum = tf.foldr(lambda a, x: a + x, elems)
     # sum == 21
     ```
   """
@@ -431,6 +433,7 @@ def foldr_v2(fn,
 
 
 @tf_export(v1=["scan"])
+@dispatch.add_dispatch_support
 def scan(fn,
          elems,
          initializer=None,
@@ -441,6 +444,8 @@ def scan(fn,
          reverse=False,
          name=None):
   """scan on the list of tensors unpacked from `elems` on dimension 0.
+
+  See also `tf.map_fn`.
 
   The simplest version of `scan` repeatedly applies the callable `fn` to a
   sequence of elements from first to last. The elements are made of the tensors
@@ -532,9 +537,10 @@ def scan(fn,
     ```
   """
   if not callable(fn):
-    raise TypeError("fn must be callable.")
+    raise TypeError(
+        f"{fn.__name__} is not callable. Please provide a callable function.")
 
-  input_is_sequence = nest.is_sequence(elems)
+  input_is_sequence = nest.is_nested(elems)
   input_flatten = lambda x: nest.flatten(x) if input_is_sequence else [x]
 
   def input_pack(x):
@@ -545,7 +551,7 @@ def scan(fn,
     output_flatten = input_flatten
     output_pack = input_pack
   else:
-    output_is_sequence = nest.is_sequence(initializer)
+    output_is_sequence = nest.is_nested(initializer)
     output_flatten = lambda x: nest.flatten(x) if output_is_sequence else [x]
 
     def output_pack(x):
@@ -652,7 +658,7 @@ def scan(fn,
     else:
       initial_i = i
       condition = lambda i, _1, _2: i < n
-    _, _, r_a = control_flow_ops.while_loop(
+    _, _, r_a = while_loop.while_loop(
         condition,
         compute, (initial_i, a_flat, accs_ta),
         parallel_iterations=parallel_iterations,
@@ -666,7 +672,7 @@ def scan(fn,
         tensor_shape.dimension_value(
             elems_flat[0].get_shape().with_rank_at_least(1)[0]))
     for elem in elems_flat[1:]:
-      n_static.merge_with(
+      n_static.assert_is_compatible_with(
           tensor_shape.Dimension(
               tensor_shape.dimension_value(
                   elem.get_shape().with_rank_at_least(1)[0])))
@@ -683,6 +689,7 @@ def scan(fn,
 
 
 @tf_export("scan", v1=[])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_arg_values(
     None,
     """back_prop=False is deprecated. Consider using tf.stop_gradient instead.
@@ -828,12 +835,27 @@ def If(cond, inputs, then_branch, else_branch, name=None):
     or else_branch(inputs).
   """
   # pylint: disable=protected-access
-  return gen_functional_ops._if(
-      cond,
-      inputs, [_.type for _ in then_branch.definition.signature.output_arg],
-      then_branch,
-      else_branch,
-      name=name)
+  # Handle the Defun case until users have transitioned to tf.function. Note
+  # that composites may need to be re-packed by the caller.
+  if isinstance(then_branch, function._DefinedFunction):
+    tlist = [_.type for _ in then_branch.definition.signature.output_arg]
+    return gen_functional_ops._if(
+        cond, inputs, tlist, then_branch, else_branch, name=name)
+
+  # We assume that `then_branch` is a ConcreteFunction here.
+  then_out = then_branch.structured_outputs
+  else_out = else_branch.structured_outputs
+
+  # Ensure then/else are the same type of composites to avoid an invalid call
+  # to pack_sequence_as later on.
+  nest.assert_same_structure(then_out, else_out, expand_composites=True)
+
+  tlist = nest.flatten(then_branch.output_dtypes)
+  ret = gen_functional_ops._if(
+      cond, inputs, tlist, then_branch, else_branch, name=name)
+
+  # Re-pack the outputs to restore any CompositeTensors
+  return nest.pack_sequence_as(then_out, ret, expand_composites=True)
 
 
 def Gradient(inputs, f, name=None):
@@ -860,11 +882,24 @@ def Gradient(inputs, f, name=None):
   return symbolic_gradient(input=inputs, Tout=tlist, f=f, name=name)
 
 
+def _GetInputDtypes(func):
+  """Returns the input dtypes of func, excluding dtypes for captured inputs."""
+  if isinstance(func, function._DefinedFunction):  # pylint: disable=protected-access
+    return func.declared_input_types
+
+  # We assume that `func` is a ConcreteFunction here, but we are not able to
+  # verify since importing eager function library will cause cyclic dependence.
+  #
+  # ConcreteFunction.inputs includes captured inputs.
+  num_non_captured_inputs = len(func.inputs) - len(func.captured_inputs)
+  inputs_without_captured = func.inputs[:num_non_captured_inputs]
+  return [t.dtype for t in inputs_without_captured]
+
+
 def _LoopBodyCaptureWrapper(func):
   """Returns a wrapper for `func` that handles loop-carried captured inputs."""
 
-  @function.Defun(
-      *func.declared_input_types, func_name="%s_Wrapper" % func.name)
+  @function.Defun(*_GetInputDtypes(func), func_name="%s_Wrapper" % func.name)
   def Wrapper(*args):
     """A wrapper that handles loop-carried captured inputs."""
     result = func(*args)
@@ -874,11 +909,11 @@ def _LoopBodyCaptureWrapper(func):
     if isinstance(result, ops.Operation):
       return extra_args
     # Unary functions return a single Tensor value.
-    elif not isinstance(result, tuple):
+    elif not isinstance(result, (list, tuple)):
       return (result,) + extra_args
     # N-ary functions return a tuple of Tensors.
     else:
-      return result + extra_args
+      return result + type(result)(extra_args)
 
   return Wrapper
 
@@ -911,22 +946,28 @@ def While(input_, cond, body, name=None, hostmem=None):
     A list of output tensors whose types are T.
   """
   if cond.captured_inputs:
-    raise ValueError("While op 'cond' argument must be a function "
-                     "without implicitly captured inputs.")
-
-  if cond.declared_input_types != body.declared_input_types:
     raise ValueError(
-        "While op 'cond' and 'body' signatures do not match. %r vs %r" %
-        (cond.declared_input_types, body.declared_input_types))
+        "The 'cond' argument can not have implicitly captured inputs. Received "
+        f"captured_inputs: {cond.captured_inputs}")
+
+  cond_input_types = _GetInputDtypes(cond)
+  body_input_types = _GetInputDtypes(body)
+
+  if cond_input_types != body_input_types:
+    raise ValueError(
+        "The 'cond' and 'body' signatures do not match. Received: "
+        f"cond_input_types={cond_input_types}, body_input_types="
+        f"{body_input_types}")
 
   if body.captured_inputs:
-    cond_dtypes = list(
-        body.declared_input_types) + [t.dtype for t in body.captured_inputs]
+    cond_dtypes = list(body_input_types) + [
+        t.dtype for t in body.captured_inputs
+    ]
 
     @function.Defun(*cond_dtypes, func_name="%s_Wrapper" % cond.name)
     def CondWrapper(*args):
       """A wrapper that handles loop-carried captured inputs."""
-      return cond(*args[:len(body.declared_input_types)])
+      return cond(*args[:len(body_input_types)])
 
     ret = gen_functional_ops._while(
         input_ + body.captured_inputs,
@@ -1004,7 +1045,7 @@ def _ForUsingWhile(start,
     if isinstance(for_result, ops.Operation):
       for_result = ()
     # Unary functions return a single Tensor value.
-    elif isinstance(for_result, ops.Tensor):
+    elif isinstance(for_result, tensor.Tensor):
       for_result = (for_result,)
     return (i + 1, n, start, delta) + tuple(for_result)
 
@@ -1076,106 +1117,3 @@ def For(start,
     output_attr.list.i.extend(hostmem)
     ret[0].op._set_attr("_output_hostmem", output_attr)  # pylint: disable=protected-access
   return ret
-
-
-# pylint: enable=invalid-name,protected-access
-
-
-def partitioned_call(args,
-                     f,
-                     tout=None,
-                     executing_eagerly=None,
-                     config=None,
-                     executor_type=None):
-  """Executes a function while respecting device annotations.
-
-  Currently, only those functions that execute within the same address space
-  can be executed.
-
-  Args:
-    args: The arguments of the function, including captured inputs.
-    f: The function to execute; an instance of `_DefinedFunction` or
-      `_EagerDefinedFunction`.
-    tout: a list containing the output dtypes enums; if `None`, inferred from
-      the signature of `f`.
-    executing_eagerly: (Optional) A boolean indicating whether the context is
-      executing eagerly. If `None`, fetched from the global context.
-    config: (Optional) A `tensorflow::ConfigProto` proto, serialized. If `None`,
-      all optimizations are disabled. Currently only handled for eager defined
-      functions.
-    executor_type: (Optional) A string for the name of the executor to be used
-      in the function call. If not set, or set to an empty string, the default
-      tensorflow executor will be used.
-
-  Returns:
-    The list of `Tensor`s returned by invoking `f(args)`. If the function does
-    not return anything, then returns `None` if eager execution is enabled, or
-    the `Operation` if not.
-  """
-
-  if tout is None:
-    tout = tuple(x.type for x in f.definition.signature.output_arg)
-
-  if executing_eagerly is None:
-    executing_eagerly = context.executing_eagerly()
-
-  if config is None:
-    config = function_utils.get_disabled_rewriter_config()
-
-  if executor_type is None:
-    executor_type = ""
-
-  if executing_eagerly:
-    if f.stateful_ops:
-      outputs = gen_functional_ops.stateful_partitioned_call(
-          args=args,
-          Tout=tout,
-          f=f,
-          config_proto=config,
-          executor_type=executor_type)
-    else:
-      outputs = gen_functional_ops.partitioned_call(
-          args=args,
-          Tout=tout,
-          f=f,
-          config_proto=config,
-          executor_type=executor_type)
-    return outputs if outputs else None
-
-  # The generated binding returns an empty list for functions that don't
-  # return any Tensors, hence the need to use `create_op` directly.
-  args = [ops.convert_to_tensor(x) for x in args]
-  tin_attr = attr_value_pb2.AttrValue(
-      list=attr_value_pb2.AttrValue.ListValue(
-          type=[x.dtype.as_datatype_enum for x in args]))
-  tout_attr = attr_value_pb2.AttrValue(
-      list=attr_value_pb2.AttrValue.ListValue(type=tout))
-  func_attr = attr_value_pb2.AttrValue(
-      func=attr_value_pb2.NameAttrList(name=f.name))
-  executor_type_attr = attr_value_pb2.AttrValue(
-      s=compat.as_bytes(executor_type))
-
-  # When running in graph mode, the graph and function graphs are optimized
-  # (i.e. run through grappler) per the session options, so we can disable any
-  # eager-specific rewriting.
-  config_proto = attr_value_pb2.AttrValue(s=config)
-
-  graph = ops.get_default_graph()
-  f.add_to_graph(graph)
-  op_name = "StatefulPartitionedCall" if f.stateful_ops else "PartitionedCall"
-
-  # Propagate the attribute indicating the need to compile from function to the
-  # call itself.
-  xla_compile_attr = "_XlaMustCompile"
-  op_attrs = {
-      "Tin": tin_attr,
-      "Tout": tout_attr,
-      "f": func_attr,
-      "config_proto": config_proto,
-      "executor_type": executor_type_attr,
-  }
-  if xla_compile_attr in f.definition.attr:
-    op_attrs[xla_compile_attr] = f.definition.attr[xla_compile_attr]
-  op = graph.create_op(op_name, args, tout, name=op_name, attrs=op_attrs)
-  outputs = op.outputs
-  return outputs if outputs else op

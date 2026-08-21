@@ -12,15 +12,24 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include "tensorflow/lite/c/builtin_op_data.h"
-#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/reference/div.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "tensorflow/lite/core/c/builtin_op_data.h"
+#include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/internal/optimized/cpu_check.h"
+#include "tensorflow/lite/kernels/internal/optimized/neon_check.h"
 #include "tensorflow/lite/kernels/internal/optimized/optimized_ops.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/process_broadcast_shapes.h"
 #include "tensorflow/lite/kernels/internal/reference/reference_ops.h"
 #include "tensorflow/lite/kernels/internal/tensor.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
+#include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
-#include "tensorflow/lite/kernels/op_macros.h"
 
 namespace tflite {
 namespace ops {
@@ -67,11 +76,17 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumInputs(node), 2);
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
 
-  const TfLiteTensor* input1 = GetInput(context, node, kInputTensor1);
-  const TfLiteTensor* input2 = GetInput(context, node, kInputTensor2);
-  TfLiteTensor* output = GetOutput(context, node, kOutputTensor);
+  const TfLiteTensor* input1;
+  TF_LITE_ENSURE_OK(context,
+                    GetInputSafe(context, node, kInputTensor1, &input1));
+  const TfLiteTensor* input2;
+  TF_LITE_ENSURE_OK(context,
+                    GetInputSafe(context, node, kInputTensor2, &input2));
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context,
+                    GetOutputSafe(context, node, kOutputTensor, &output));
 
-  TF_LITE_ENSURE_EQ(context, input1->type, input2->type);
+  TF_LITE_ENSURE_TYPES_EQ(context, input1->type, input2->type);
   output->type = input2->type;
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);
@@ -84,7 +99,8 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     output_size = TfLiteIntArrayCopy(input1->dims);
   }
 
-  if (output->type == kTfLiteUInt8) {
+  if (output->type == kTfLiteInt8 || output->type == kTfLiteUInt8 ||
+      output->type == kTfLiteInt16) {
     TF_LITE_ENSURE_STATUS(CalculateActivationRangeQuantized(
         context, params->activation, output, &data->output_activation_min,
         &data->output_activation_max));
@@ -115,13 +131,13 @@ void EvalDiv(TfLiteContext* context, TfLiteNode* node, TfLiteDivParams* params,
   if (output->type == kTfLiteInt32) {
     if (kernel_type == kReference) {
       if (data->requires_broadcast) {
-        TF_LITE_DIV(reference_ops, BroadcastDiv4DSlow, int32_t);
+        TF_LITE_DIV(reference_ops, BroadcastDivSlow, int32_t);
       } else {
         TF_LITE_DIV(reference_ops, Div, int32_t);
       }
     } else {
       if (data->requires_broadcast) {
-        TF_LITE_DIV(optimized_ops, BroadcastDiv4DSlow, int32_t);
+        TF_LITE_DIV(optimized_ops, BroadcastDivSlow, int32_t);
       } else {
         TF_LITE_DIV(optimized_ops, Div, int32_t);
       }
@@ -129,13 +145,13 @@ void EvalDiv(TfLiteContext* context, TfLiteNode* node, TfLiteDivParams* params,
   } else if (output->type == kTfLiteFloat32) {
     if (kernel_type == kReference) {
       if (data->requires_broadcast) {
-        TF_LITE_DIV(reference_ops, BroadcastDiv4DSlow, float);
+        TF_LITE_DIV(reference_ops, BroadcastDivSlow, float);
       } else {
         TF_LITE_DIV(reference_ops, Div, float);
       }
     } else {
       if (data->requires_broadcast) {
-        TF_LITE_DIV(optimized_ops, BroadcastDiv4DSlow, float);
+        TF_LITE_DIV(optimized_ops, BroadcastDivSlow, float);
       } else {
         TF_LITE_DIV(optimized_ops, Div, float);
       }
@@ -149,8 +165,8 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
                            TfLiteDivParams* params, const OpData* data,
                            const TfLiteTensor* input1,
                            const TfLiteTensor* input2, TfLiteTensor* output) {
-  if (input1->type == kTfLiteUInt8 && input2->type == kTfLiteUInt8 &&
-      output->type == kTfLiteUInt8) {
+  if (output->type == kTfLiteInt8 || output->type == kTfLiteUInt8 ||
+      output->type == kTfLiteInt16) {
     tflite::ArithmeticParams op_params;
     SetActivationParams(data->output_activation_min,
                         data->output_activation_max, &op_params);
@@ -166,24 +182,84 @@ TfLiteStatus EvalQuantized(TfLiteContext* context, TfLiteNode* node,
                GetTensorData<dtype>(input1), GetTensorShape(input2), \
                GetTensorData<dtype>(input2), GetTensorShape(output), \
                GetTensorData<dtype>(output))
-    if (kernel_type == kReference) {
-      if (need_broadcast) {
-        TF_LITE_DIV(reference_ops, BroadcastDiv4DSlow, uint8_t);
+    if (output->type == kTfLiteUInt8) {
+      if (kernel_type == kReference) {
+        if (need_broadcast) {
+          TF_LITE_DIV(reference_ops, BroadcastDivSlow, uint8_t);
+        } else {
+          TF_LITE_DIV(reference_ops, Div, uint8_t);
+        }
       } else {
-        TF_LITE_DIV(reference_ops, Div, uint8_t);
+        if (need_broadcast) {
+          TF_LITE_DIV(optimized_ops, BroadcastDivSlow, uint8_t);
+        } else {
+          TF_LITE_DIV(optimized_ops, Div, uint8_t);
+        }
       }
-    } else {
-      if (need_broadcast) {
-        TF_LITE_DIV(optimized_ops, BroadcastDiv4DSlow, uint8_t);
+    } else if (output->type == kTfLiteInt8) {
+      if (kernel_type == kReference) {
+        if (need_broadcast) {
+          TF_LITE_DIV(reference_ops, BroadcastDivSlow, int8_t);
+        } else {
+          TF_LITE_DIV(reference_ops, Div, int8_t);
+        }
       } else {
-        TF_LITE_DIV(optimized_ops, Div, uint8_t);
+        if (need_broadcast) {
+          TF_LITE_DIV(optimized_ops, BroadcastDivSlow, int8_t);
+        } else {
+          TF_LITE_DIV(optimized_ops, Div, int8_t);
+        }
+      }
+    } else if (output->type == kTfLiteInt16) {
+      if (kernel_type == kReference) {
+        if (need_broadcast) {
+          TF_LITE_DIV(reference_ops, BroadcastDivSlow, int16_t);
+        } else {
+          TF_LITE_DIV(reference_ops, Div, int16_t);
+        }
+      } else {
+        if (need_broadcast) {
+          TF_LITE_DIV(optimized_ops, BroadcastDivSlow, int16_t);
+        } else {
+          TF_LITE_DIV(optimized_ops, Div, int16_t);
+        }
       }
     }
 #undef TF_LITE_DIV
   } else {
-    context->ReportError(
+    TF_LITE_KERNEL_LOG(
         context, "Unsupported combination of input and output types in Div.");
     return kTfLiteError;
+  }
+  return kTfLiteOk;
+}
+
+template <typename T>
+TfLiteStatus CheckNonZero(TfLiteContext* context, const TfLiteTensor* tensor) {
+  const auto* data = GetTensorData<T>(tensor);
+  const size_t number_elements = tensor->bytes / sizeof(T);
+
+  int32_t zero_point = 0;
+  if (tensor->quantization.type == kTfLiteAffineQuantization) {
+    const auto* quantization_params =
+        reinterpret_cast<TfLiteAffineQuantization*>(
+            tensor->quantization.params);
+    if (quantization_params && quantization_params->zero_point) {
+      if (quantization_params->zero_point->size != 1) {
+        TF_LITE_KERNEL_LOG(context,
+                           "Div only supports per-tensor quantization. "
+                           "Got per-channel quantization with size %d.",
+                           quantization_params->zero_point->size);
+        return kTfLiteError;
+      }
+      zero_point = quantization_params->zero_point->data[0];
+    }
+  } else {
+    zero_point = tensor->params.zero_point;
+  }
+
+  for (size_t i = 0; i < number_elements; i++) {
+    TF_LITE_ENSURE(context, data[i] != zero_point);
   }
   return kTfLiteOk;
 }
@@ -193,21 +269,45 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   auto* params = reinterpret_cast<TfLiteDivParams*>(node->builtin_data);
   OpData* data = reinterpret_cast<OpData*>(node->user_data);
 
-  const TfLiteTensor* input1 = GetInput(context, node, kInputTensor1);
-  const TfLiteTensor* input2 = GetInput(context, node, kInputTensor2);
-  TfLiteTensor* output = GetOutput(context, node, kOutputTensor);
+  const TfLiteTensor* input1;
+  TF_LITE_ENSURE_OK(context,
+                    GetInputSafe(context, node, kInputTensor1, &input1));
+  const TfLiteTensor* input2;
+  TF_LITE_ENSURE_OK(context,
+                    GetInputSafe(context, node, kInputTensor2, &input2));
+  TfLiteTensor* output;
+  TF_LITE_ENSURE_OK(context,
+                    GetOutputSafe(context, node, kOutputTensor, &output));
 
-  if (output->type == kTfLiteFloat32 || output->type == kTfLiteInt32) {
+
+  if (output->type == kTfLiteFloat32) {
+    // Div by zero seems ok in this case, we don't do a check at this point.
+    // However, unlike in TF where infinities are returned, here we return an
+    // activation min/max value if any or std::numeric_limits<float>::min/max.
+    EvalDiv<kernel_type>(context, node, params, data, input1, input2, output);
+  } else if (output->type == kTfLiteInt32) {
+    TF_LITE_ENSURE_OK(context, CheckNonZero<int32_t>(context, input2));
     EvalDiv<kernel_type>(context, node, params, data, input1, input2, output);
   } else if (output->type == kTfLiteUInt8) {
+    TF_LITE_ENSURE_OK(context, CheckNonZero<uint8_t>(context, input2));
+    TF_LITE_ENSURE_OK(
+        context, EvalQuantized<kernel_type>(context, node, params, data, input1,
+                                            input2, output));
+  } else if (output->type == kTfLiteInt8) {
+    TF_LITE_ENSURE_OK(context, CheckNonZero<int8_t>(context, input2));
+    TF_LITE_ENSURE_OK(
+        context, EvalQuantized<kernel_type>(context, node, params, data, input1,
+                                            input2, output));
+  } else if (output->type == kTfLiteInt16) {
+    TF_LITE_ENSURE_OK(context, CheckNonZero<int16_t>(context, input2));
     TF_LITE_ENSURE_OK(
         context, EvalQuantized<kernel_type>(context, node, params, data, input1,
                                             input2, output));
   } else {
-    context->ReportError(
-        context,
-        "Div only supports FLOAT32, INT32 and quantized UINT8 now, got %d.",
-        output->type);
+    TF_LITE_KERNEL_LOG(context,
+                       "Div only supports FLOAT32, INT32 and quantized INT8, "
+                       "UINT8, INT16 now, got %d.",
+                       output->type);
     return kTfLiteError;
   }
 
@@ -217,20 +317,50 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace div
 
 TfLiteRegistration* Register_DIV_REF() {
-  static TfLiteRegistration r = {div::Init, div::Free, div::Prepare,
-                                 div::Eval<div::kReference>};
+  static TfLiteRegistration r = {
+      div::Init,
+      div::Free,
+      div::Prepare,
+      div::Eval<div::kReference>,
+      /*profiling_string=*/nullptr,
+      /*builtin_code=*/0,
+      /*custom_name=*/nullptr,
+      /*version=*/0,
+      /*registration_external=*/nullptr,
+      /*async_kernel=*/nullptr,
+      kTfLiteInplaceOpInput0Shared | kTfLiteInplaceOpInput1Shared};
   return &r;
 }
 
 TfLiteRegistration* Register_DIV_GENERIC_OPT() {
-  static TfLiteRegistration r = {div::Init, div::Free, div::Prepare,
-                                 div::Eval<div::kGenericOptimized>};
+  static TfLiteRegistration r = {
+      div::Init,
+      div::Free,
+      div::Prepare,
+      div::Eval<div::kGenericOptimized>,
+      /*profiling_string=*/nullptr,
+      /*builtin_code=*/0,
+      /*custom_name=*/nullptr,
+      /*version=*/0,
+      /*registration_external=*/nullptr,
+      /*async_kernel=*/nullptr,
+      kTfLiteInplaceOpInput0Shared | kTfLiteInplaceOpInput1Shared};
   return &r;
 }
 
 TfLiteRegistration* Register_DIV_NEON_OPT() {
-  static TfLiteRegistration r = {div::Init, div::Free, div::Prepare,
-                                 div::Eval<div::kNeonOptimized>};
+  static TfLiteRegistration r = {
+      div::Init,
+      div::Free,
+      div::Prepare,
+      div::Eval<div::kNeonOptimized>,
+      /*profiling_string=*/nullptr,
+      /*builtin_code=*/0,
+      /*custom_name=*/nullptr,
+      /*version=*/0,
+      /*registration_external=*/nullptr,
+      /*async_kernel=*/nullptr,
+      kTfLiteInplaceOpInput0Shared | kTfLiteInplaceOpInput1Shared};
   return &r;
 }
 

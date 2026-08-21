@@ -38,11 +38,15 @@ limitations under the License.
 #define TENSORFLOW_CORE_GRAPH_GRAPH_H_
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "absl/types/optional.h"
+#include "tensorflow/core/framework/full_type.pb.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/node_def.pb.h"
+#include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/graph/edgeset.h"
@@ -52,6 +56,7 @@ limitations under the License.
 #include "tensorflow/core/lib/gtl/iterator_range.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/macros.h"
+#include "tensorflow/core/platform/stringpiece.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
@@ -59,24 +64,32 @@ namespace tensorflow {
 class Edge;
 class EdgeSetTest;
 class Graph;
+class GraphDebugInfo;
 class GraphDef;
+class GraphTest;
 class Node;
 struct OutputTensor;
 class VersionDef;
 class WhileContext;
 
-class NeighborIter;     // Declared below
-class NodeIter;         // Declared below
-struct NodeProperties;  // Defined in .cc
+class NeighborIter;  // Declared below
+class NodeIter;      // Declared below
+
+// Indicates where the graph instance is originated from.
+enum class ConstructionContext {
+  kNotTracked,     // Not tracked.
+  kDirectSession,  // From `tensorflow::DirectSession`, TF1 session API.
+  kEagerRuntime,   // Registered from TF2 eager runtime.
+};
 
 class Node {
  public:
-  string DebugString() const;
+  std::string DebugString() const;
   int id() const { return id_; }
   int cost_id() const { return cost_id_; }
-  const string& name() const;
-  void set_name(string name);
-  const string& type_string() const;
+  const std::string& name() const;
+  void set_name(std::string name);
+  const std::string& type_string() const;
 
   // def() provides the NodeDef the user supplied, but the specifics
   // of this Node may have changed due to placement, optimization, etc.
@@ -91,22 +104,24 @@ class Node {
   const NodeDef& def() const;
   const OpDef& op_def() const;
 
+  NodeDef* mutable_def();
+
   // input and output types
-  int32 num_inputs() const;
-  DataType input_type(int32 i) const;
+  int32_t num_inputs() const;
+  DataType input_type(int32_t i) const;
   const DataTypeVector& input_types() const;
 
-  int32 num_outputs() const;
-  DataType output_type(int32 o) const;
+  int32_t num_outputs() const;
+  DataType output_type(int32_t o) const;
   const DataTypeVector& output_types() const;
 
   // The device requested by the user.  For the actual assigned device,
   // use assigned_device_name() below.
-  const string& requested_device() const;
+  const std::string& requested_device() const;
 
   // This changes the user requested device but not necessarily the device that
   // on which the operation will run.
-  void set_requested_device(const string& device);
+  void set_requested_device(const std::string& device);
 
   // This gives the device the runtime has assigned this node to.  If
   // you want the device the user requested, use def().device() instead.
@@ -114,8 +129,8 @@ class Node {
   // fully specifies a device, and satisfies def().device().
   // TODO(josh11b): Move assigned_device_name outside of Node into a
   // NodeId->DeviceName map.
-  const string& assigned_device_name() const;
-  void set_assigned_device_name(const string& device_name);
+  const std::string& assigned_device_name() const;
+  void set_assigned_device_name(const std::string& device_name);
   bool has_assigned_device_name() const {
     return assigned_device_name_index_ > 0;
   }
@@ -124,13 +139,14 @@ class Node {
 
   // Sets 'original_node_names' field of this node's DebugInfo proto to
   // 'names'.
-  void set_original_node_names(const std::vector<string>& names);
+  void set_original_node_names(const std::vector<std::string>& names);
+  void set_original_func_names(const std::vector<std::string>& names);
 
   // Read only access to attributes
   AttrSlice attrs() const;
 
   // Inputs requested by the NodeDef.  For the actual inputs, use in_edges.
-  const protobuf::RepeatedPtrField<string>& requested_inputs() const;
+  const protobuf::RepeatedPtrField<std::string>& requested_inputs() const;
 
   // Get the neighboring nodes via edges either in or out of this node.  This
   // includes control edges.
@@ -188,39 +204,44 @@ class Node {
 
   bool IsIfNode() const { return class_ == NC_IF; }
   bool IsWhileNode() const { return class_ == NC_WHILE; }
+  bool IsCaseNode() const { return class_ == NC_CASE; }
   // Is this node a function input
   bool IsArg() const { return class_ == NC_ARG; }
   // Is this node a function output
   bool IsRetval() const { return class_ == NC_RETVAL; }
 
+  bool IsDistributedCommunication() const {
+    return op_def().is_distributed_communication();
+  }
+
   template <typename T>
-  void AddAttr(const string& name, const T& val) {
+  void AddAttr(const std::string& name, const T& val) {
     SetAttrValue(val, AddAttrHelper(name));
     UpdateProperties();
   }
 
-  void AddAttr(const string& name, std::vector<string>&& val) {
+  void AddAttr(const std::string& name, std::vector<std::string>&& val) {
     MoveAttrValue(std::move(val), AddAttrHelper(name));
     UpdateProperties();
   }
 
-  void ClearAttr(const string& name);
+  void ClearAttr(const std::string& name);
 
   // Returns into '*e' the edge connecting to the 'idx' input of this Node.
-  Status input_edge(int idx, const Edge** e) const;
+  absl::Status input_edge(int idx, const Edge** e) const;
 
   // Returns into '*edges' the input data edges of this Node, indexed by input
   // number. Does not return control edges.
-  Status input_edges(std::vector<const Edge*>* edges) const;
+  absl::Status input_edges(std::vector<const Edge*>* edges) const;
 
   // Returns into '*n' the node that has an output connected to the
   // 'idx' input of this Node.
-  Status input_node(int idx, const Node** n) const;
-  Status input_node(int idx, Node** n) const;
+  absl::Status input_node(int idx, const Node** n) const;
+  absl::Status input_node(int idx, Node** n) const;
 
   // Returns into '*t' the idx-th input tensor of this node, represented as the
   // output tensor of input_node(idx).
-  Status input_tensor(int idx, OutputTensor* t) const;
+  absl::Status input_tensor(int idx, OutputTensor* t) const;
 
   WhileContext* while_ctx() const { return while_ctx_; }
   void set_while_ctx(WhileContext* while_ctx) {
@@ -229,14 +250,48 @@ class Node {
     while_ctx_ = while_ctx;
   }
 
+  std::shared_ptr<NodeProperties> properties() const { return props_; }
+
+  // Sets the stack trace for the node. Assumes that getting and setting the
+  // stack trace for a given node will not race.
+  void SetStackTrace(const std::shared_ptr<AbstractStackTrace>& stack_trace) {
+    stack_trace_ = stack_trace;
+  }
+
+  // Get the stack trace for when the node was instantiated.
+  const std::shared_ptr<AbstractStackTrace>& GetStackTrace() const {
+    return stack_trace_;
+  }
+
+  // Called after an attr has changed. Decides whether we need to update some
+  // property of the node (stored in props_).
+  void UpdateProperties();
+
+  // Erases type information from the node.
+  void ClearTypeInfo();
+
+  // Update type information for a node with a list of inputs and/or outputs
+  // described by its TYPE_ATTR_NAME attr when removing some of these. The keys
+  // of INDEX_MAPPING are the indexes of the inputs/outputs that are not
+  // removed. dtype information in the TYPE_ATTR_NAME attr is always updated.
+  // Use UPDATE_FULL_TYPE=true when this changes the node's outputs to also
+  // update the node's full type information (if present).
+  absl::Status ShrinkTypeInfo(
+      const absl::flat_hash_map<int, int>& index_mapping,
+      const std::string& type_attr_name, bool update_full_type);
+
+  // Called after an incident non-control edge has changed. Does nothing if not
+  // all input edges are defined.
+  void RunForwardTypeInference();
+
  private:
+  // TODO(mdan): Drop this.
   friend class Graph;
   Node();
 
-  NodeProperties* properties() const { return props_.get(); }
-
-  void Initialize(int id, int cost_id, std::shared_ptr<NodeProperties> props,
-                  bool is_function_op);
+  // Stack trace for the user code for node instantiation. Can be shared across
+  // multiple nodes (e.g. when inlining).
+  std::shared_ptr<AbstractStackTrace> stack_trace_;
 
   // Releases memory from props_, in addition to restoring *this to its
   // uninitialized state.
@@ -247,11 +302,7 @@ class Node {
   // e.g. in AddAttr.
   void MaybeCopyOnWrite();
 
-  // Called after an attr has changed. Decides whether we need to update some
-  // property of the node (stored in props_).
-  void UpdateProperties();
-
-  AttrValue* AddAttrHelper(const string& name);
+  AttrValue* AddAttrHelper(const std::string& name);
 
   // A set of mutually exclusive classes for different kinds of nodes,
   // class_ is initialized in the Node::Initialize routine based on the
@@ -284,14 +335,16 @@ class Node {
     NC_SYMBOLIC_GRADIENT,
     NC_IF,
     NC_WHILE,
+    NC_CASE,
     NC_ARG,
     NC_RETVAL,
     NC_OTHER  // Not a special kind of node
   };
 
-  static const std::unordered_map<string, NodeClass>& kNodeClassTable;
+  void Initialize(int id, int cost_id, std::shared_ptr<NodeProperties> props,
+                  NodeClass node_class);
 
-  static NodeClass GetNodeClassForOp(const string& ts);
+  static NodeClass GetNodeClassForOp(const std::string& ts);
 
   int id_;       // -1 until Initialize() is called
   int cost_id_;  // -1 if there is no corresponding cost accounting node
@@ -323,17 +376,19 @@ class Node {
   // this set.)
   WhileContext* while_ctx_;
 
-  TF_DISALLOW_COPY_AND_ASSIGN(Node);
+  Node(const Node&) = delete;
+  void operator=(const Node&) = delete;
 };
 
 // Stores debug information associated with the Node.
 struct NodeDebugInfo {
-  const string name;
-  std::vector<string> original_node_names;
+  const std::string name;
+  std::vector<std::string> original_node_names;
+  std::vector<std::string> original_func_names;
 
   NodeDebugInfo(const Node& n);
   NodeDebugInfo(const NodeDef& ndef);
-  NodeDebugInfo(StringPiece node_name, bool has_experimental_debug_info,
+  NodeDebugInfo(absl::string_view node_name, bool has_experimental_debug_info,
                 const NodeDef_ExperimentalDebugInfo& experimental_debug_info);
 };
 
@@ -352,7 +407,7 @@ struct InputTensor {
   // A hash function for InputTensors. Nodes are hashed based on their pointer
   // value.
   struct Hash {
-    uint64 operator()(InputTensor const& s) const;
+    uint64_t operator()(InputTensor const& s) const;
   };
 };
 
@@ -373,7 +428,7 @@ struct OutputTensor {
   // A hash function for OutputTensors. Nodes are hashed based on their pointer
   // value.
   struct Hash {
-    uint64 operator()(OutputTensor const& s) const;
+    uint64_t operator()(OutputTensor const& s) const;
   };
 };
 
@@ -397,12 +452,13 @@ class Edge {
   // (as opposed to a data-flow) dependency.
   bool IsControlEdge() const;
 
-  string DebugString() const;
+  std::string DebugString() const;
 
  private:
   Edge() {}
 
   friend class EdgeSetTest;
+  friend class GraphTest;
   friend class Graph;
   Node* src_;
   Node* dst_;
@@ -493,7 +549,10 @@ class Graph {
 
   ~Graph();
 
-  static const int kControlSlot;
+  // Clone the current graph into a new one.
+  std::unique_ptr<Graph> Clone();
+
+  static constexpr int kControlSlot = -1;
 
   // The GraphDef version range of this graph (see graph.proto).
   const VersionDef& versions() const;
@@ -502,7 +561,10 @@ class Graph {
   // Adds a new node to this graph, and returns it. Infers the Op and
   // input/output types for the node. *this owns the returned instance.
   // Returns nullptr and sets *status on error.
-  Node* AddNode(NodeDef node_def, Status* status);
+  Node* AddNode(NodeDef node_def, absl::Status* status);
+
+  // Same as above, but using StatusOr. This method is always preferred.
+  absl::StatusOr<Node*> AddNode(NodeDef node_def);
 
   // Copies *node, which may belong to another graph, to a new node,
   // which is returned.  Does not copy any edges.  *this owns the
@@ -513,6 +575,12 @@ class Graph {
   // *node should not be accessed after calling this function.
   // REQUIRES: node->IsOp()
   void RemoveNode(Node* node);
+
+  void Copy(const Graph& src);
+
+  // Removes all nodes from this graph, including all edges from or to them.
+  // No Node* references to the Graph are valid post.
+  void Clear();
 
   // Adds an edge that connects the xth output of `source` to the yth input of
   // `dest` and returns it. Does not update dest's NodeDef.
@@ -532,7 +600,9 @@ class Graph {
                              bool allow_duplicates = false);
 
   // Removes edge from the graph. Does not update the destination node's
-  // NodeDef.
+  // NodeDef. Does not update the full type information of the source node's
+  // NodeDef. (See ShrinkTypeInfo for an example of updating full type
+  // information when removing some outputs from a node.)
   // REQUIRES: The edge must exist.
   void RemoveEdge(const Edge* edge);
 
@@ -544,18 +614,47 @@ class Graph {
   // Updates the input to a node.  The existing edge to `dst` is removed and an
   // edge from `new_src` to `dst` is created. The NodeDef associated with `dst`
   // is also updated.
-  Status UpdateEdge(Node* new_src, int new_src_index, Node* dst, int dst_index);
+  absl::Status UpdateEdge(Node* new_src, int new_src_index, Node* dst,
+                          int dst_index);
+
+  // Add an input to dst that comes from the "src_slot" output of the
+  // node named by "src_name".
+  static void AddInput(NodeDef* dst, absl::string_view src_name, int src_slot);
 
   // Like AddEdge but updates dst's NodeDef. Used to add an input edge to a
   // "While" op during gradient construction, see AddInputWhileHack in
   // python_api.h for more details.
-  Status AddWhileInputHack(Node* new_src, int new_src_index, Node* dst);
+  absl::Status AddWhileInputHack(Node* new_src, int new_src_index, Node* dst);
+
+  // Adds the function and gradient definitions in `fdef_lib` to this graph's op
+  // registry. Ignores duplicate functions, and returns a bad status if an
+  // imported function differs from an existing function or op with the same
+  // name. This overload adds the function definitions with no stack traces.
+  absl::Status AddFunctionLibrary(const FunctionDefLibrary& fdef_lib);
+  absl::Status AddFunctionLibrary(FunctionDefLibrary&& fdef_lib);
 
   // Adds the function and gradient definitions in `fdef_lib` to this graph's op
   // registry. Ignores duplicate functions, and returns a bad status if an
   // imported function differs from an existing function or op with the same
   // name.
-  Status AddFunctionLibrary(const FunctionDefLibrary& fdef_lib);
+  absl::Status AddFunctionLibrary(
+      const FunctionDefLibrary& fdef_lib,
+      const FunctionDefLibraryStackTraces& stack_traces);
+  absl::Status AddFunctionLibrary(
+      FunctionDefLibrary&& fdef_lib,
+      const FunctionDefLibraryStackTraces& stack_traces);
+
+  // Adds the function definition and its stacktraces to this graph's op
+  // registry. Ignores duplicate functions, and returns a bad status if an
+  // imported function differs from an existing function or op with the same
+  // name.
+  absl::Status AddFunctionDef(const FunctionDef& fdef,
+                              const StackTracesMap& stack_traces);
+
+  // Adds the gradient definition to this graph's op registry. Ignores duplicate
+  // gradients of the same function, and returns a bad status if an imported
+  // gradient differs from an existing gradient of the same function name.
+  absl::Status AddGradientDef(const GradientDef& gdef);
 
   // The number of live nodes in the graph.
   //
@@ -580,10 +679,36 @@ class Graph {
   int num_edges() const { return num_edges_; }
 
   // Serialize the nodes starting at `from_node_id` to a GraphDef.
-  void ToGraphDefSubRange(GraphDef* graph_def, int from_node_id) const;
+  // `include_flib_def` indicates whether the function library will be populated
+  // in the `graph_def`. `include_flib_def` should be usually set to true so
+  // that the populated `graph_def` will be complete. Setting `include_flib_def`
+  // to false would mean that the returned `graph_def` is incomplete and may
+  // contain references to functions whose definition is not included. It can
+  // make sense to do this in cases where the caller already has a copy of the
+  // function library.
+  // If `include_debug_info` is true, the `debug_info` field of the GraphDef
+  // will be populated with stack traces from the nodes and the function
+  // library. Note that if `include_debug_info` is true and `include_flib_def`
+  // is false, then `debug_info` will contain stack traces for nodes in the
+  // function library, which will not itself be included in the GraphDef.
+  void ToGraphDefSubRange(GraphDef* graph_def, int from_node_id,
+                          bool include_flib_def = true,
+                          bool include_debug_info = false) const;
 
-  // Serialize to a GraphDef.
-  void ToGraphDef(GraphDef* graph_def) const;
+  // Serialize to a GraphDef. `include_flib_def` indicates whether the function
+  // library will be populated in the `graph_def`. `include_flib_def` should be
+  // usually set to true so that the populated `graph_def` will be complete.
+  // Setting `include_flib_def` to false would mean that the returned
+  // `graph_def` is incomplete and may contain references to functions whose
+  // definition is not included. It can make sense to do this in cases where the
+  // caller already has a copy of the function library.
+  // If `include_debug_info` is true, the `debug_info` field of the GraphDef
+  // will be populated with stack traces from the nodes and the function
+  // library. Note that if `include_debug_info` is true and `include_flib_def`
+  // is false, then `debug_info` will contain stack traces for nodes in the
+  // function library, which will not itself be included in the GraphDef.
+  void ToGraphDef(GraphDef* graph_def, bool include_flib_def = true,
+                  bool include_debug_info = false) const;
 
   // This version can be called from debugger to inspect the graph content.
   // Use the previous version outside debug context for efficiency reasons.
@@ -594,7 +719,7 @@ class Graph {
 
   // Generate new node name with the specified prefix that is unique
   // across this graph.
-  string NewName(StringPiece prefix);
+  std::string NewName(absl::string_view prefix);
 
   // Access to the list of all nodes.  Example usage:
   //   for (Node* node : graph.nodes()) { ... }
@@ -616,9 +741,9 @@ class Graph {
   int num_edge_ids() const { return edges_.size(); }
 
   // Returns the Edge associated with an id, or nullptr if no edge
-  // with that id (the node with that id was removed and the id has
+  // with that id (the edge with that id was removed and the id has
   // not yet been re-used). *this owns the returned instance.
-  // REQUIRES: 0 <= id < num_node_ids().
+  // REQUIRES: 0 <= id < num_edge_ids().
   const Edge* FindEdgeId(int id) const { return edges_[id]; }
 
   // Access to the set of all edges.  Example usage:
@@ -633,14 +758,16 @@ class Graph {
   const OpRegistryInterface* op_registry() const { return &ops_; }
   const FunctionLibraryDefinition& flib_def() const { return ops_; }
 
+  FunctionLibraryDefinition* mutable_flib_def() { return &ops_; }
+
   void CheckDeviceNameIndex(int index) {
     DCHECK_GE(index, 0);
     DCHECK_LT(index, static_cast<int>(device_names_.size()));
   }
 
-  int InternDeviceName(const string& device_name);
+  int InternDeviceName(const std::string& device_name);
 
-  const string& get_assigned_device_name(const Node& node) const {
+  const std::string& get_assigned_device_name(const Node& node) const {
     return device_names_[node.assigned_device_name_index()];
   }
 
@@ -649,33 +776,73 @@ class Graph {
     node->assigned_device_name_index_ = device_name_index;
   }
 
-  void set_assigned_device_name(Node* node, const string& device_name) {
+  void set_assigned_device_name(Node* node, const std::string& device_name) {
     node->assigned_device_name_index_ = InternDeviceName(device_name);
   }
 
   // Returns OK if `node` is non-null and belongs to this graph
-  Status IsValidNode(const Node* node) const;
+  absl::Status IsValidNode(const Node* node) const;
 
   // Returns OK if IsValidNode(`node`) and `idx` is a valid output.  Does not
   // accept control outputs.
-  Status IsValidOutputTensor(const Node* node, int idx) const;
+  absl::Status IsValidOutputTensor(const Node* node, int idx) const;
 
   // Returns OK if IsValidNode(`node`) and `idx` a valid input.  Does not accept
   // control inputs.
-  Status IsValidInputTensor(const Node* node, int idx) const;
+  absl::Status IsValidInputTensor(const Node* node, int idx) const;
 
   // Create and return a new WhileContext owned by this graph. This is called
   // when a new while loop is created. `frame_name` must be unique among
   // WhileContexts in this graph.
-  Status AddWhileContext(StringPiece frame_name, std::vector<Node*> enter_nodes,
-                         std::vector<Node*> exit_nodes,
-                         OutputTensor cond_output,
-                         std::vector<OutputTensor> body_inputs,
-                         std::vector<OutputTensor> body_outputs,
-                         WhileContext** result);
+  absl::Status AddWhileContext(absl::string_view frame_name,
+                               std::vector<Node*> enter_nodes,
+                               std::vector<Node*> exit_nodes,
+                               OutputTensor cond_output,
+                               std::vector<OutputTensor> body_inputs,
+                               std::vector<OutputTensor> body_outputs,
+                               WhileContext** result);
 
   // Builds a node name to node pointer index for all nodes in the graph.
-  std::unordered_map<string, Node*> BuildNodeNameIndex() const;
+  std::unordered_map<std::string, Node*> BuildNodeNameIndex() const;
+
+  absl::optional<std::vector<bool>>& GetConstArgIndicesCache() const {
+    return const_arg_indices_cache_;
+  }
+
+  // TODO(kkb): Add to the constructor when it becomes managable.
+  // Sets the graph construction context.
+  void SetConstructionContext(ConstructionContext construction_context) {
+    construction_context_ = construction_context;
+  }
+
+  // TODO(kkb): Rename to `GetConstructionContext` once we're comfortable
+  // making this stable and make it available widely.
+  // Returns the graph construction context. It's `kUnknown` if not set.
+  ConstructionContext GetConstructionContextInternal() const {
+    return construction_context_;
+  }
+
+  // Set full type information for a node given its name.
+  // Note that if this is called in a loop iterating over all the nodes
+  // elsewhere it would be O(n^2) complexity. If this case was important in the
+  // future, an alternative method could be added that takes in a flat_hash_map
+  // of name: type and simply iterates through the graph once and annotates all
+  // nodes.
+  void SetNodeType(absl::string_view name, const FullTypeDef& type);
+
+  // Get full type information for a node given its name.
+  // Note that if this is called in a loop iterating over all the nodes
+  // elsewhere it would be O(n^2) complexity. If this case was important in the
+  // future, an alternative method could be added that takes in flat_hash_map of
+  // name: type and simply iterates through the graph once and stores all the
+  // information in the map.
+  void NodeType(absl::string_view name, const FullTypeDef** result);
+
+  // Builds a GraphDebugInfo from the functions and nodes in this graph. Stack
+  // traces associated with function definitions will have a key of the form
+  // <node_name> '@' <function_name>. Stack traces associated with other Nodes
+  // will use the node name as the key.
+  GraphDebugInfo BuildDebugInfo() const;
 
   // TODO(josh11b): uint64 hash() const;
 
@@ -686,7 +853,7 @@ class Graph {
   //
   // Ownership of the returned Node is not transferred to caller.
   Node* AllocateNode(std::shared_ptr<NodeProperties> props,
-                     const Node* cost_node, bool is_function_op);
+                     const Node* cost_node, Node::NodeClass node_class);
   void ReleaseNode(Node* node);
   // Insert edge in free_edges_ for possible reuse.
   void RecycleEdge(const Edge* edge);
@@ -704,7 +871,7 @@ class Graph {
   std::vector<Node*> nodes_;
 
   // Number of nodes alive.
-  int64 num_nodes_ = 0;
+  int64_t num_nodes_ = 0;
 
   // Map from edge ids to allocated edges.  edges_[id] may be nullptr if
   // the edge with that id was removed from the graph.
@@ -739,18 +906,26 @@ class Graph {
 
   // A table of the unique assigned device names.  Indices do NOT correspond
   // to node IDs.  Index 0 is always the empty string.
-  std::vector<string> device_names_;
+  std::vector<std::string> device_names_;
 
   // Maps unique device names to indices within device_names_[i].
-  std::unordered_map<string, int> device_names_map_;
+  std::unordered_map<std::string, int> device_names_map_;
 
   // All the while contexts owned by this graph, keyed by frame name,
   // corresponding to all the while loops contained in this graph (including
   // nested loops). The stored contexts are usually accessed via
   // AddWhileContext() or Node::while_ctx(), but this manages the lifetime.
-  std::map<string, WhileContext> while_ctxs_;
+  std::map<std::string, WhileContext> while_ctxs_;
 
-  TF_DISALLOW_COPY_AND_ASSIGN(Graph);
+  // Cache of the indices of the arguments which need to be constant for the XLA
+  // compilation.
+  mutable absl::optional<std::vector<bool>> const_arg_indices_cache_;
+
+  // Indicates the context that this Graph instance is constructed.
+  ConstructionContext construction_context_ = ConstructionContext::kNotTracked;
+
+  Graph(const Graph&) = delete;
+  void operator=(const Graph&) = delete;
 };
 
 // TODO(josh11b): We may want to support keeping an index on various
@@ -792,14 +967,22 @@ inline bool IsHostMemoryPreserving(const Node* node) {
   return IsIdentity(node) || IsControlFlow(node);
 }
 
+inline bool IsDistributedCommunication(const Node* n) {
+  return n->IsDistributedCommunication();
+}
+
 // NOTE: We declare Reference type of NodeIter and NeighborIter as Node* (see
 // https://en.cppreference.com/w/cpp/iterator/iterator).
 
 // Iterator for stepping through the nodes of a graph.
-class NodeIter
-    : public std::iterator<std::forward_iterator_tag, Node, std::ptrdiff_t,
-                           /*Pointer*/ Node*, /*Reference*/ Node*> {
+class NodeIter {
  public:
+  using iterator_category = std::forward_iterator_tag;
+  using value_type = Node;
+  using difference_type = std::ptrdiff_t;
+  using pointer = Node*;
+  using reference = Node*;
+
   NodeIter(const Graph* graph, int id);
   bool operator==(const NodeIter& rhs) const;
   bool operator!=(const NodeIter& rhs) const;
@@ -814,10 +997,14 @@ class NodeIter
 };
 
 // Iterator for stepping through the neighbors of a node.
-class NeighborIter
-    : public std::iterator<std::forward_iterator_tag, Node, std::ptrdiff_t,
-                           /*Pointer*/ Node*, /*Reference*/ Node*> {
+class NeighborIter {
  public:
+  using iterator_category = std::forward_iterator_tag;
+  using value_type = Node;
+  using difference_type = std::ptrdiff_t;
+  using pointer = Node*;
+  using reference = Node*;
+
   NeighborIter(EdgeSet::const_iterator iter, bool incoming);
   bool operator==(const NeighborIter& rhs) const;
   bool operator!=(const NeighborIter& rhs) const;
@@ -845,7 +1032,7 @@ inline bool NodeIter::operator!=(const NodeIter& rhs) const {
 }
 
 inline void NodeIter::operator++() {
-  while (1) {
+  while (true) {
     DCHECK_LE(id_, graph_->num_node_ids());
     ++id_;
     if (id_ >= graph_->num_node_ids() || graph_->FindNodeId(id_) != nullptr) {
@@ -916,11 +1103,11 @@ inline void Node::set_assigned_device_name_index(int index) {
   assigned_device_name_index_ = index;
 }
 
-inline void Node::set_assigned_device_name(const string& device_name) {
+inline void Node::set_assigned_device_name(const std::string& device_name) {
   graph_->set_assigned_device_name(this, device_name);
 }
 
-inline const string& Node::assigned_device_name() const {
+inline const std::string& Node::assigned_device_name() const {
   return graph_->get_assigned_device_name(*this);
 }
 

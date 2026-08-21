@@ -18,19 +18,19 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/collective_util.h"
 #include "tensorflow/core/nccl/nccl_manager.h"
-#include "tensorflow/core/platform/tracing.h"
 #include "tensorflow/core/profiler/lib/traceme.h"
 
 namespace tensorflow {
 
-NcclBase::NcclBase(CollectiveType type, const string& name)
+NcclBase::NcclBase(CollectiveType type, const std::string& name)
     : type_(type), name_(name), col_ctx_(nullptr), col_params_(nullptr) {}
 
-Status NcclBase::InitializeCollectiveParams(CollectiveParams* col_params) {
+absl::Status NcclBase::InitializeCollectiveParams(
+    CollectiveParams* col_params) {
   if (type_ != col_params->instance.type) {
-    return errors::Internal("Expected initialized type ", type_,
-                            " to match type in CollectiveParams ",
-                            col_params->instance.type);
+    return absl::InternalError(absl::StrCat(
+        "Expected initialized type ", type_,
+        " to match type in CollectiveParams ", col_params->instance.type));
   }
 
   const char* expected_name;
@@ -44,37 +44,35 @@ Status NcclBase::InitializeCollectiveParams(CollectiveParams* col_params) {
     case GATHER_COLLECTIVE:
       expected_name = "NcclGather";
       break;
+    case REDUCE_SCATTER_COLLECTIVE:
+      expected_name = "NcclReduceScatter";
+      break;
+    case ALL_TO_ALL_COLLECTIVE:
+      expected_name = "NcclAllToAll";
+      break;
     default:
-      return errors::Internal("Unexpected CollectiveType ", type_);
+      return absl::InternalError(
+          absl::StrCat("Unexpected CollectiveType ", type_));
   }
 
   if (expected_name != col_params->instance.impl_details.collective_name) {
-    return errors::Internal("Unexpected combination of collective type ",
-                            col_params->instance.type, " and collective name ",
-                            col_params->instance.impl_details.collective_name,
-                            ", expected name ", expected_name);
+    return absl::InternalError(
+        absl::StrCat("Unexpected combination of collective type ",
+                     col_params->instance.type, " and collective name ",
+                     col_params->instance.impl_details.collective_name,
+                     ", expected name ", expected_name));
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status NcclBase::InitializeCollectiveContext(CollectiveContext* col_ctx) {
+absl::Status NcclBase::InitializeCollectiveContext(
+    std::shared_ptr<CollectiveContext> col_ctx) {
   col_ctx_ = col_ctx;
-  col_params_ = &col_ctx->col_params;
+  col_params_ = col_ctx->col_params.get();
   return collective_util::InitializeDeviceAndLocality(
       col_ctx->dev_mgr, col_ctx->device_name, &col_ctx->device,
       &col_ctx->device_locality);
-}
-
-Status NcclBase::InitializeCollectiveGroupRuntimeDetails(
-    CollGroupRuntimeDetails* col_group_runtime_details) {
-  col_group_runtime_details->communicator_key =
-      NcclManager::instance()->GenerateCommunicatorKey();
-  return Status::OK();
-}
-
-const string NcclBase::NcclCollectiveKey(const string& exec_key, int step_id) {
-  return strings::StrCat(exec_key, ":", step_id);
 }
 
 }  // namespace tensorflow

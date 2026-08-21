@@ -44,10 +44,10 @@ TensorShape ReductionHelper::shuffled_shape() {
   return shape;
 }
 
-gtl::InlinedVector<int32, 8> ReductionHelper::permutation() {
+absl::InlinedVector<int32_t, 8> ReductionHelper::permutation() {
   const int dims = data_reshape_.size();
   const int unreduced_dims = (dims + !reduce_first_axis_) / 2;
-  gtl::InlinedVector<int32, 8> perm(dims);
+  absl::InlinedVector<int32_t, 8> perm(dims);
   for (int i = 0; i < unreduced_dims; i++) {
     perm[i] = 2 * i + reduce_first_axis_;
   }
@@ -58,10 +58,10 @@ gtl::InlinedVector<int32, 8> ReductionHelper::permutation() {
 }
 
 template <typename Tperm>
-Status SimplifyHelper(const Tensor& data, const Tensor& axis,
-                      gtl::InlinedVector<bool, 4>& bitmap) {
+absl::Status SimplifyHelper(const Tensor& data, const Tensor& axis,
+                            absl::InlinedVector<bool, 4>& bitmap) {
   auto axis_vec = axis.flat<Tperm>();
-  for (int64 i = 0; i < axis.NumElements(); ++i) {
+  for (int64_t i = 0; i < axis.NumElements(); ++i) {
     Tperm index = axis_vec(i);
     if (index < -data.dims() || index >= data.dims()) {
       return errors::InvalidArgument("Invalid reduction dimension (", index,
@@ -69,19 +69,24 @@ Status SimplifyHelper(const Tensor& data, const Tensor& axis,
                                      " dimension(s)");
     }
     index = (index + data.dims()) % data.dims();
+    if (bitmap[index]) {
+      return errors::InvalidArgument(
+          "Invalid reduction arguments: Axes contains duplicate dimension: ",
+          index);
+    }
     bitmap[index] = true;
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status ReductionHelper::Simplify(const Tensor& data, const Tensor& axis,
-                                 const bool keep_dims) {
+absl::Status ReductionHelper::Simplify(const Tensor& data, const Tensor& axis,
+                                       const bool keep_dims) {
   // bitmap[i] indicates whether to reduce data along i-th axis.
-  gtl::InlinedVector<bool, 4> bitmap(data.dims(), false);
+  absl::InlinedVector<bool, 4> bitmap(data.dims(), false);
   if (axis.dtype() == DT_INT32) {
-    TF_RETURN_IF_ERROR(SimplifyHelper<int32>(data, axis, bitmap));
+    TF_RETURN_IF_ERROR(SimplifyHelper<int32_t>(data, axis, bitmap));
   } else {
-    TF_RETURN_IF_ERROR(SimplifyHelper<int64>(data, axis, bitmap));
+    TF_RETURN_IF_ERROR(SimplifyHelper<int64_t>(data, axis, bitmap));
   }
   // Output tensor's dim sizes.
   out_shape_.clear();
@@ -149,7 +154,7 @@ Status ReductionHelper::Simplify(const Tensor& data, const Tensor& axis,
   VLOG(1) << "data reshape: " << absl::StrJoin(data_reshape_, ",");
   VLOG(1) << "out  reshape: " << absl::StrJoin(out_reshape_, ",");
   VLOG(1) << "out    shape: " << absl::StrJoin(out_shape_, ",");
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace tensorflow

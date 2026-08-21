@@ -17,6 +17,8 @@ limitations under the License.
 #define TENSORFLOW_CORE_FRAMEWORK_REGISTER_TYPES_H_
 // This file is used by cuda code and must remain compilable by nvcc.
 
+#include <cstdint>  // IWYU pragma: export
+
 #include "tensorflow/core/framework/numeric_types.h"
 #include "tensorflow/core/framework/resource_handle.h"
 #include "tensorflow/core/framework/variant.h"
@@ -61,19 +63,19 @@ limitations under the License.
 // readability.
 #define TF_CALL_float(m) m(float)
 #define TF_CALL_double(m) m(double)
-#define TF_CALL_int32(m) m(::tensorflow::int32)
-#define TF_CALL_uint32(m) m(::tensorflow::uint32)
-#define TF_CALL_uint8(m) m(::tensorflow::uint8)
-#define TF_CALL_int16(m) m(::tensorflow::int16)
+#define TF_CALL_int32(m) m(::int32_t)
+#define TF_CALL_uint32(m) m(::uint32_t)
+#define TF_CALL_uint8(m) m(::uint8_t)
+#define TF_CALL_int16(m) m(::int16_t)
 
-#define TF_CALL_int8(m) m(::tensorflow::int8)
+#define TF_CALL_int8(m) m(::int8_t)
 #define TF_CALL_string(m) m(::tensorflow::tstring)
 #define TF_CALL_tstring(m) m(::tensorflow::tstring)
 #define TF_CALL_resource(m) m(::tensorflow::ResourceHandle)
 #define TF_CALL_variant(m) m(::tensorflow::Variant)
 #define TF_CALL_complex64(m) m(::tensorflow::complex64)
-#define TF_CALL_int64(m) m(::tensorflow::int64)
-#define TF_CALL_uint64(m) m(::tensorflow::uint64)
+#define TF_CALL_int64(m) m(::int64_t)
+#define TF_CALL_uint64(m) m(::uint64_t)
 #define TF_CALL_bool(m) m(bool)
 
 #define TF_CALL_qint8(m) m(::tensorflow::qint8)
@@ -83,9 +85,21 @@ limitations under the License.
 #define TF_CALL_qint16(m) m(::tensorflow::qint16)
 
 #define TF_CALL_quint16(m) m(::tensorflow::quint16)
-#define TF_CALL_uint16(m) m(::tensorflow::uint16)
+#define TF_CALL_uint16(m) m(::uint16_t)
 #define TF_CALL_complex128(m) m(::tensorflow::complex128)
 #define TF_CALL_half(m) m(Eigen::half)
+
+#define TF_CALL_float8_e5m2(m) m(::tensorflow::float8_e5m2)
+#define TF_CALL_float8_e4m3fn(m) m(::tensorflow::float8_e4m3fn)
+#define TF_CALL_float8_e4m3fnuz(m) m(::tensorflow::float8_e4m3fnuz)
+#define TF_CALL_float8_e4m3b11fnuz(m) m(::tensorflow::float8_e4m3b11fnuz)
+#define TF_CALL_float8_e5m2fnuz(m) m(::tensorflow::float8_e5m2fnuz)
+#define TF_CALL_float4_e2m1fn(m) m(::tensorflow::float4_e2m1fn)
+
+#define TF_CALL_int4(m) m(::tensorflow::int4)
+#define TF_CALL_uint4(m) m(::tensorflow::uint4)
+#define TF_CALL_int2(m) m(::tensorflow::int2)
+#define TF_CALL_uint2(m) m(::tensorflow::uint2)
 
 #elif defined(__ANDROID_TYPES_FULL__)
 
@@ -93,7 +107,7 @@ limitations under the License.
 // supported.
 #define TF_CALL_float(m) m(float)
 #define TF_CALL_double(m)
-#define TF_CALL_int32(m) m(::tensorflow::int32)
+#define TF_CALL_int32(m) m(::int32_t)
 #define TF_CALL_uint32(m)
 #define TF_CALL_uint8(m)
 #define TF_CALL_int16(m)
@@ -104,7 +118,7 @@ limitations under the License.
 #define TF_CALL_resource(m)
 #define TF_CALL_variant(m)
 #define TF_CALL_complex64(m)
-#define TF_CALL_int64(m) m(::tensorflow::int64)
+#define TF_CALL_int64(m) m(::int64_t)
 #define TF_CALL_uint64(m)
 #define TF_CALL_bool(m) m(bool)
 
@@ -119,12 +133,24 @@ limitations under the License.
 #define TF_CALL_complex128(m)
 #define TF_CALL_half(m) m(Eigen::half)
 
+#define TF_CALL_float8_e5m2(m)
+#define TF_CALL_float8_e4m3fn(m)
+#define TF_CALL_float8_e4m3fnuz(m)
+#define TF_CALL_float8_e4m3b11fnuz(m)
+#define TF_CALL_float8_e5m2fnuz(m)
+#define TF_CALL_float4_e2m1fn(m)
+
+#define TF_CALL_int4(m)
+#define TF_CALL_uint4(m)
+#define TF_CALL_int2(m)
+#define TF_CALL_uint2(m)
+
 #else  // defined(IS_MOBILE_PLATFORM) && !defined(__ANDROID_TYPES_FULL__)
 
 // Only float, int32, and bool are supported.
 #define TF_CALL_float(m) m(float)
 #define TF_CALL_double(m)
-#define TF_CALL_int32(m) m(::tensorflow::int32)
+#define TF_CALL_int32(m) m(::int32_t)
 #define TF_CALL_uint32(m)
 #define TF_CALL_uint8(m)
 #define TF_CALL_int16(m)
@@ -150,42 +176,49 @@ limitations under the License.
 #define TF_CALL_complex128(m)
 #define TF_CALL_half(m)
 
+#define TF_CALL_float8_e5m2(m)
+#define TF_CALL_float8_e4m3fn(m)
+#define TF_CALL_float8_e4m3fnuz(m)
+#define TF_CALL_float8_e4m3b11fnuz(m)
+#define TF_CALL_float8_e5m2fnuz(m)
+#define TF_CALL_float4_e2m1fn(m)
+
+#define TF_CALL_int4(m)
+#define TF_CALL_uint4(m)
+#define TF_CALL_int2(m)
+#define TF_CALL_uint2(m)
+
 #endif  // defined(IS_MOBILE_PLATFORM)  - end of TF_CALL_type defines
 
 // Defines for sets of types.
+#define TF_CALL_INTEGRAL_TYPES_NO_INT32(m)                               \
+  TF_CALL_uint64(m) TF_CALL_int64(m) TF_CALL_uint32(m) TF_CALL_uint16(m) \
+      TF_CALL_int16(m) TF_CALL_uint8(m) TF_CALL_int8(m)
 
-// TODO(b/111604096): Add uint32 and uint64 to TF_CALL_INTEGRAL_TYPES.
-//
-// The uint32 and uint64 types were introduced in 10/2017 to be used via XLA and
-// thus were not included in TF_CALL_INTEGRAL_TYPES. Including them in
-// TF_CALL_INTEGRAL_TYPES should only happen after evaluating the effect on the
-// TF binary size and performance.
-#define TF_CALL_INTEGRAL_TYPES(m)                                      \
-  TF_CALL_int64(m) TF_CALL_int32(m) TF_CALL_uint16(m) TF_CALL_int16(m) \
-      TF_CALL_uint8(m) TF_CALL_int8(m)
+#define TF_CALL_INTEGRAL_TYPES(m) \
+  TF_CALL_INTEGRAL_TYPES_NO_INT32(m) TF_CALL_int32(m)
 
 #define TF_CALL_FLOAT_TYPES(m) \
   TF_CALL_half(m) TF_CALL_bfloat16(m) TF_CALL_float(m) TF_CALL_double(m)
 
 #define TF_CALL_REAL_NUMBER_TYPES(m) \
-  TF_CALL_INTEGRAL_TYPES(m)          \
-  TF_CALL_FLOAT_TYPES(m)
+  TF_CALL_INTEGRAL_TYPES(m) TF_CALL_FLOAT_TYPES(m)
 
 #define TF_CALL_REAL_NUMBER_TYPES_NO_BFLOAT16(m) \
   TF_CALL_INTEGRAL_TYPES(m) TF_CALL_half(m) TF_CALL_float(m) TF_CALL_double(m)
 
-#define TF_CALL_REAL_NUMBER_TYPES_NO_INT32(m)                              \
-  TF_CALL_half(m) TF_CALL_bfloat16(m) TF_CALL_float(m) TF_CALL_double(m)   \
-      TF_CALL_int64(m) TF_CALL_uint16(m) TF_CALL_int16(m) TF_CALL_uint8(m) \
-          TF_CALL_int8(m)
+#define TF_CALL_REAL_NUMBER_TYPES_NO_INT32(m)                            \
+  TF_CALL_half(m) TF_CALL_bfloat16(m) TF_CALL_float(m) TF_CALL_double(m) \
+      TF_CALL_INTEGRAL_TYPES_NO_INT32(m)
 
-// Call "m" for all number types, including complex64 and complex128.
+#define TF_CALL_COMPLEX_TYPES(m) TF_CALL_complex64(m) TF_CALL_complex128(m)
+
+// Call "m" for all number types, including complex types
 #define TF_CALL_NUMBER_TYPES(m) \
-  TF_CALL_REAL_NUMBER_TYPES(m) TF_CALL_complex64(m) TF_CALL_complex128(m)
+  TF_CALL_REAL_NUMBER_TYPES(m) TF_CALL_COMPLEX_TYPES(m)
 
 #define TF_CALL_NUMBER_TYPES_NO_INT32(m) \
-  TF_CALL_REAL_NUMBER_TYPES_NO_INT32(m)  \
-  TF_CALL_complex64(m) TF_CALL_complex128(m)
+  TF_CALL_REAL_NUMBER_TYPES_NO_INT32(m) TF_CALL_COMPLEX_TYPES(m)
 
 #define TF_CALL_POD_TYPES(m) TF_CALL_NUMBER_TYPES(m) TF_CALL_bool(m)
 
@@ -198,12 +231,11 @@ limitations under the License.
 
 // Call "m" on all number types supported on GPU.
 #define TF_CALL_GPU_NUMBER_TYPES(m) \
-  TF_CALL_half(m) TF_CALL_float(m) TF_CALL_double(m)
+  TF_CALL_half(m) TF_CALL_bfloat16(m) TF_CALL_float(m) TF_CALL_double(m)
 
 // Call "m" on all types supported on GPU.
 #define TF_CALL_GPU_ALL_TYPES(m) \
-  TF_CALL_GPU_NUMBER_TYPES(m)    \
-  TF_CALL_bool(m) TF_CALL_complex64(m) TF_CALL_complex128(m)
+  TF_CALL_GPU_NUMBER_TYPES(m) TF_CALL_COMPLEX_TYPES(m) TF_CALL_bool(m)
 
 #define TF_CALL_GPU_NUMBER_TYPES_NO_HALF(m) TF_CALL_float(m) TF_CALL_double(m)
 
@@ -213,22 +245,9 @@ limitations under the License.
   TF_CALL_qint8(m) TF_CALL_quint8(m) TF_CALL_qint32(m)
 
 // Types used for save and restore ops.
-#define TF_CALL_SAVE_RESTORE_TYPES(m)                                     \
-  TF_CALL_INTEGRAL_TYPES(m)                                               \
-  TF_CALL_half(m) TF_CALL_float(m) TF_CALL_double(m) TF_CALL_complex64(m) \
-      TF_CALL_complex128(m) TF_CALL_bool(m) TF_CALL_tstring(m)            \
-          TF_CALL_QUANTIZED_TYPES(m)
-
-#ifdef TENSORFLOW_SYCL_NO_DOUBLE
-#define TF_CALL_SYCL_double(m)
-#else  // TENSORFLOW_SYCL_NO_DOUBLE
-#define TF_CALL_SYCL_double(m) TF_CALL_double(m)
-#endif  // TENSORFLOW_SYCL_NO_DOUBLE
-
-#ifdef __ANDROID_TYPES_SLIM__
-#define TF_CALL_SYCL_NUMBER_TYPES(m) TF_CALL_float(m)
-#else  // __ANDROID_TYPES_SLIM__
-#define TF_CALL_SYCL_NUMBER_TYPES(m) TF_CALL_float(m) TF_CALL_SYCL_double(m)
-#endif  // __ANDROID_TYPES_SLIM__
+#define TF_CALL_SAVE_RESTORE_TYPES(m)      \
+  TF_CALL_REAL_NUMBER_TYPES_NO_BFLOAT16(m) \
+  TF_CALL_COMPLEX_TYPES(m)                 \
+  TF_CALL_QUANTIZED_TYPES(m) TF_CALL_bool(m) TF_CALL_tstring(m)
 
 #endif  // TENSORFLOW_CORE_FRAMEWORK_REGISTER_TYPES_H_

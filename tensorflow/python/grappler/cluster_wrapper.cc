@@ -15,7 +15,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cfloat>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -24,8 +26,10 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "include/pybind11/pybind11.h"
-#include "include/pybind11/stl.h"
+#include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "pybind11/pybind11.h"  // from @pybind11
+#include "pybind11/stl.h"  // from @pybind11
 #include "tensorflow/core/framework/kernel_def.pb.h"
 #include "tensorflow/core/framework/memory_types.h"
 #include "tensorflow/core/framework/op_def.pb.h"
@@ -49,30 +53,29 @@ limitations under the License.
 
 namespace py = pybind11;
 
-tensorflow::Status _GetOpPerformanceDataAndRunTime(
+absl::Status _GetOpPerformanceDataAndRunTime(
     const tensorflow::grappler::GrapplerItem& item,
     tensorflow::grappler::CostEstimator* cost_measure,
     tensorflow::OpPerformanceList* op_performance_data,
     tensorflow::grappler::Costs* costs) {
-  tensorflow::Status status = cost_measure->Initialize(item);
+  absl::Status status = cost_measure->Initialize(item);
   if (!status.ok()) return status;
 
   tensorflow::RunMetadata run_metadata;
-  MaybeRaiseRegisteredFromStatus(
+  tsl::MaybeRaiseRegisteredFromStatus(
       cost_measure->PredictCosts(item.graph, &run_metadata, costs));
 
   if (op_performance_data) {
     *op_performance_data = tensorflow::grappler::CostGraphToOpPerformanceData(
         run_metadata.cost_graph(), item.graph);
   }
-  return tensorflow::Status::OK();
+  return absl::OkStatus();
 }
 
 PYBIND11_MAKE_OPAQUE(tensorflow::grappler::Cluster);
 
 PYBIND11_MODULE(_pywrap_tf_cluster, m) {
-  py::class_<tensorflow::grappler::Cluster> grappler_cluster(
-      m, "tensorflow::grappler::Cluster");
+  py::class_<tensorflow::grappler::Cluster> grappler_cluster(m, "Cluster");
 
   m.def("TF_NewCluster",
         [](bool allow_soft_placement,
@@ -89,7 +92,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
           cluster->DisableDetailedStats(disable_detailed_stats);
           cluster->AllowSoftPlacement(allow_soft_placement);
           cluster->SetNumWarmupSteps(10);
-          MaybeRaiseRegisteredFromStatus(cluster->Provision());
+          tsl::MaybeRaiseRegisteredFromStatus(cluster->Provision());
           return cluster.release();
         });
 
@@ -99,7 +102,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
           std::vector<tensorflow::NamedDevice> named_devices;
           for (const auto& s : serialized_named_devices) {
             tensorflow::NamedDevice named_device;
-            if (!named_device.ParseFromString(s)) {
+            if (!named_device.ParseFromString(std::string(s))) {
               throw std::invalid_argument(
                   "The NamedDevice could not be parsed as a valid protocol "
                   "buffer");
@@ -116,7 +119,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
           {
             // TODO(petebu): Do we need to hold the GIL here?
             py::gil_scoped_acquire acquire;
-            MaybeRaiseRegisteredFromStatus(cluster->Provision());
+            tsl::MaybeRaiseRegisteredFromStatus(cluster->Provision());
           }
           return cluster.release();
         });
@@ -124,7 +127,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
   m.def("TF_ShutdownCluster", [](tensorflow::grappler::Cluster* cluster) {
     // TODO(petebu): Do we need to hold the GIL here?
     py::gil_scoped_acquire acquire;
-    cluster->Shutdown();
+    (void)cluster->Shutdown();
   });
 
   m.def("TF_ListDevices",
@@ -146,6 +149,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
     std::vector<tensorflow::OpDef> ops;
     registry->GetRegisteredOps(&ops);
     std::vector<std::string> op_names;
+    op_names.reserve(ops.size());
     for (const tensorflow::OpDef& op : ops) {
       op_names.push_back(op.name());
     }
@@ -159,9 +163,9 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
          tensorflow::grappler::GrapplerItem* item)
           -> std::unordered_map<std::string, std::vector<std::string>> {
         if (cluster == nullptr || item == nullptr) {
-          MaybeRaiseRegisteredFromStatus(tensorflow::Status(
-              tensorflow::errors::Internal("You need both a cluster and an "
-                                           "item to get supported devices.")));
+          tsl::MaybeRaiseRegisteredFromStatus(absl::Status(
+              absl::InternalError("You need both a cluster and an "
+                                  "item to get supported devices.")));
         }
         const std::unordered_map<std::string, tensorflow::DeviceProperties>&
             devices = cluster->GetDevices();
@@ -184,7 +188,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
             } else {
               // Check the kernel capabilities
               const tensorflow::DeviceType dev_type(type);
-              tensorflow::Status s =
+              absl::Status s =
                   tensorflow::FindKernelDef(dev_type, node, nullptr, nullptr);
               if (s.ok()) {
                 supported_device_types[node.name()].insert(type);
@@ -193,7 +197,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
                 // TODO: extends this to support outputs as well
                 tensorflow::MemoryTypeVector inp_mtypes;
                 tensorflow::MemoryTypeVector out_mtypes;
-                tensorflow::Status s = tensorflow::MemoryTypesForNode(
+                absl::Status s = tensorflow::MemoryTypesForNode(
                     tensorflow::OpRegistry::Global(), dev_type, node,
                     &inp_mtypes, &out_mtypes);
                 if (s.ok()) {
@@ -241,7 +245,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
 
   m.def("TF_EstimatePerformance", [](const py::bytes& serialized_device) {
     tensorflow::NamedDevice device;
-    if (!device.ParseFromString(serialized_device)) {
+    if (!device.ParseFromString(std::string(serialized_device))) {
       throw std::invalid_argument(
           "The NamedDevice could not be parsed as a valid protocol buffer");
     }
@@ -261,7 +265,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
 
           tensorflow::OpPerformanceList op_performance_data;
           tensorflow::grappler::Costs costs;
-          tensorflow::Status s = _GetOpPerformanceDataAndRunTime(
+          absl::Status s = _GetOpPerformanceDataAndRunTime(
               *item, &cost_measure, &op_performance_data, &costs);
           double run_time = FLT_MAX;
           if (s.ok()) {
@@ -270,7 +274,7 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
           tensorflow::StepStats step_stats;
           if (generate_timeline) {
             tensorflow::RunMetadata metadata;
-            MaybeRaiseRegisteredFromStatus(
+            tsl::MaybeRaiseRegisteredFromStatus(
                 cluster->Run(item->graph, item->feed, item->fetch, &metadata));
             step_stats = metadata.step_stats();
           }
@@ -297,17 +301,16 @@ PYBIND11_MODULE(_pywrap_tf_cluster, m) {
           -> std::unordered_map<std::string,
                                 std::tuple<int64_t, std::vector<MemoryUsage>>> {
         if (item == nullptr || cluster == nullptr) {
-          MaybeRaiseRegisteredFromStatus(
-              tensorflow::Status(tensorflow::errors::Internal(
-                  "You need both a cluster and an item to determine peak "
-                  "memory usage.")));
+          tsl::MaybeRaiseRegisteredFromStatus(absl::Status(absl::InternalError(
+              "You need both a cluster and an item to determine peak "
+              "memory usage.")));
         }
         tensorflow::grappler::GraphMemory memory(*item);
 
         if (cluster->DetailedStatsEnabled()) {
-          MaybeRaiseRegisteredFromStatus(memory.InferDynamically(cluster));
+          tsl::MaybeRaiseRegisteredFromStatus(memory.InferDynamically(cluster));
         } else {
-          MaybeRaiseRegisteredFromStatus(
+          tsl::MaybeRaiseRegisteredFromStatus(
               memory.InferStatically(cluster->GetDevices()));
         }
 

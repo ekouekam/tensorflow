@@ -38,7 +38,7 @@ template <typename T, bool BIG>
 struct Wrapper {
   T value;
   char big[BIG ? 256 : 1];
-  string TypeName() const { return "POD"; }
+  std::string TypeName() const { return "POD"; }
 };
 
 template <bool BIG>
@@ -87,7 +87,7 @@ class MaybeAlive {
 
   static int LiveCounter() { return live_counter_; }
 
-  string TypeName() const { return "MaybeAlive"; }
+  std::string TypeName() const { return "MaybeAlive"; }
   void Encode(VariantTensorData* data) const {}
   bool Decode(VariantTensorData data) { return false; }
 
@@ -127,7 +127,7 @@ class DeleteCounter {
   char big_[BIG ? 256 : 1];
   int* counter_;
 
-  string TypeName() const { return "DeleteCounter"; }
+  std::string TypeName() const { return "DeleteCounter"; }
   void Encode(VariantTensorData* data) const {}
   bool Decode(VariantTensorData data) { return false; }
 };
@@ -248,7 +248,7 @@ class MoveAndCopyCounter {
   int* move_counter_;
   int* copy_counter_;
 
-  string TypeName() const { return "MoveAndCopyCounter"; }
+  std::string TypeName() const { return "MoveAndCopyCounter"; }
   void Encode(VariantTensorData* data) const {}
   bool Decode(VariantTensorData data) { return false; }
 };
@@ -464,16 +464,16 @@ TEST(VariantTest, Tensor) {
 
   Tensor& bar_t = x.emplace<Tensor>(DT_INT64, TensorShape({1}));
   EXPECT_EQ(&bar_t, x.get<Tensor>());
-  bar_t.vec<int64>()(0) = 17;
-  EXPECT_EQ(x.get<Tensor>()->vec<int64>()(0), 17);
-  bar_t.vec<int64>()(0) += 1;
-  EXPECT_EQ(x.get<Tensor>()->vec<int64>()(0), 18);
+  bar_t.vec<int64_t>()(0) = 17;
+  EXPECT_EQ(x.get<Tensor>()->vec<int64_t>()(0), 17);
+  bar_t.vec<int64_t>()(0) += 1;
+  EXPECT_EQ(x.get<Tensor>()->vec<int64_t>()(0), 18);
 }
 
 TEST(VariantTest, NontrivialTensorVariantCopy) {
   Tensor variants(DT_VARIANT, {});
   Tensor t(true);
-  test::FillValues<Variant>(&variants, gtl::ArraySlice<Variant>({t}));
+  test::FillValues<Variant>(&variants, absl::Span<const Variant>({t}));
   const Tensor* t_c = variants.flat<Variant>()(0).get<Tensor>();
   EXPECT_EQ(t_c->dtype(), t.dtype());
   EXPECT_EQ(t_c->shape(), t.shape());
@@ -538,7 +538,7 @@ struct TensorList {
     return true;
   }
 
-  string TypeName() const { return "TensorList"; }
+  std::string TypeName() const { return "TensorList"; }
 
   std::vector<Tensor> vec;
 };
@@ -589,10 +589,10 @@ TEST(VariantTest, TensorListTest) {
   serialized.ToProto(&data);
   const Variant y_unknown = data;
   EXPECT_EQ(y_unknown.TypeName(), "TensorList");
-  EXPECT_EQ(y_unknown.TypeId(), MakeTypeIndex<VariantTensorDataProto>());
+  EXPECT_EQ(y_unknown.TypeId(), TypeIndex::Make<VariantTensorDataProto>());
   EXPECT_EQ(y_unknown.DebugString(),
-            strings::StrCat(
-                "Variant<type: TensorList value: ", data.DebugString(), ">"));
+            absl::StrCat("Variant<type: TensorList value: ", data.DebugString(),
+                         ">"));
 }
 
 template <bool BIG>
@@ -616,7 +616,7 @@ void PodUpdateTest() {
     float y;
     char big[BIG ? 256 : 1];
 
-    string TypeName() const { return "POD"; }
+    std::string TypeName() const { return "POD"; }
   };
 
   Variant x = Pod{10, 20.f};
@@ -639,7 +639,7 @@ void TestEncodeDecodePod() {
     float y;
     char big[BIG ? 256 : 1];
 
-    string TypeName() const { return "POD"; }
+    std::string TypeName() const { return "POD"; }
   };
 
   Variant x;
@@ -675,6 +675,18 @@ TEST(VariantTest, EncodeDecodeTensor) {
             "Variant<type: tensorflow::Tensor value: Tensor<type: int32 shape: "
             "[] values: 42>>");
   EXPECT_EQ(x.get<Tensor>()->flat<int>()(0), y.get<Tensor>()->flat<int>()(0));
+}
+
+TEST(BoolVariantTest, DecodeNonBool) {
+  Tensor parsed(DT_VARIANT);
+  TensorProto tensor_proto;
+  tensor_proto.set_dtype(DT_VARIANT);
+  VariantTensorDataProto* variant = tensor_proto.add_variant_val();
+  variant->set_type_name("bool");
+  variant->set_metadata("-");  // 42
+  EXPECT_TRUE(parsed.FromProto(tensor_proto));
+  EXPECT_EQ(parsed.NumElements(), 1);
+  EXPECT_TRUE(parsed.flat<Variant>()(0).get<bool>());
 }
 
 }  // end namespace tensorflow

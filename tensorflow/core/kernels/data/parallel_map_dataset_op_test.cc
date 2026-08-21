@@ -11,8 +11,11 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/parallel_map_dataset_op.h"
 
-#include "tensorflow/core/kernels/data/dataset_test_base.h"
-#include "tensorflow/core/kernels/data/name_utils.h"
+#include <gtest/gtest.h>
+#include "xla/tsl/lib/core/status_test_util.h"
+#include "tensorflow/core/data/dataset_test_base.h"
+#include "tensorflow/core/data/name_utils.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 
 namespace tensorflow {
 namespace data {
@@ -31,7 +34,7 @@ class ParallelMapDatasetParams : public DatasetParams {
       const DataTypeVector& output_dtypes,
       const std::vector<PartialTensorShape>& output_shapes,
       bool use_inter_op_parallelism, const std::string& deterministic,
-      bool preserve_cardinality, string node_name)
+      bool preserve_cardinality, std::string node_name)
       : DatasetParams(std::move(output_dtypes), std::move(output_shapes),
                       std::move(node_name)),
         other_arguments_(std::move(other_arguments)),
@@ -42,7 +45,7 @@ class ParallelMapDatasetParams : public DatasetParams {
         use_inter_op_parallelism_(use_inter_op_parallelism),
         deterministic_(deterministic),
         preserve_cardinality_(preserve_cardinality) {
-    input_dataset_params_.push_back(absl::make_unique<T>(input_dataset_params));
+    input_dataset_params_.push_back(std::make_unique<T>(input_dataset_params));
     op_version_ = kOpVersion;
     name_utils::IteratorPrefixParams params;
     params.op_version = op_version_;
@@ -54,34 +57,34 @@ class ParallelMapDatasetParams : public DatasetParams {
   std::vector<Tensor> GetInputTensors() const override {
     auto input_tensors = other_arguments_;
     input_tensors.emplace_back(
-        CreateTensor<int64>(TensorShape({}), {num_parallel_calls_}));
+        CreateTensor<int64_t>(TensorShape({}), {num_parallel_calls_}));
     return input_tensors;
   }
 
-  Status GetInputNames(std::vector<string>* input_names) const override {
+  absl::Status GetInputNames(
+      std::vector<std::string>* input_names) const override {
     input_names->emplace_back(ParallelMapDatasetOp::kInputDataset);
     for (int i = 0; i < other_arguments_.size(); ++i) {
       input_names->emplace_back(
           absl::StrCat(ParallelMapDatasetOp::kOtherArguments, "_", i));
     }
     input_names->emplace_back(ParallelMapDatasetOp::kNumParallelCalls);
-    return Status::OK();
+    return absl::OkStatus();
   }
 
-  Status GetAttributes(AttributeVector* attr_vector) const override {
-    *attr_vector = {
-        {ParallelMapDatasetOp::kFunc, func_},
-        {ParallelMapDatasetOp::kTarguments, type_arguments_},
-        {ParallelMapDatasetOp::kOutputShapes, output_shapes_},
-        {ParallelMapDatasetOp::kOutputTypes, output_dtypes_},
-        {ParallelMapDatasetOp::kUseInterOpParallelism,
-         use_inter_op_parallelism_},
-        {ParallelMapDatasetOp::kDeterministic, deterministic_},
-        {ParallelMapDatasetOp::kPreserveCardinality, preserve_cardinality_}};
-    return Status::OK();
+  absl::Status GetAttributes(AttributeVector* attr_vector) const override {
+    *attr_vector = {{"f", func_},
+                    {"Targuments", type_arguments_},
+                    {"output_shapes", output_shapes_},
+                    {"output_types", output_dtypes_},
+                    {"use_inter_op_parallelism", use_inter_op_parallelism_},
+                    {"deterministic", deterministic_},
+                    {"preserve_cardinality", preserve_cardinality_},
+                    {"metadata", ""}};
+    return absl::OkStatus();
   }
 
-  string dataset_type() const override {
+  std::string dataset_type() const override {
     return ParallelMapDatasetOp::kDatasetType;
   }
 
@@ -100,7 +103,7 @@ class ParallelMapDatasetParams : public DatasetParams {
 
 class ParallelMapDatasetOpTest : public DatasetOpsTestBase {};
 
-FunctionDefHelper::AttrValueWrapper MapFunc(const string& func_name,
+FunctionDefHelper::AttrValueWrapper MapFunc(const std::string& func_name,
                                             const DataType& dtype) {
   return FunctionDefHelper::FunctionRef(func_name, {{"T", dtype}});
 }
@@ -252,6 +255,29 @@ ParallelMapDatasetParams ParallelMapDatasetParams8() {
       /*node_name=*/kNodeName);
 }
 
+// Case when the output_shapes is partial(unknown)
+ParallelMapDatasetParams ParallelMapDatasetParams9() {
+  return ParallelMapDatasetParams(
+      BatchDatasetParams(RangeDatasetParams(0, 4, 1),
+                         /*batch_size=*/3,
+                         /*drop_remainder=*/false,
+                         /*parallel_copy*/ false,
+                         /*output_dtypes=*/{DT_INT64},
+                         /*output_shapes=*/{PartialTensorShape({-1})},
+                         /*node_name=*/"batch_dataset"),
+      /*other_arguments=*/{},
+      /*num_parallel_calls=*/1,
+      /*func=*/MapFunc("XTimesTwo", DT_INT64),
+      /*func_lib*/ {test::function::XTimesTwo()},
+      /*type_arguments=*/{},
+      /*output_dtypes=*/{DT_INT64},
+      /*output_shapes=*/{PartialTensorShape({-1})},
+      /*use_inter_op_parallelism=*/false,
+      /*deterministic=*/DeterminismPolicy::kDeterministic,
+      /*preserve_cardinality=*/false,
+      /*node_name=*/kNodeName);
+}
+
 ParallelMapDatasetParams ParallelMapDatasetParamsWithInvalidNumParallelCalls() {
   return ParallelMapDatasetParams(
       RangeDatasetParams(0, 10, 3),
@@ -271,28 +297,34 @@ ParallelMapDatasetParams ParallelMapDatasetParamsWithInvalidNumParallelCalls() {
 std::vector<GetNextTestCase<ParallelMapDatasetParams>> GetNextTestCases() {
   return {{/*dataset_params=*/ParallelMapDatasetParams1(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams2(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/false},
           {/*dataset_params=*/ParallelMapDatasetParams3(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams4(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams5(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
            /*compare_order=*/false},
           {/*dataset_params=*/
            ParallelMapDatasetParams6(),
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           /*compare_order=*/true},
+          {/*dataset_params=*/
+           ParallelMapDatasetParams9(),
+           /*expected_outputs=*/
+           {CreateTensor<int64_t>(TensorShape{3}, {0, 2, 4}),
+            CreateTensor<int64_t>(TensorShape{1}, {6})},
            /*compare_order=*/true}};
 }
 
@@ -326,20 +358,34 @@ TEST_F(ParallelMapDatasetOpTest, DatasetOutputShapes) {
   TF_ASSERT_OK(CheckDatasetOutputShapes({PartialTensorShape({})}));
 }
 
+TEST_F(ParallelMapDatasetOpTest, DatasetElementSizeHasValue) {
+  auto dataset_params = ParallelMapDatasetParams1();
+  TF_ASSERT_OK(Initialize(dataset_params));
+  auto element_size = dataset_->GetEstimatedElementSize();
+  ASSERT_TRUE(element_size.has_value());
+  EXPECT_GT(element_size.value(), 0);
+}
+
+TEST_F(ParallelMapDatasetOpTest, DatasetElementSizeNoValue) {
+  auto dataset_params = ParallelMapDatasetParams9();
+  TF_ASSERT_OK(Initialize(dataset_params));
+  EXPECT_FALSE(dataset_->GetEstimatedElementSize().has_value());
+}
+
 std::vector<CardinalityTestCase<ParallelMapDatasetParams>>
 CardinalityTestCases() {
   return {{/*dataset_params=*/ParallelMapDatasetParams1(),
-           /*expected_cardinality=*/4},
+           /*expected_cardinality=*/kUnknownCardinality},
           {/*dataset_params=*/ParallelMapDatasetParams2(),
            /*expected_cardinality=*/4},
           {/*dataset_params=*/ParallelMapDatasetParams3(),
-           /*expected_cardinality=*/4},
+           /*expected_cardinality=*/kUnknownCardinality},
           {/*dataset_params=*/ParallelMapDatasetParams4(),
-           /*expected_cardinality=*/4},
+           /*expected_cardinality=*/kUnknownCardinality},
           {/*dataset_params=*/ParallelMapDatasetParams5(),
            /*expected_cardinality=*/4},
           {/*dataset_params=*/ParallelMapDatasetParams6(),
-           /*expected_cardinality=*/4}};
+           /*expected_cardinality=*/kUnknownCardinality}};
 }
 
 DATASET_CARDINALITY_TEST_P(ParallelMapDatasetOpTest, ParallelMapDatasetParams,
@@ -372,33 +418,33 @@ IteratorSaveAndRestoreTestCases() {
   return {{/*dataset_params=*/ParallelMapDatasetParams1(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams2(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/false},
           {/*dataset_params=*/ParallelMapDatasetParams3(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams4(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {6}, {12}, {18}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {6}, {12}, {18}}),
            /*compare_order=*/true},
           {/*dataset_params=*/ParallelMapDatasetParams5(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
            /*compare_order=*/false},
           {/*dataset_params=*/
            ParallelMapDatasetParams6(),
            /*breakpoints=*/{0, 1, 5},
            /*expected_outputs=*/
-           CreateTensors<int64>(TensorShape{}, {{0}, {12}, {24}, {36}}),
+           CreateTensors<int64_t>(TensorShape{}, {{0}, {12}, {24}, {36}}),
            /*compare_order=*/true}};
 }
 
@@ -409,7 +455,7 @@ ITERATOR_SAVE_AND_RESTORE_TEST_P(ParallelMapDatasetOpTest,
 TEST_F(ParallelMapDatasetOpTest, InvalidNumParallelCalls) {
   auto dataset_params = ParallelMapDatasetParamsWithInvalidNumParallelCalls();
   EXPECT_EQ(Initialize(dataset_params).code(),
-            tensorflow::error::INVALID_ARGUMENT);
+            absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace

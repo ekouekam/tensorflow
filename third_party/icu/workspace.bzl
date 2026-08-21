@@ -1,22 +1,23 @@
 """Loads a lightweight subset of the ICU library for Unicode processing."""
 
-load("//third_party:repo.bzl", "third_party_http_archive")
+load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
-# Sanitize a dependency so that it works correctly from code that includes
-# TensorFlow as a submodule.
-def clean_dep(dep):
-    return str(Label(dep))
-
+# NOTE: If you upgrade this, generate the data files by following the
+# instructions in third_party/icu/data/BUILD
 def repo():
-    third_party_http_archive(
+    tf_http_archive(
         name = "icu",
-        strip_prefix = "icu-release-64-2",
-        sha256 = "dfc62618aa4bd3ca14a3df548cd65fe393155edd213e49c39f3a30ccd618fc27",
-        urls = [
-            "https://storage.googleapis.com/mirror.tensorflow.org/github.com/unicode-org/icu/archive/release-64-2.zip",
-            "https://github.com/unicode-org/icu/archive/release-64-2.zip",
+        strip_prefix = "icu",
+        sha256 = "588e431f77327c39031ffbb8843c0e3bc122c211374485fa87dc5f3faff24061",
+        urls = tf_mirror_urls("https://github.com/unicode-org/icu/releases/download/release-77-1/icu4c-77_1-src.tgz"),
+        build_file = "//third_party/icu:icu.BUILD",
+        patch_file = ["//third_party/icu:udata.patch"],
+        patch_cmds = [
+            "rm -f source/common/BUILD.bazel",
+            "rm -f source/stubdata/BUILD.bazel",
+            "rm -f source/i18n/BUILD.bazel",
+            "rm -f source/tools/gennorm2/BUILD.bazel",
+            "rm -f source/tools/toolutil/BUILD.bazel",
+            "rm -f source/data/unidata/norm2/BUILD.bazel",
         ],
-        build_file = "//third_party/icu:BUILD.bazel",
-        system_build_file = "//third_party/icu:BUILD.system",
-        patch_file = clean_dep("//third_party/icu:udata.patch"),
     )

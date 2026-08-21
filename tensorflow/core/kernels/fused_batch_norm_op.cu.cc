@@ -18,7 +18,12 @@ limitations under the License.
 #if GOOGLE_CUDA
 #include "third_party/gpus/cuda/include/cuda.h"
 #endif
+#if TENSORFLOW_USE_ROCM
+#include "rocm/include/hip/hip_fp16.h"
+typedef __half2 half2;
+#endif
 #include "tensorflow/core/kernels/fused_batch_norm_op.h"
+#include "tensorflow/core/util/determinism.h"
 #include "tensorflow/core/util/gpu_kernel_helper.h"
 
 namespace tensorflow {
@@ -61,17 +66,17 @@ struct FusedBatchNormFreezeGrad<GPUDevice, T, U> {
     const GPUDevice& d = context->eigen_device<GPUDevice>();
 
     Eigen::DSizes<Eigen::Index, 2> rest_by_depth(rest_size, depth);
-#if !defined(EIGEN_HAS_INDEX_LIST)
-    Eigen::DSizes<Eigen::Index, 2> one_by_depth(1, depth);
-    Eigen::array<int, 1> reduction_axis{0};
-    Eigen::array<int, 2> rest_by_one({rest_size, 1});
-#else
     Eigen::IndexList<Eigen::type2index<1>, Eigen::Index> one_by_depth;
     one_by_depth.set(1, depth);
     Eigen::IndexList<Eigen::type2index<0> > reduction_axis;
     Eigen::IndexList<Eigen::Index, Eigen::type2index<1> > rest_by_one;
     rest_by_one.set(0, rest_size);
-#endif
+
+    OP_REQUIRES(
+        context, !OpDeterminismRequired(),
+        absl::UnimplementedError(
+            "A deterministic GPU implementation of fused batch-norm backprop,"
+            " when training is disabled, is not currently available."));
 
     // offset_backprop  = sum(y_backprop)
     // scale_backprop = y_backprop * ((x - pop_mean) * rsqrt(pop_var + epsilon))
@@ -103,15 +108,7 @@ struct FusedBatchNormFreezeGrad<GPUDevice, T, U> {
 
 template struct FusedBatchNormFreezeGrad<GPUDevice, float, float>;
 template struct FusedBatchNormFreezeGrad<GPUDevice, Eigen::half, float>;
-
-template <class T>
-void SetNanFunctor<T>::operator()(const Eigen::GpuDevice& d,
-                                  typename TTypes<T>::Flat out) {
-  To32Bit(out).device(d) =
-      To32Bit(out).constant(Eigen::NumTraits<T>::quiet_NaN());
-}
-
-template class SetNanFunctor<float>;
+template struct FusedBatchNormFreezeGrad<GPUDevice, Eigen::bfloat16, float>;
 
 // -------------------------------------------------------------------------- //
 // FusedBatchNormInferenceFunctor implementation.                             //
@@ -127,16 +124,16 @@ struct FusedBatchNormInferenceKernel {
   static_assert(tensor_format == FORMAT_NHWC || tensor_format == FORMAT_NCHW,
                 "Unsupported data format");
 
-  __device__ static void run(int32 count, int32 channels_size,
-                             int32 inner_dim_size, const T* __restrict__ in,
+  __device__ static void run(int32_t count, int32_t channels_size,
+                             int32_t inner_dim_size, const T* __restrict__ in,
                              const U* __restrict__ scale,
                              const U* __restrict__ offset,
                              const U* __restrict__ mean,
                              const U* __restrict__ var,
                              const T* __restrict__ side_input, float epsilon,
                              T* __restrict__ out) {
-    int32 index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int32 total_device_threads = gridDim.x * blockDim.x;
+    int32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t total_device_threads = gridDim.x * blockDim.x;
 
     while (index < count) {
       const int channel = (tensor_format == FORMAT_NHWC)
@@ -174,6 +171,11 @@ template <TensorFormat tensor_format, bool add_side_input,
 struct FusedBatchNormInferenceKernel<Eigen::half, float, tensor_format,
                                      add_side_input, activation_mode,
                                      /*is_generic_kernel=*/false> {
+#if TENSORFLOW_USE_ROCM
+  using IT = __half;
+#else
+  using IT = Eigen::half;
+#endif
   using T = Eigen::half;
   using U = float;
 
@@ -184,16 +186,20 @@ struct FusedBatchNormInferenceKernel<Eigen::half, float, tensor_format,
                                     activation_mode,
                                     /*is_generic_kernel=*/true>;
 
-  __device__ static void run(int32 count, int32 channels_size,
-                             int32 inner_dim_size, const T* __restrict__ in,
+  __device__ static void run(int32_t count, int32_t channels_size,
+                             int32_t inner_dim_size, const T* __restrict__ _in,
                              const U* __restrict__ scale,
                              const U* __restrict__ offset,
                              const U* __restrict__ mean,
                              const U* __restrict__ var,
-                             const T* __restrict__ side_input, float epsilon,
-                             T* __restrict__ out) {
+                             const T* __restrict__ _side_input, float epsilon,
+                             T* __restrict__ _out) {
     // Old GPUs do not have (or have very slow) fp16 arithmetic.
-#if __CUDA_ARCH__ >= 610
+#if (__CUDA_ARCH__ >= 610) || TENSORFLOW_USE_ROCM
+    const IT* in = reinterpret_cast<const IT*>(_in);
+    const IT* side_input = reinterpret_cast<const IT*>(_side_input);
+    IT* out = reinterpret_cast<IT*>(_out);
+
     int32 index = blockIdx.x * blockDim.x + threadIdx.x;
     const int32 total_device_threads = gridDim.x * blockDim.x;
 
@@ -274,8 +280,8 @@ struct FusedBatchNormInferenceKernel<Eigen::half, float, tensor_format,
     }
 
 #else
-    GenericKernel::run(count, channels_size, inner_dim_size, in, scale, offset,
-                       mean, var, side_input, epsilon, out);
+    GenericKernel::run(count, channels_size, inner_dim_size, _in, scale, offset,
+                       mean, var, _side_input, epsilon, _out);
 #endif  // __CUDA_ARCH__ >= 610
   }
 };
@@ -283,14 +289,20 @@ struct FusedBatchNormInferenceKernel<Eigen::half, float, tensor_format,
 template <typename T, typename U, TensorFormat tensor_format,
           bool add_side_input, FusedBatchNormActivationMode activation_mode>
 __global__ void FusedBatchNormInferenceMetaKernel(
-    int32 count, int32 channels_size, int32 inner_dim_size, const T* in,
+    int32_t count, int32_t channels_size, int32_t inner_dim_size, const T* in,
     const U* scale, const U* offset, const U* mean, const U* var,
     const T* side_input, float epsilon, T* out) {
   // We prefer to run non-generic specialization, for the given types T and U.
-  // TODO(b/135435976): Temporary disable non-generic kernel implementation.
-  FusedBatchNormInferenceKernel<
-      T, U, tensor_format, add_side_input, activation_mode,
-      /*is_generic_kernel=*/true>::run(count, channels_size, inner_dim_size, in,
+  FusedBatchNormInferenceKernel<T, U, tensor_format, add_side_input,
+                                activation_mode,
+#if TENSORFLOW_USE_ROCM
+                                false
+#else
+                                // TODO(b/135435976): Temporary disable
+                                // non-generic kernel implementation.
+                                /*is_generic_kernel=*/true
+#endif
+                                >::run(count, channels_size, inner_dim_size, in,
                                        scale, offset, mean, var, side_input,
                                        epsilon, out);
 }
@@ -308,11 +320,15 @@ struct FusedBatchNormInferenceFunctor<GPUDevice, T, U> {
                   typename TTypes<T, 4>::Tensor out) {
     const auto& d = context->eigen_device<GPUDevice>();
 
-    const int32 count = out.size();
+    const int32_t count = out.size();
     if (count == 0) return;
 
     bool launched = false;
-    constexpr int32 kThreadInBlock = 512;
+#if TENSORFLOW_USE_ROCM
+    constexpr int32 kThreadInBlock = 1024;
+#else
+    constexpr int32_t kThreadInBlock = 512;
+#endif
 
 #define LAUNCH(DATA_FORMAT, ADD_SIDE_INPUT, ACTIVATION, CHANNEL_SIZE,          \
                INNER_DIM_SIZE)                                                 \
@@ -369,12 +385,14 @@ struct FusedBatchNormInferenceFunctor<GPUDevice, T, U> {
 #undef LAUNCH
 
     OP_REQUIRES(context, launched,
-                errors::InvalidArgument("Unsupported launch configuration"));
+                absl::InvalidArgumentError("Unsupported launch configuration"));
   }
 };
 
 template struct FusedBatchNormInferenceFunctor<GPUDevice, float, float>;
 template struct FusedBatchNormInferenceFunctor<GPUDevice, Eigen::half, float>;
+template struct FusedBatchNormInferenceFunctor<GPUDevice, Eigen::bfloat16,
+                                               float>;
 
 }  // namespace functor
 }  // namespace tensorflow

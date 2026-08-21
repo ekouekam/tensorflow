@@ -48,7 +48,7 @@ GraphDef SimpleTestGraph() {
 }
 
 template <typename T>
-const string GetGraphViewTypeAsString() {
+const std::string GetGraphViewTypeAsString() {
   return std::is_same<T, class GraphView>::value ? "GraphView"
                                                  : "MutableGraphView";
 }
@@ -63,10 +63,10 @@ TYPED_TEST(TypedGraphViewTest, GraphWithDuplicateNodeNames) {
   GraphDef graph =
       GDef({NDef("a", kNoOp, {}), NDef("a", kNoOp, {})}, /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   EXPECT_FALSE(s.ok());
-  EXPECT_EQ(s.error_message(),
+  EXPECT_EQ(s.message(),
             absl::Substitute(
                 "$0::$0 error: graph has multiple nodes with the name 'a'.",
                 GetGraphViewTypeAsString<TypeParam>()));
@@ -75,10 +75,10 @@ TYPED_TEST(TypedGraphViewTest, GraphWithDuplicateNodeNames) {
 TYPED_TEST(TypedGraphViewTest, GraphWithMissingFanins) {
   GraphDef graph = GDef({NDef("a", kNoOp, {"b:3"})}, /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   EXPECT_FALSE(s.ok());
-  EXPECT_EQ(s.error_message(),
+  EXPECT_EQ(s.message(),
             absl::Substitute("$0::$0 error: node 'a' has missing fanin 'b:3'.",
                              GetGraphViewTypeAsString<TypeParam>()));
 }
@@ -86,11 +86,11 @@ TYPED_TEST(TypedGraphViewTest, GraphWithMissingFanins) {
 TYPED_TEST(TypedGraphViewTest, GraphWithSelfCycles) {
   GraphDef graph = GDef({NDef("a", kNoOp, {"a:4"})}, /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   EXPECT_FALSE(s.ok());
   EXPECT_EQ(
-      s.error_message(),
+      s.message(),
       absl::Substitute("$0::$0 error: node 'a' has self cycle fanin 'a:4'.",
                        GetGraphViewTypeAsString<TypeParam>()));
 }
@@ -99,10 +99,10 @@ TYPED_TEST(TypedGraphViewTest, GraphWithMisorderedFanins) {
   GraphDef graph = GDef({NDef("a", kNoOp, {"^b", "b:4"}), NDef("b", kNoOp, {})},
                         /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   EXPECT_FALSE(s.ok());
-  EXPECT_EQ(s.error_message(),
+  EXPECT_EQ(s.message(),
             absl::Substitute("$0::$0 error: node 'a' has regular fanin 'b:4' "
                              "after controlling fanins.",
                              GetGraphViewTypeAsString<TypeParam>()));
@@ -111,7 +111,7 @@ TYPED_TEST(TypedGraphViewTest, GraphWithMisorderedFanins) {
 TYPED_TEST(TypedGraphViewTest, GetNodeWithIndex) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -132,13 +132,13 @@ TYPED_TEST(TypedGraphViewTest, GetNodeWithIndex) {
 TYPED_TEST(TypedGraphViewTest, GetNodeWithName) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
-  std::vector<string> node_names = {"a", "b", "c", "d"};
+  std::vector<std::string> node_names = {"a", "b", "c", "d"};
   for (int i = 0; i < node_names.size(); ++i) {
-    const string& node_name = node_names[i];
+    const std::string& node_name = node_names[i];
     const auto* node = graph_view.GetNode(node_name);
     ASSERT_NE(node, nullptr);
     EXPECT_EQ(node->node(), graph.mutable_node(i));
@@ -152,7 +152,7 @@ TYPED_TEST(TypedGraphViewTest, GetNodeWithName) {
 TYPED_TEST(TypedGraphViewTest, GetNodes) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -169,11 +169,11 @@ TYPED_TEST(TypedGraphViewTest, GetNodes) {
 TYPED_TEST(TypedGraphViewTest, HasNode) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
-  for (const string& node_name : {"a", "b", "c", "d"}) {
+  for (const std::string& node_name : {"a", "b", "c", "d"}) {
     EXPECT_TRUE(graph_view.HasNode(node_name));
   }
 
@@ -184,7 +184,7 @@ TYPED_TEST(TypedGraphViewTest, HasNode) {
 TYPED_TEST(TypedGraphViewTest, NumNodes) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
   EXPECT_EQ(graph_view.NumNodes(), 4);
@@ -193,7 +193,7 @@ TYPED_TEST(TypedGraphViewTest, NumNodes) {
 TYPED_TEST(TypedGraphViewTest, NumNodesEmptyGraph) {
   GraphDef graph;
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
   EXPECT_EQ(graph_view.NumNodes(), 0);
@@ -205,7 +205,7 @@ TEST(MutableGraphViewTest, DedupControlDependencies) {
        NDef("d", kNoOp, {"a:2", "b:1", "^c", "^c", "^a", "^a", "^b", "^c"})},
       /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
   EXPECT_EQ(graph_view.NumNodes(), 4);
@@ -245,7 +245,7 @@ TYPED_TEST_SUITE(TypedNodeViewTest, GraphViewTypes);
 TYPED_TEST(TypedNodeViewTest, GetName) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -262,7 +262,7 @@ TYPED_TEST(TypedNodeViewTest, GetOp) {
                          NDef("c", "op_c", {}), NDef("d", "op_d", {})},
                         /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -290,7 +290,7 @@ TYPED_TEST(TypedNodeViewTest, GetDevice) {
        NDef("c", "", {}, {}, "device_c"), NDef("d", "", {}, {})},
       /*funcs=*/{});
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -325,7 +325,7 @@ TYPED_TEST(TypedFaninTest, GetRegularFanins) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -353,7 +353,7 @@ TYPED_TEST(TypedFaninTest, GetRegularFanin) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -393,7 +393,7 @@ TYPED_TEST(TypedFaninTest, GetControllingFanins) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -438,7 +438,7 @@ TYPED_TEST(TypedFanoutTest, GetRegularFanouts) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -479,7 +479,7 @@ TYPED_TEST(TypedFanoutTest, GetRegularFanout) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -520,7 +520,7 @@ TYPED_TEST(TypedFanoutTest, GetControlledFanouts) {
 
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   GraphViewType graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -561,7 +561,7 @@ TYPED_TEST(TypedFanoutTest, GetControlledFanouts) {
 TYPED_TEST(TypedNodeViewTest, NumRegularFanins) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -583,7 +583,7 @@ TYPED_TEST(TypedNodeViewTest, NumRegularFanins) {
 TYPED_TEST(TypedNodeViewTest, NumControllingFanins) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -609,7 +609,7 @@ TYPED_TEST(TypedNodeViewTest, NumControllingFanins) {
 TYPED_TEST(TypedNodeViewTest, NumRegularFanouts) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -631,7 +631,7 @@ TYPED_TEST(TypedNodeViewTest, NumRegularFanouts) {
 TYPED_TEST(TypedNodeViewTest, NumControlledFanouts) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -657,7 +657,7 @@ TYPED_TEST(TypedNodeViewTest, NumControlledFanouts) {
 TYPED_TEST(TypedNodeViewTest, HasFanin) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -687,7 +687,7 @@ TYPED_TEST(TypedNodeViewTest, HasFanin) {
 TYPED_TEST(TypedNodeViewTest, HasFanout) {
   GraphDef graph = SimpleTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -727,7 +727,7 @@ GraphDef SimpleAttrTestGraph() {
 TYPED_TEST(TypedNodeViewTest, GetAttr) {
   GraphDef graph = SimpleAttrTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -740,7 +740,7 @@ TYPED_TEST(TypedNodeViewTest, GetAttr) {
 TYPED_TEST(TypedNodeViewTest, GetAttrs) {
   GraphDef graph = SimpleAttrTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -760,7 +760,7 @@ TYPED_TEST(TypedNodeViewTest, GetAttrs) {
 TYPED_TEST(TypedNodeViewTest, NumAttrs) {
   GraphDef graph = SimpleAttrTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -779,7 +779,7 @@ TYPED_TEST(TypedNodeViewTest, NumAttrs) {
 TYPED_TEST(TypedNodeViewTest, HasAttr) {
   GraphDef graph = SimpleAttrTestGraph();
 
-  Status s;
+  absl::Status s;
   TypeParam graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -794,14 +794,14 @@ class CompareGraphTest : public GrapplerTest {
  public:
   void CompareGraphViewWithGraph(MutableGraphView* graph_view,
                                  const GraphDef& expected_graph) {
-    Status s;
+    absl::Status s;
     GraphView expected_graph_view(&expected_graph, &s);
     TF_ASSERT_OK(s);
 
     EXPECT_EQ(graph_view->NumNodes(), expected_graph_view.NumNodes());
 
     for (const NodeView& expected_node_view : expected_graph_view.GetNodes()) {
-      const string& node_name = expected_node_view.GetName();
+      const std::string& node_name = expected_node_view.GetName();
       MutableNodeView* node_view = graph_view->GetNode(node_name);
       ASSERT_NE(node_view, nullptr);
 
@@ -970,7 +970,7 @@ GraphDef SimpleTestGraphForMutation() {
 TEST_F(MutationTest, AddNewNode) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -979,7 +979,7 @@ TEST_F(MutationTest, AddNewNode) {
   NodeDef empty_node;
   mutation->AddNode(std::move(empty_node), &s);
   TF_EXPECT_OK(s);
-  s = errors::Internal("error");
+  s = absl::InternalError("error");
 
   NodeDef valid_node =
       NDef("valid", "IdentityN", {"a:1", "^b"}, {{"N", 1}}, "foo");
@@ -990,14 +990,14 @@ TEST_F(MutationTest, AddNewNode) {
       NDef("bad", "IdentityN", {"^b", "a:1"}, {{"N", 1}}, "foo");
   mutation->AddNode(std::move(bad_node_1), &s);
   EXPECT_FALSE(s.ok());
-  EXPECT_EQ(s.error_message(),
+  EXPECT_EQ(s.message(),
             "Mutation::AddNode error: node 'bad' has regular fanin 'a:1' after "
             "controlling fanins.");
 
   NodeDef bad_node_2 = NDef("bad", "IdentityN", {"bad:1"}, {}, "foo");
   mutation->AddNode(std::move(bad_node_2), &s);
   EXPECT_FALSE(s.ok());
-  EXPECT_EQ(s.error_message(),
+  EXPECT_EQ(s.message(),
             "Mutation::AddNode error: node 'bad' has self cycle fanin "
             "'bad:1'.");
 
@@ -1007,7 +1007,7 @@ TEST_F(MutationTest, AddNewNode) {
 TEST_F(MutationTest, NewNodeBadFaninsAfterAdd) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1020,16 +1020,16 @@ TEST_F(MutationTest, NewNodeBadFaninsAfterAdd) {
   mutation->AddOrUpdateRegularFanin(new_node, 1, {"valid", 2});
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: new node 'valid' is ill-formed.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, NewNodesConflictingNames) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1045,17 +1045,17 @@ TEST_F(MutationTest, NewNodesConflictingNames) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: multiple nodes with the name: 'a' exists in "
       "Mutation.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, UpdateNodeAndAddSelfLoop) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1067,16 +1067,16 @@ TEST_F(MutationTest, UpdateNodeAndAddSelfLoop) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: inplace updated node 'd' is ill-formed.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, RenameNodeAndAddSelfLoop) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1089,16 +1089,16 @@ TEST_F(MutationTest, RenameNodeAndAddSelfLoop) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: renamed updated node 'e' ('d') is ill-formed.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, ExistingNodesConflictingNames) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1114,17 +1114,17 @@ TEST_F(MutationTest, ExistingNodesConflictingNames) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: multiple nodes with the name: 'b' exists in "
       "Mutation.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, NewAndExistingNodesConflictingNames) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1140,17 +1140,17 @@ TEST_F(MutationTest, NewAndExistingNodesConflictingNames) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: multiple nodes with the name: 'a' exists in "
       "Mutation.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, NewAndExistingRenamedNodesConflictingNames) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1166,17 +1166,17 @@ TEST_F(MutationTest, NewAndExistingRenamedNodesConflictingNames) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: multiple nodes with the name: 'e' exists in "
       "Mutation.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, RemoveNodesWithFanouts) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1188,9 +1188,9 @@ TEST_F(MutationTest, RemoveNodesWithFanouts) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'b'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   MutableNodeView* d_node = graph_view.GetNode("d");
@@ -1207,7 +1207,7 @@ TEST_F(MutationTest, RemoveNodesWithFanouts) {
 TEST_F(MutationTest, SwapNodeNamesWithCycle) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1222,9 +1222,9 @@ TEST_F(MutationTest, SwapNodeNamesWithCycle) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: renamed updated node 'b' ('d') is ill-formed.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   mutation->AddOrUpdateRegularFanin(d_node, 1, {"d", 3});
@@ -1244,7 +1244,7 @@ TEST_F(MutationTest, SwapNodeNamesWithCycle) {
 TEST_F(MutationTest, RenamedNodeWithFanouts) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1256,9 +1256,9 @@ TEST_F(MutationTest, RenamedNodeWithFanouts) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'a'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   mutation->UpdateNodeName(a_node, "a");
@@ -1272,14 +1272,14 @@ TEST_F(MutationTest, RenamedNodeWithFanouts) {
   expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing "
       "node 'b'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 }
 
 TEST_F(MutationTest, RemoveExistingNodeAndReplaceWithNewNode) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1306,7 +1306,7 @@ TEST_F(MutationTest, RemoveExistingNodeAndReplaceWithNewNode) {
 TEST_F(MutationTest, UpdateNodeNameAndRemoveFanins) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1332,7 +1332,7 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveFanins) {
 TEST_F(MutationTest, UpdateNodeNameAndRemoveRegularFanout) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1344,9 +1344,9 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveRegularFanout) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'a'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   MutableNodeView* d_node = graph_view.GetNode("d");
@@ -1357,7 +1357,7 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveRegularFanout) {
   EXPECT_FALSE(s.ok());
   expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'a'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   mutation->AddOrUpdateRegularFanin(d_node, 0, {"b", 1});
@@ -1376,7 +1376,7 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveRegularFanout) {
 TEST_F(MutationTest, UpdateNodeNameAndRemoveControlledFanout) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1388,9 +1388,9 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveControlledFanout) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'c'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   MutableNodeView* d_node = graph_view.GetNode("d");
@@ -1401,7 +1401,7 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveControlledFanout) {
   EXPECT_FALSE(s.ok());
   expected_error_msg =
       "Mutation::Apply error: fanout 'd' exist for missing node 'c'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, SimpleTestGraphForMutation());
 
   mutation->RemoveControllingFanin(d_node, "c");
@@ -1420,7 +1420,7 @@ TEST_F(MutationTest, UpdateNodeNameAndRemoveControlledFanout) {
 TEST_F(MutationTest, EmptyMutation) {
   GraphDef graph = SimpleTestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1447,7 +1447,7 @@ GraphDef TestGraphForMutation() {
 TEST_F(MutationTest, SwapNodeNamesWithNoCycle) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1475,7 +1475,7 @@ TEST_F(MutationTest, SwapNodeNamesWithNoCycle) {
 TEST_F(MutationTest, RemoveMultipleDependentNodes) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1502,7 +1502,7 @@ constexpr char kDeviceGPU2[] = "/device:GPU:2";
 TEST_F(MutationTest, AddSimpleNewNode) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1530,7 +1530,7 @@ constexpr char kDeviceGPU3[] = "/device:GPU:3";
 TEST_F(MutationTest, AddAndUpdateNodesWithFanins) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1582,7 +1582,7 @@ TEST_F(MutationTest, UpdateNodeNameToReplaceExistingNode) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1606,7 +1606,7 @@ TEST_F(MutationTest, UpdateNodeNameToReplaceExistingNode) {
 TEST_F(MutationTest, NewNodeWithMutations) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1652,7 +1652,7 @@ TEST_F(MutationTest, NewNodeWithMutations) {
 TEST_F(MutationTest, UpdatedNodeWithNonFaninMutations) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1690,7 +1690,7 @@ TEST_F(MutationTest, UpdatedNodeWithNonFaninMutations) {
 TEST_F(MutationTest, Reset) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1705,9 +1705,9 @@ TEST_F(MutationTest, Reset) {
 
   s = mutation->Apply();
   EXPECT_FALSE(s.ok());
-  string expected_error_msg =
+  std::string expected_error_msg =
       "Mutation::Apply error: fanout 'b' exist for missing node 'a'.";
-  EXPECT_EQ(s.error_message(), expected_error_msg);
+  EXPECT_EQ(s.message(), expected_error_msg);
   CompareGraphViewWithGraph(&graph_view, TestGraphForMutation());
 
   mutation->Reset();
@@ -1718,7 +1718,7 @@ TEST_F(MutationTest, Reset) {
 TEST_F(MutationTest, RenameNodeAndAddNewNodeWithRenamedNodeOldName) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1759,7 +1759,7 @@ TEST_F(MutationTest, ShiftNodesWithFanouts) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1793,7 +1793,7 @@ TEST_F(MutationTest, RemoveFaninFanoutAndShiftFanout) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1816,7 +1816,7 @@ TEST_F(MutationTest, RemoveFaninFanoutAndShiftFanout) {
 TEST_F(MutationTest, ConsecutiveMutations) {
   GraphDef graph = TestGraphForMutation();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1902,7 +1902,7 @@ TEST_F(MutationTest, OpWithUnsupportedDevice) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1939,7 +1939,7 @@ TEST_F(MutationTest, OpMissingAttribute) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -1975,7 +1975,7 @@ TEST_F(MutationTest, EmptyMutationUpdateIndexPersisting) {
 
   GraphDef graph = test_graph();
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph, &s);
   TF_ASSERT_OK(s);
 
@@ -2002,7 +2002,7 @@ TEST_F(MutationTest, EmptyMutationUpdateIndexPersisting) {
 class TopologicalSortTest : public CompareGraphTest {
  protected:
   void CompareGraphOrder(const MutableGraphView& graph_view,
-                         absl::Span<const string> node_names) {
+                         absl::Span<const std::string> node_names) {
     const int num_nodes = graph_view.NumNodes();
     ASSERT_EQ(num_nodes, node_names.size());
     for (int i = 0; i < num_nodes; ++i) {
@@ -2012,7 +2012,7 @@ class TopologicalSortTest : public CompareGraphTest {
 
   void CompareGraphNodePrecedences(
       const MutableGraphView& graph_view,
-      absl::Span<const std::pair<string, string>> node_precedences) {
+      absl::Span<const std::pair<std::string, std::string>> node_precedences) {
     for (const auto& node_precedence : node_precedences) {
       auto* parent_node = graph_view.GetNode(node_precedence.first);
       ASSERT_NE(parent_node, nullptr);
@@ -2031,7 +2031,7 @@ TEST_F(TopologicalSortTest, ActiveMutationSort) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2043,7 +2043,7 @@ TEST_F(TopologicalSortTest, ActiveMutationSort) {
     status = graph_view.SortTopologically(ignore_cycles, {});
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(
-        status.error_message(),
+        status.message(),
         "MutableGraphView::SortTopologically error: active mutation exists.");
     CompareGraphViewWithGraph(&graph_view, test_graph());
     CompareGraphOrder(graph_view, {"a", "b"});
@@ -2058,7 +2058,7 @@ TEST_F(TopologicalSortTest, BadExtraDependenciesSort) {
   };
 
   GraphDef graph_1 = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view_1(&graph_1, &status);
   TF_ASSERT_OK(status);
   MutableNodeView* a_node_1 = graph_view_1.GetNode("a");
@@ -2072,7 +2072,7 @@ TEST_F(TopologicalSortTest, BadExtraDependenciesSort) {
     status =
         graph_view_2.SortTopologically(ignore_cycles, {{a_node_1, b_node_2}});
     EXPECT_FALSE(status.ok());
-    EXPECT_EQ(status.error_message(),
+    EXPECT_EQ(status.message(),
               "MutableGraphView::SortTopologically error: invalid extra "
               "dependencies.");
     CompareGraphViewWithGraph(&graph_view_2, test_graph());
@@ -2090,13 +2090,13 @@ TEST_F(TopologicalSortTest, NoCyclesAllowed) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
   status = graph_view.SortTopologically(/*ignore_cycles=*/false, {});
   EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.error_message(),
+  EXPECT_EQ(status.message(),
             "MutableGraphView::SortTopologically error: detected edge(s) "
             "creating cycle(s) {'c' -> 'b'}.");
   CompareGraphViewWithGraph(&graph_view, test_graph());
@@ -2115,13 +2115,13 @@ TEST_F(TopologicalSortTest, NoNodesWithZeroFanins) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
   status = graph_view.SortTopologically(/*ignore_cycles=*/false, {});
   EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.error_message(),
+  EXPECT_EQ(status.message(),
             "MutableGraphView::SortTopologically error: was not able to sort "
             "all nodes topologically.");
   CompareGraphViewWithGraph(&graph_view, test_graph());
@@ -2140,13 +2140,13 @@ TEST_F(TopologicalSortTest, DidNotReachAllNodes) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
   status = graph_view.SortTopologically(/*ignore_cycles=*/false, {});
   EXPECT_FALSE(status.ok());
-  EXPECT_EQ(status.error_message(),
+  EXPECT_EQ(status.message(),
             "MutableGraphView::SortTopologically error: was not able to sort "
             "all nodes topologically.");
   CompareGraphViewWithGraph(&graph_view, test_graph());
@@ -2166,7 +2166,7 @@ TEST_F(TopologicalSortTest, NoLoopGraph) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2266,7 +2266,7 @@ TEST_F(TopologicalSortTest, ValidLoopGraph) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2282,7 +2282,7 @@ TEST_F(TopologicalSortTest, DuplicateFanins) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2300,7 +2300,7 @@ TEST_F(TopologicalSortTest, DiamondDependencyNotACycle) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2320,7 +2320,7 @@ TEST_F(TopologicalSortTest, ExtraDependencies) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2349,7 +2349,7 @@ TEST_F(TopologicalSortTest, PushVisitedNodes) {
   };
 
   GraphDef graph = test_graph();
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
@@ -2391,47 +2391,42 @@ TEST_F(TopologicalSortTest, PushVisitedNodes) {
       ->ArgPair(100000, 16);
 
 template <typename GraphViewT>
-static void BM_GraphViewTConstruction(int iters, int num_nodes,
-                                      int num_edges_per_node) {
-  testing::StopTiming();
+void BM_GraphViewTConstruction(::testing::benchmark::State& state) {
+  const int num_nodes = state.range(0);
+  const int num_edges_per_node = state.range(1);
+
   GraphDef graph_def = test::CreateGraphDef(num_nodes, num_edges_per_node);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
-    Status s;
+  for (auto i : state) {
+    absl::Status s;
     GraphViewT graph_view(&graph_def, &s);
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewConstruction(int iters, int num_nodes,
-                                     int num_edges_per_node) {
-  BM_GraphViewTConstruction<GraphView>(iters, num_nodes, num_edges_per_node);
+void BM_GraphViewConstruction(::testing::benchmark::State& state) {
+  BM_GraphViewTConstruction<GraphView>(state);
 }
 
-static void BM_MutableGraphViewConstruction(int iters, int num_nodes,
-                                            int num_edges_per_node) {
-  BM_GraphViewTConstruction<MutableGraphView>(iters, num_nodes,
-                                              num_edges_per_node);
+void BM_MutableGraphViewConstruction(::testing::benchmark::State& state) {
+  BM_GraphViewTConstruction<MutableGraphView>(state);
 }
 
-static void BM_MutableGraphViewClearAttrs(int iters, int num_nodes,
-                                          int num_edges_per_node) {
-  testing::StopTiming();
+void BM_MutableGraphViewClearAttrs(::testing::benchmark::State& state) {
+  const int num_nodes = state.range(0);
+  const int num_edges_per_node = state.range(1);
+
   GraphDef graph_def = test::CreateGraphDef(num_nodes, num_edges_per_node);
 
-  Status s;
+  absl::Status s;
   MutableGraphView graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     utils::Mutation* mutation = graph_view.GetMutationBuilder();
     for (int j = 0; j < num_nodes; ++j) {
       mutation->RemoveNodeAttr(graph_view.GetNode(j), "_some_random_attr");
     }
     s = mutation->Apply();
   }
-  testing::StopTiming();
 }
 
 RUN_NUM_NODE_NUM_EDGE_BENCHMARK(BM_GraphViewConstruction);
@@ -2449,58 +2444,54 @@ RUN_NUM_NODE_NUM_EDGE_BENCHMARK(BM_MutableGraphViewClearAttrs);
       ->Arg(100000);
 
 template <typename GraphViewT>
-static void BM_GraphViewTConstructionWithControlDependencies(
-    int iters, int num_fanins_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTConstructionWithControlDependencies(
+    ::testing::benchmark::State& state) {
+  const int num_fanins_fanouts = state.range(0);
+
   GraphDef graph_def =
       test::CreateFaninFanoutNodeGraph(num_fanins_fanouts, num_fanins_fanouts,
                                        num_fanins_fanouts, num_fanins_fanouts,
                                        /*fanout_unique_index=*/true);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
-    Status s;
+  for (auto i : state) {
+    absl::Status s;
     GraphViewT graph_view(&graph_def, &s);
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewConstructionWithControlDependencies(
-    int iters, int num_fanins_fanouts) {
-  BM_GraphViewTConstructionWithControlDependencies<GraphView>(
-      iters, num_fanins_fanouts);
+void BM_GraphViewConstructionWithControlDependencies(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTConstructionWithControlDependencies<GraphView>(state);
 }
 
-static void BM_MutableGraphViewConstructionWithControlDependencies(
-    int iters, int num_fanins_fanouts) {
-  BM_GraphViewTConstructionWithControlDependencies<MutableGraphView>(
-      iters, num_fanins_fanouts);
+void BM_MutableGraphViewConstructionWithControlDependencies(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTConstructionWithControlDependencies<MutableGraphView>(state);
 }
 
 RUN_NUM_NODE_BENCHMARK(BM_GraphViewConstructionWithControlDependencies);
 RUN_NUM_NODE_BENCHMARK(BM_MutableGraphViewConstructionWithControlDependencies);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetNode(int iters, int num_nodes) {
-  testing::StopTiming();
+void BM_GraphViewTGetNode(::testing::benchmark::State& state) {
+  const int num_nodes = state.range(0);
+
   GraphDef graph_def =
       test::CreateGraphDef(num_nodes, /*num_edges_per_node=*/16);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     graph_view.GetNode("out");
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetNode(int iters, int num_nodes) {
-  BM_GraphViewTGetNode<GraphView>(iters, num_nodes);
+void BM_GraphViewGetNode(::testing::benchmark::State& state) {
+  BM_GraphViewTGetNode<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetNode(int iters, int num_nodes) {
-  BM_GraphViewTGetNode<MutableGraphView>(iters, num_nodes);
+void BM_MutableGraphViewGetNode(::testing::benchmark::State& state) {
+  BM_GraphViewTGetNode<MutableGraphView>(state);
 }
 
 RUN_NUM_NODE_BENCHMARK(BM_GraphViewGetNode);
@@ -2535,238 +2526,210 @@ RUN_NUM_NODE_BENCHMARK(BM_MutableGraphViewGetNode);
       ->ArgPair(100000, 100000);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetRegularFanin(int iters, int num_fanins,
-                                         int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetRegularFanin(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetRegularFanin(0);
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetRegularFanin(int iters, int num_fanins,
-                                        int num_fanouts) {
-  BM_GraphViewTGetRegularFanin<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetRegularFanin(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanin<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetRegularFanin(int iters, int num_fanins,
-                                               int num_fanouts) {
-  BM_GraphViewTGetRegularFanin<MutableGraphView>(iters, num_fanins,
-                                                 num_fanouts);
+void BM_MutableGraphViewGetRegularFanin(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanin<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetRegularFanin);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetRegularFanin);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetRegularFanout(int iters, int num_fanins,
-                                          int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetRegularFanout(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetRegularFanout(0);
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetRegularFanout(int iters, int num_fanins,
-                                         int num_fanouts) {
-  BM_GraphViewTGetRegularFanout<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetRegularFanout(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanout<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetRegularFanout(int iters, int num_fanins,
-                                                int num_fanouts) {
-  BM_GraphViewTGetRegularFanout<MutableGraphView>(iters, num_fanins,
-                                                  num_fanouts);
+void BM_MutableGraphViewGetRegularFanout(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanout<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetRegularFanout);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetRegularFanout);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetRegularFanins(int iters, int num_fanins,
-                                          int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetRegularFanins(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetRegularFanins();
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetRegularFanins(int iters, int num_fanins,
-                                         int num_fanouts) {
-  BM_GraphViewTGetRegularFanins<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetRegularFanins(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanins<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetRegularFanins(int iters, int num_fanins,
-                                                int num_fanouts) {
-  BM_GraphViewTGetRegularFanins<MutableGraphView>(iters, num_fanins,
-                                                  num_fanouts);
+void BM_MutableGraphViewGetRegularFanins(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanins<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetRegularFanins);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetRegularFanins);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetRegularFanouts(int iters, int num_fanins,
-                                           int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetRegularFanouts(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetRegularFanouts();
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetRegularFanouts(int iters, int num_fanins,
-                                          int num_fanouts) {
-  BM_GraphViewTGetRegularFanouts<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetRegularFanouts(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanouts<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetRegularFanouts(int iters, int num_fanins,
-                                                 int num_fanouts) {
-  BM_GraphViewTGetRegularFanouts<MutableGraphView>(iters, num_fanins,
-                                                   num_fanouts);
+void BM_MutableGraphViewGetRegularFanouts(::testing::benchmark::State& state) {
+  BM_GraphViewTGetRegularFanouts<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetRegularFanouts);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetRegularFanouts);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetControllingFanins(int iters, int num_fanins,
-                                              int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetControllingFanins(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetControllingFanins();
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetControllingFanins(int iters, int num_fanins,
-                                             int num_fanouts) {
-  BM_GraphViewTGetControllingFanins<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetControllingFanins(::testing::benchmark::State& state) {
+  BM_GraphViewTGetControllingFanins<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetControllingFanins(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  BM_GraphViewTGetControllingFanins<MutableGraphView>(iters, num_fanins,
-                                                      num_fanouts);
+void BM_MutableGraphViewGetControllingFanins(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTGetControllingFanins<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetControllingFanins);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetControllingFanins);
 
 template <typename GraphViewT>
-static void BM_GraphViewTGetControlledFanouts(int iters, int num_fanins,
-                                              int num_fanouts) {
-  testing::StopTiming();
+void BM_GraphViewTGetControlledFanouts(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     auto* node = graph_view.GetNode("node");
     node->GetControlledFanouts();
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewGetControlledFanouts(int iters, int num_fanins,
-                                             int num_fanouts) {
-  BM_GraphViewTGetControlledFanouts<GraphView>(iters, num_fanins, num_fanouts);
+void BM_GraphViewGetControlledFanouts(::testing::benchmark::State& state) {
+  BM_GraphViewTGetControlledFanouts<GraphView>(state);
 }
 
-static void BM_MutableGraphViewGetControlledFanouts(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  BM_GraphViewTGetControlledFanouts<MutableGraphView>(iters, num_fanins,
-                                                      num_fanouts);
+void BM_MutableGraphViewGetControlledFanouts(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTGetControlledFanouts<MutableGraphView>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewGetControlledFanouts);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewGetControlledFanouts);
 
 template <typename GraphViewT, bool IsLast>
-inline static void BM_GraphViewTHasRegularFanin(int iters, int num_fanins,
-                                                int num_fanouts) {
-  testing::StopTiming();
+inline void BM_GraphViewTHasRegularFanin(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, /*num_controlling_fanins=*/0,
       /*num_controlled_fanouts=*/0, /*fanout_unique_index=*/false);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
   const int index = IsLast ? num_fanouts - 1 : 0;
   auto* node = graph_view.GetNode(absl::StrFormat("out%05d", index));
   auto* fanin = graph_view.GetNode("node");
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     node->HasFanin({&graph_view, fanin->node_index(), 0});
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewHasRegularFaninFirst(int iters, int num_fanins,
-                                             int num_fanouts) {
-  BM_GraphViewTHasRegularFanin<GraphView, false>(iters, num_fanins,
-                                                 num_fanouts);
+void BM_GraphViewHasRegularFaninFirst(::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanin<GraphView, false>(state);
 }
 
-static void BM_GraphViewHasRegularFaninLast(int iters, int num_fanins,
-                                            int num_fanouts) {
-  BM_GraphViewTHasRegularFanin<GraphView, true>(iters, num_fanins, num_fanouts);
+void BM_GraphViewHasRegularFaninLast(::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanin<GraphView, true>(state);
 }
 
-static void BM_MutableGraphViewHasRegularFaninFirst(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  BM_GraphViewTHasRegularFanin<MutableGraphView, false>(iters, num_fanins,
-                                                        num_fanouts);
+void BM_MutableGraphViewHasRegularFaninFirst(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanin<MutableGraphView, false>(state);
 }
 
-static void BM_MutableGraphViewHasRegularFaninLast(int iters, int num_fanins,
-                                                   int num_fanouts) {
-  BM_GraphViewTHasRegularFanin<MutableGraphView, true>(iters, num_fanins,
-                                                       num_fanouts);
+void BM_MutableGraphViewHasRegularFaninLast(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanin<MutableGraphView, true>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewHasRegularFaninFirst);
@@ -2775,49 +2738,41 @@ RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasRegularFaninFirst);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasRegularFaninLast);
 
 template <typename GraphViewT, bool IsLast>
-inline static void BM_GraphViewTHasControllingFanin(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  testing::StopTiming();
+inline void BM_GraphViewTHasControllingFanin(
+    ::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/true);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
   const int index = IsLast ? num_fanouts - 1 : 0;
   auto* node = graph_view.GetNode(absl::StrFormat("control_out%05d", index));
   auto* fanin = graph_view.GetNode("node");
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     node->HasFanin({&graph_view, fanin->node_index(), Graph::kControlSlot});
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewHasControllingFaninFirst(int iters, int num_fanins,
-                                                 int num_fanouts) {
-  BM_GraphViewTHasControllingFanin<GraphView, false>(iters, num_fanins,
-                                                     num_fanouts);
+void BM_GraphViewHasControllingFaninFirst(::testing::benchmark::State& state) {
+  BM_GraphViewTHasControllingFanin<GraphView, false>(state);
 }
 
-static void BM_GraphViewHasControllingFaninLast(int iters, int num_fanins,
-                                                int num_fanouts) {
-  BM_GraphViewTHasControllingFanin<GraphView, true>(iters, num_fanins,
-                                                    num_fanouts);
+void BM_GraphViewHasControllingFaninLast(::testing::benchmark::State& state) {
+  BM_GraphViewTHasControllingFanin<GraphView, true>(state);
 }
 
-static void BM_MutableGraphViewHasControllingFaninFirst(int iters,
-                                                        int num_fanins,
-                                                        int num_fanouts) {
-  BM_GraphViewTHasControllingFanin<MutableGraphView, false>(iters, num_fanins,
-                                                            num_fanouts);
+void BM_MutableGraphViewHasControllingFaninFirst(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasControllingFanin<MutableGraphView, false>(state);
 }
 
-static void BM_MutableGraphViewHasControllingFaninLast(int iters,
-                                                       int num_fanins,
-                                                       int num_fanouts) {
-  BM_GraphViewTHasControllingFanin<MutableGraphView, true>(iters, num_fanins,
-                                                           num_fanouts);
+void BM_MutableGraphViewHasControllingFaninLast(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasControllingFanin<MutableGraphView, true>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewHasControllingFaninFirst);
@@ -2826,47 +2781,40 @@ RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasControllingFaninFirst);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasControllingFaninLast);
 
 template <typename GraphViewT, bool IsLast>
-inline static void BM_GraphViewTHasRegularFanout(int iters, int num_fanins,
-                                                 int num_fanouts) {
-  testing::StopTiming();
+inline void BM_GraphViewTHasRegularFanout(::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, /*num_controlling_fanins=*/0,
       /*num_controlled_fanouts=*/0, /*fanout_unique_index=*/false);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
   const int index = IsLast ? num_fanins - 1 : 0;
   auto* node = graph_view.GetNode(absl::StrFormat("in%05d", index));
   auto* fanout = graph_view.GetNode("node");
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     node->HasFanout({&graph_view, fanout->node_index(), index});
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewHasRegularFanoutFirst(int iters, int num_fanins,
-                                              int num_fanouts) {
-  BM_GraphViewTHasRegularFanout<GraphView, false>(iters, num_fanins,
-                                                  num_fanouts);
+void BM_GraphViewHasRegularFanoutFirst(::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanout<GraphView, false>(state);
 }
 
-static void BM_GraphViewHasRegularFanoutLast(int iters, int num_fanins,
-                                             int num_fanouts) {
-  BM_GraphViewTHasRegularFanout<GraphView, true>(iters, num_fanins,
-                                                 num_fanouts);
+void BM_GraphViewHasRegularFanoutLast(::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanout<GraphView, true>(state);
 }
 
-static void BM_MutableGraphViewHasRegularFanoutFirst(int iters, int num_fanins,
-                                                     int num_fanouts) {
-  BM_GraphViewTHasRegularFanout<MutableGraphView, false>(iters, num_fanins,
-                                                         num_fanouts);
+void BM_MutableGraphViewHasRegularFanoutFirst(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanout<MutableGraphView, false>(state);
 }
 
-static void BM_MutableGraphViewHasRegularFanoutLast(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  BM_GraphViewTHasRegularFanout<MutableGraphView, true>(iters, num_fanins,
-                                                        num_fanouts);
+void BM_MutableGraphViewHasRegularFanoutLast(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasRegularFanout<MutableGraphView, true>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewHasRegularFanoutFirst);
@@ -2875,49 +2823,41 @@ RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasRegularFanoutFirst);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasRegularFanoutLast);
 
 template <typename GraphViewT, bool IsLast>
-inline static void BM_GraphViewTHasControlledFanout(int iters, int num_fanins,
-                                                    int num_fanouts) {
-  testing::StopTiming();
+inline void BM_GraphViewTHasControlledFanout(
+    ::testing::benchmark::State& state) {
+  const int num_fanins = state.range(0);
+  const int num_fanouts = state.range(1);
+
   GraphDef graph_def = test::CreateFaninFanoutNodeGraph(
       num_fanins, num_fanouts, num_fanins, num_fanouts,
       /*fanout_unique_index=*/false);
-  Status s;
+  absl::Status s;
   GraphViewT graph_view(&graph_def, &s);
   const int index = IsLast ? num_fanins - 1 : 0;
   auto* node = graph_view.GetNode(absl::StrFormat("control_in%05d", index));
   auto* fanout = graph_view.GetNode("node");
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; ++i) {
+  for (auto i : state) {
     node->HasFanout({&graph_view, fanout->node_index(), Graph::kControlSlot});
   }
-  testing::StopTiming();
 }
 
-static void BM_GraphViewHasControlledFanoutFirst(int iters, int num_fanins,
-                                                 int num_fanouts) {
-  BM_GraphViewTHasControlledFanout<GraphView, false>(iters, num_fanins,
-                                                     num_fanouts);
+void BM_GraphViewHasControlledFanoutFirst(::testing::benchmark::State& state) {
+  BM_GraphViewTHasControlledFanout<GraphView, false>(state);
 }
 
-static void BM_GraphViewHasControlledFanoutLast(int iters, int num_fanins,
-                                                int num_fanouts) {
-  BM_GraphViewTHasControlledFanout<GraphView, true>(iters, num_fanins,
-                                                    num_fanouts);
+void BM_GraphViewHasControlledFanoutLast(::testing::benchmark::State& state) {
+  BM_GraphViewTHasControlledFanout<GraphView, true>(state);
 }
 
-static void BM_MutableGraphViewHasControlledFanoutFirst(int iters,
-                                                        int num_fanins,
-                                                        int num_fanouts) {
-  BM_GraphViewTHasControlledFanout<MutableGraphView, false>(iters, num_fanins,
-                                                            num_fanouts);
+void BM_MutableGraphViewHasControlledFanoutFirst(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasControlledFanout<MutableGraphView, false>(state);
 }
 
-static void BM_MutableGraphViewHasControlledFanoutLast(int iters,
-                                                       int num_fanins,
-                                                       int num_fanouts) {
-  BM_GraphViewTHasControlledFanout<MutableGraphView, true>(iters, num_fanins,
-                                                           num_fanouts);
+void BM_MutableGraphViewHasControlledFanoutLast(
+    ::testing::benchmark::State& state) {
+  BM_GraphViewTHasControlledFanout<MutableGraphView, true>(state);
 }
 
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewHasControlledFanoutFirst);
@@ -2925,19 +2865,17 @@ RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_GraphViewHasControlledFanoutLast);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasControlledFanoutFirst);
 RUN_NUM_FANIN_NUM_FANOUT_BENCHMARK(BM_MutableGraphViewHasControlledFanoutLast);
 
-static void BM_SortTopologically(int iters, int size) {
-  testing::StopTiming();
+void BM_SortTopologically(::testing::benchmark::State& state) {
+  const int size = state.range(0);
 
   GraphDef graph = test::CreateRandomGraph(size);
-  Status status;
+  absl::Status status;
   MutableGraphView graph_view(&graph, &status);
   TF_ASSERT_OK(status);
 
-  testing::StartTiming();
-  for (int i = 0; i < iters; i++) {
+  for (auto i : state) {
     TF_EXPECT_OK(graph_view.SortTopologically(/*ignore_cycles=*/false, {}));
   }
-  testing::StopTiming();
 }
 
 RUN_NUM_NODE_BENCHMARK(BM_SortTopologically);

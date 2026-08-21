@@ -12,11 +12,14 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <stdint.h>
+
+#include <vector>
+
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "tensorflow/lite/interpreter.h"
-#include "tensorflow/lite/kernels/register.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/model.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
 namespace {
@@ -49,11 +52,33 @@ class UniqueOpModel : public SingleOpModel {
   int output_index_id_;
 };
 
+class PrepareOnlyUniqueOpModel : public SingleOpModel {
+ public:
+  PrepareOnlyUniqueOpModel(const TensorData& input, TensorType output_type,
+                           TensorType index_tensor_type,
+                           TensorType index_out_type) {
+    input_id_ = AddInput(input);
+    output_id_ = AddOutput(output_type);
+    output_index_id_ = AddOutput(index_tensor_type);
+    SetBuiltinOp(BuiltinOperator_UNIQUE, BuiltinOptions_UniqueOptions,
+                 CreateUniqueOptions(builder_, index_out_type).Union());
+    BuildInterpreter({GetShape(input_id_)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+ protected:
+  int input_id_;
+  int output_id_;
+  int output_index_id_;
+};
+
 TEST(UniqueOpModelTest, OneElement) {
   UniqueOpModel<float, int32_t> model({TensorType_FLOAT32, {1}},
                                       TensorType_FLOAT32, TensorType_INT32);
   model.PopulateTensor<float>(model.input_tensor_id(), {5});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({5}));
   EXPECT_THAT(model.GetIndexesOutput(), ElementsAreArray({0}));
 }
@@ -63,7 +88,7 @@ TEST(UniqueOpModelTest, MultipleElements_AllUnique) {
                                       TensorType_FLOAT32, TensorType_INT32);
   model.PopulateTensor<float>(model.input_tensor_id(),
                               {5, 2, 3, 51, 6, 72, 7, 8});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({5, 2, 3, 51, 6, 72, 7, 8}));
   EXPECT_THAT(model.GetIndexesOutput(),
               ElementsAreArray({0, 1, 2, 3, 4, 5, 6, 7}));
@@ -73,7 +98,7 @@ TEST(UniqueOpModelTest, MultipleElements_AllDuplicates) {
   UniqueOpModel<float, int32_t> model({TensorType_FLOAT32, {7}},
                                       TensorType_FLOAT32, TensorType_INT32);
   model.PopulateTensor<float>(model.input_tensor_id(), {5, 5, 5, 5, 5, 5, 5});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({5}));
   EXPECT_THAT(model.GetIndexesOutput(),
               ElementsAreArray({0, 0, 0, 0, 0, 0, 0}));
@@ -83,7 +108,7 @@ TEST(UniqueOpModelTest, MultipleElements_SomeDuplicates) {
   UniqueOpModel<float, int32_t> model({TensorType_FLOAT32, {7}},
                                       TensorType_FLOAT32, TensorType_INT32);
   model.PopulateTensor<float>(model.input_tensor_id(), {2, 3, 5, 7, 2, 7, 3});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({2, 3, 5, 7}));
   EXPECT_THAT(model.GetIndexesOutput(),
               ElementsAreArray({0, 1, 2, 3, 0, 3, 1}));
@@ -94,7 +119,7 @@ TEST(UniqueOpModelTest, MultipleElements_RepeatedDuplicates) {
                                       TensorType_FLOAT32, TensorType_INT32);
   model.PopulateTensor<float>(model.input_tensor_id(),
                               {-1, -1, -2, -2, -3, -3});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({-1, -2, -3}));
   EXPECT_THAT(model.GetIndexesOutput(), ElementsAreArray({0, 0, 1, 1, 2, 2}));
 }
@@ -103,10 +128,28 @@ TEST(UniqueOpModelTest, MultipleElements_SomeDuplicates_IndexInt64) {
   UniqueOpModel<float, int64_t> model({TensorType_FLOAT32, {7}},
                                       TensorType_FLOAT32, TensorType_INT64);
   model.PopulateTensor<float>(model.input_tensor_id(), {2, 3, 5, 7, 2, 7, 3});
-  model.Invoke();
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
   EXPECT_THAT(model.GetOutput(), ElementsAreArray({2, 3, 5, 7}));
   EXPECT_THAT(model.GetIndexesOutput(),
               ElementsAreArray({0, 1, 2, 3, 0, 3, 1}));
+}
+
+TEST(UniqueOpSecurityTest, MismatchedOutputUniqueType) {
+  PrepareOnlyUniqueOpModel model({TensorType_FLOAT32, {7}}, TensorType_INT8,
+                                 TensorType_INT32, TensorType_INT32);
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(UniqueOpSecurityTest, MismatchedOutputIndexType) {
+  PrepareOnlyUniqueOpModel model({TensorType_FLOAT32, {7}}, TensorType_FLOAT32,
+                                 TensorType_INT8, TensorType_INT32);
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(UniqueOpSecurityTest, InvalidIndexOutType) {
+  PrepareOnlyUniqueOpModel model({TensorType_FLOAT32, {7}}, TensorType_FLOAT32,
+                                 TensorType_INT8, TensorType_INT8);
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
 }
 
 }  // namespace

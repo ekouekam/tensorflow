@@ -14,6 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 // This file implements device assignment in TF dialect.
+#include <memory>
+#include <string>
+
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
@@ -23,8 +26,15 @@ namespace mlir {
 namespace TF {
 namespace {
 
+constexpr char kDeviceAttr[] = "device";
+constexpr char kTFDeviceAttr[] = "tf.device";
+
+#define GEN_PASS_DEF_SIMPLETFDEVICEASSIGNMENTPASS
+#include "tensorflow/compiler/mlir/tensorflow/transforms/tf_passes.h.inc"
+
 class SimpleTFDeviceAssignmentPass
-    : public FunctionPass<SimpleTFDeviceAssignmentPass> {
+    : public impl::SimpleTFDeviceAssignmentPassBase<
+          SimpleTFDeviceAssignmentPass> {
  public:
   SimpleTFDeviceAssignmentPass() = default;
   SimpleTFDeviceAssignmentPass(const SimpleTFDeviceAssignmentPass&) {}
@@ -32,37 +42,76 @@ class SimpleTFDeviceAssignmentPass
     default_device_ = std::string(default_device);
   }
 
-  void runOnFunction() override {
+  void runOnOperation() override {
     Builder builder(&getContext());
-    getFunction().walk([this, &builder](Operation* op) {
-      if (auto device_attr = op->getAttrOfType<StringAttr>("device")) {
+    Dialect* tf = getContext().getLoadedDialect<TensorFlowDialect>();
+    getOperation().walk([&](Operation* op) {
+      if (auto device_attr = op->getAttrOfType<StringAttr>(kDeviceAttr)) {
         // We assign default device to ops with device attribute that is empty.
-        if (device_attr.getValue() == "") {
-          op->setAttr("device", builder.getStringAttr(default_device_));
+        if (device_attr.getValue().empty()) {
+          op->setAttr(kDeviceAttr, builder.getStringAttr(default_device_));
         }
-      } else if (llvm::isa<ConstOp>(op)) {
-        // tf.Const may sometimes contain no device attribute. In this case, we
-        // assign it the default device.
-        op->setAttr("device", builder.getStringAttr(default_device_));
+      } else if (op->getDialect() == tf) {
+        // Assign default device to all ops in Tensorflow dialect that do not
+        // have device attribute.
+        op->setAttr(kDeviceAttr, builder.getStringAttr(default_device_));
       }
     });
   }
-
- private:
-  Option<std::string> default_device_{
-      *this, "default-device", llvm::cl::desc("The default device to assign."),
-      llvm::cl::init("cpu")};
 };
 
+#define GEN_PASS_DEF_TFDEVICEASSIGNMENTBYFUNCATTRPASS
+#include "tensorflow/compiler/mlir/tensorflow/transforms/tf_passes.h.inc"
+
+// A pass to perform device assignment for TF dialect ops that do not
+// have device assignment, by using the device attribute of the function.
+// If device attribute is not found from the function, nothing is done.
+class TFDeviceAssignmentByFuncAttrPass
+    : public impl::TFDeviceAssignmentByFuncAttrPassBase<
+          TFDeviceAssignmentByFuncAttrPass> {
+ public:
+  TFDeviceAssignmentByFuncAttrPass() = default;
+  TFDeviceAssignmentByFuncAttrPass(const TFDeviceAssignmentByFuncAttrPass&) {}
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    auto func_device_attr = func->getAttrOfType<StringAttr>(kTFDeviceAttr);
+
+    // Skip device assignment if there is no device specified in the function
+    // attribute.
+    if (!func_device_attr || func_device_attr.getValue().empty()) {
+      return;
+    }
+
+    Builder builder(&getContext());
+    Dialect* tf = getContext().getLoadedDialect<TensorFlowDialect>();
+    getOperation().walk([&](Operation* op) {
+      if (auto device_attr = op->getAttrOfType<StringAttr>(kDeviceAttr)) {
+        // Assign device to ops with device attribute that is empty.
+        if (device_attr.getValue().empty()) {
+          op->setAttr(kDeviceAttr,
+                      builder.getStringAttr(func_device_attr.getValue()));
+        }
+      } else if (op->getDialect() == tf) {
+        // Assign device to all ops in Tensorflow dialect that do not have
+        // device attribute.
+        op->setAttr(kDeviceAttr,
+                    builder.getStringAttr(func_device_attr.getValue()));
+      }
+    });
+  }
+};
 }  // namespace
 
-std::unique_ptr<OpPassBase<FuncOp>> CreateSimpleTFDeviceAssignmentPass(
+std::unique_ptr<OperationPass<func::FuncOp>> CreateSimpleTFDeviceAssignmentPass(
     llvm::StringRef default_device) {
   return std::make_unique<SimpleTFDeviceAssignmentPass>(default_device);
 }
 
-static PassRegistration<SimpleTFDeviceAssignmentPass> pass(
-    "tf-simple-device-assignment", "Simple device assignment in TF dialect.");
+std::unique_ptr<OperationPass<func::FuncOp>>
+CreateTFDeviceAssignmentByFuncAttrPass() {
+  return std::make_unique<TFDeviceAssignmentByFuncAttrPass>();
+}
 
 }  // namespace TF
 }  // namespace mlir

@@ -17,22 +17,25 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 
+#include "tensorflow/core/kernels/dilation_ops.h"
+
 #include <cfloat>
 #include <vector>
 
-#include "tensorflow/core/kernels/dilation_ops.h"
-
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/common_runtime/device.h"
+#include "tensorflow/core/framework/kernel_shape_util.h"
 #include "tensorflow/core/framework/numeric_op.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_slice.h"
-#include "tensorflow/core/kernels/ops_util.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/gtl/array_slice.h"
+#include "tensorflow/core/util/determinism.h"
 #include "tensorflow/core/util/padding.h"
 
 namespace tensorflow {
@@ -40,38 +43,39 @@ namespace tensorflow {
 typedef Eigen::ThreadPoolDevice CPUDevice;
 typedef Eigen::GpuDevice GPUDevice;
 
-void ParseAttributes(OpKernelConstruction* context, std::vector<int32>* strides,
-                     std::vector<int32>* rates, Padding* padding) {
+void ParseAttributes(OpKernelConstruction* context,
+                     std::vector<int32_t>* strides, std::vector<int32_t>* rates,
+                     Padding* padding) {
   OP_REQUIRES_OK(context, context->GetAttr("strides", strides));
   OP_REQUIRES(context, strides->size() == 4,
-              errors::InvalidArgument("Sliding window stride field must "
-                                      "specify 4 dimensions"));
+              absl::InvalidArgumentError("Sliding window stride field must "
+                                         "specify 4 dimensions"));
   OP_REQUIRES(context, (*strides)[0] == 1 && (*strides)[3] == 1,
-              errors::Unimplemented(
+              absl::UnimplementedError(
                   "Stride is only supported across spatial dimensions."));
 
   OP_REQUIRES_OK(context, context->GetAttr("rates", rates));
   OP_REQUIRES(context, rates->size() == 4,
-              errors::InvalidArgument("Input stride (atrous rate) field "
-                                      "must specify 4 dimensions"));
+              absl::InvalidArgumentError("Input stride (atrous rate) field "
+                                         "must specify 4 dimensions"));
   OP_REQUIRES(context, (*rates)[0] == 1 && (*rates)[3] == 1,
-              errors::Unimplemented(
+              absl::UnimplementedError(
                   "Rate is only supported across spatial dimensions."));
 
   OP_REQUIRES_OK(context, context->GetAttr("padding", padding));
 }
 
-void ParseSizes(OpKernelContext* context, const std::vector<int32>& strides,
-                const std::vector<int32>& rates, const Padding& padding,
+void ParseSizes(OpKernelContext* context, const std::vector<int32_t>& strides,
+                const std::vector<int32_t>& rates, const Padding& padding,
                 int* stride_rows, int* stride_cols, int* rate_rows,
-                int* rate_cols, int64* pad_top, int64* pad_left,
-                int64* out_rows, int64* out_cols) {
+                int* rate_cols, int64_t* pad_top, int64_t* pad_left,
+                int64_t* out_rows, int64_t* out_cols) {
   // Input tensor is of the following dimensions:
   // [ batch, input_rows, input_cols, depth ]
   const Tensor& input = context->input(0);
   OP_REQUIRES(context, input.dims() == 4,
-              errors::InvalidArgument("input must be 4-dimensional",
-                                      input.shape().DebugString()));
+              absl::InvalidArgumentError(absl::StrCat(
+                  "input must be 4-dimensional", input.shape().DebugString())));
   const int input_rows = input.dim_size(1);
   const int input_cols = input.dim_size(2);
   const int depth = input.dim_size(3);
@@ -86,15 +90,16 @@ void ParseSizes(OpKernelContext* context, const std::vector<int32>& strides,
   // Input filter is of the following dimensions:
   // [ filter_rows, filter_cols, depth ]
   const Tensor& filter = context->input(1);
-  OP_REQUIRES(context, filter.dims() == 3,
-              errors::InvalidArgument("filter must be 3-dimensional: ",
-                                      filter.shape().DebugString()));
+  OP_REQUIRES(
+      context, filter.dims() == 3,
+      absl::InvalidArgumentError(absl::StrCat("filter must be 3-dimensional: ",
+                                              filter.shape().DebugString())));
   const int filter_rows = filter.dim_size(0);
   const int filter_cols = filter.dim_size(1);
   OP_REQUIRES(context, depth == filter.dim_size(2),
-              errors::InvalidArgument(
+              absl::InvalidArgumentError(absl::StrCat(
                   "input and filter must have the same depth: ", depth, " vs ",
-                  filter.dim_size(2)));
+                  filter.dim_size(2))));
 
   // Effective filter size, after introducing rate - 1 zeros between each
   // non-zero filter element.
@@ -103,12 +108,12 @@ void ParseSizes(OpKernelContext* context, const std::vector<int32>& strides,
   const int filter_cols_eff =
       filter_cols + (filter_cols - 1) * (*rate_cols - 1);
 
-  OP_REQUIRES_OK(
-      context, GetWindowedOutputSize(input_rows, filter_rows_eff, *stride_rows,
-                                     padding, out_rows, pad_top));
-  OP_REQUIRES_OK(
-      context, GetWindowedOutputSize(input_cols, filter_cols_eff, *stride_cols,
-                                     padding, out_cols, pad_left));
+  OP_REQUIRES_OK(context, GetWindowedOutputSize(
+                              input_rows, filter_rows_eff, /*dilation_rate=*/1,
+                              *stride_rows, padding, out_rows, pad_top));
+  OP_REQUIRES_OK(context, GetWindowedOutputSize(
+                              input_cols, filter_cols_eff, /*dilation_rate=*/1,
+                              *stride_cols, padding, out_cols, pad_left));
 }
 
 template <typename Device, typename T>
@@ -125,17 +130,18 @@ class DilationOp : public OpKernel {
     // Determine relevant sizes from input and filters.
     int stride_rows = 0, stride_cols = 0;
     int rate_rows = 0, rate_cols = 0;
-    int64 pad_top = 0, pad_left = 0;
-    int64 out_rows = 0, out_cols = 0;
+    int64_t pad_top = 0, pad_left = 0;
+    int64_t out_rows = 0, out_cols = 0;
     ParseSizes(context, strides_, rates_, padding_, &stride_rows, &stride_cols,
                &rate_rows, &rate_cols, &pad_top, &pad_left, &out_rows,
                &out_cols);
+    if (!context->status().ok()) return;
 
     // Output tensor is of the following dimensions:
     // [ batch, out_rows, out_cols, depth ]
     const int batch = input.dim_size(0);
     const int depth = input.dim_size(3);
-    const std::vector<int64> out_sizes = {batch, out_rows, out_cols, depth};
+    const std::vector<int64_t> out_sizes = {batch, out_rows, out_cols, depth};
     TensorShape out_shape(out_sizes);
 
     Tensor* output = nullptr;
@@ -152,8 +158,8 @@ class DilationOp : public OpKernel {
         pad_top, pad_left, output->tensor<T, 4>());
   }
 
-  std::vector<int32> strides_;
-  std::vector<int32> rates_;
+  std::vector<int32_t> strides_;
+  std::vector<int32_t> rates_;
   Padding padding_;
 };
 
@@ -221,25 +227,37 @@ class DilationBackpropInputOp : public OpKernel {
     const Tensor& filter = context->input(1);
     const Tensor& out_backprop = context->input(2);
 
+    if (std::is_same<Device, GPUDevice>::value) {
+      OP_REQUIRES(context, !tensorflow::OpDeterminismRequired(),
+                  absl::UnimplementedError("Determinism is not yet supported "
+                                           "for Dilation2DBackpropInput."));
+    }
     // Determine relevant sizes from input and filters.
     int stride_rows = 0, stride_cols = 0;
     int rate_rows = 0, rate_cols = 0;
-    int64 pad_top = 0, pad_left = 0;
-    int64 out_rows = 0, out_cols = 0;
+    int64_t pad_top = 0, pad_left = 0;
+    int64_t out_rows = 0, out_cols = 0;
     ParseSizes(context, strides_, rates_, padding_, &stride_rows, &stride_cols,
                &rate_rows, &rate_cols, &pad_top, &pad_left, &out_rows,
                &out_cols);
+    if (!context->status().ok()) return;
+
+    OP_REQUIRES(context, out_backprop.dims() == 4,
+                absl::InvalidArgumentError(
+                    absl::StrCat("out_backprop must be 4-dimensional",
+                                 out_backprop.shape().DebugString())));
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
     const int batch = input.dim_size(0);
     const int depth = input.dim_size(3);
-    OP_REQUIRES(context,
-                batch == out_backprop.dim_size(0) &&
-                    out_rows == out_backprop.dim_size(1) &&
-                    out_cols == out_backprop.dim_size(2) &&
-                    depth == out_backprop.dim_size(3),
-                errors::InvalidArgument("out_backprop has incompatible size."));
+    OP_REQUIRES(
+        context,
+        batch == out_backprop.dim_size(0) &&
+            out_rows == out_backprop.dim_size(1) &&
+            out_cols == out_backprop.dim_size(2) &&
+            depth == out_backprop.dim_size(3),
+        absl::InvalidArgumentError("out_backprop has incompatible size."));
 
     // The computed in_backprop has the same dimensions as the input:
     // [ batch, input_rows, input_cols, depth ]
@@ -259,8 +277,8 @@ class DilationBackpropInputOp : public OpKernel {
         in_backprop->tensor<T, 4>());
   }
 
-  std::vector<int32> strides_;
-  std::vector<int32> rates_;
+  std::vector<int32_t> strides_;
+  std::vector<int32_t> rates_;
   Padding padding_;
 };
 
@@ -318,8 +336,10 @@ struct DilationBackpropInput<CPUDevice, T> {
                 }
               }
             }
-            in_backprop(b, h_in_max, w_in_max, d) +=
-                out_backprop(b, h_out, w_out, d);
+            if (h_in_max < input_rows && w_in_max < input_cols) {
+              in_backprop(b, h_in_max, w_in_max, d) +=
+                  out_backprop(b, h_out, w_out, d);
+            }
           }
         }
       }
@@ -337,6 +357,11 @@ class DilationBackpropFilterOp : public OpKernel {
   }
 
   void Compute(OpKernelContext* context) override {
+    if (std::is_same<Device, GPUDevice>::value) {
+      OP_REQUIRES(context, !tensorflow::OpDeterminismRequired(),
+                  absl::UnimplementedError("Determinism is not yet supported "
+                                           "for Dilation2DBackpropFilter."));
+    }
     const Tensor& input = context->input(0);
     const Tensor& filter = context->input(1);
     const Tensor& out_backprop = context->input(2);
@@ -344,22 +369,29 @@ class DilationBackpropFilterOp : public OpKernel {
     // Determine relevant sizes from input and filters.
     int stride_rows = 0, stride_cols = 0;
     int rate_rows = 0, rate_cols = 0;
-    int64 pad_top = 0, pad_left = 0;
-    int64 out_rows = 0, out_cols = 0;
+    int64_t pad_top = 0, pad_left = 0;
+    int64_t out_rows = 0, out_cols = 0;
     ParseSizes(context, strides_, rates_, padding_, &stride_rows, &stride_cols,
                &rate_rows, &rate_cols, &pad_top, &pad_left, &out_rows,
                &out_cols);
+    if (!context->status().ok()) return;
+
+    OP_REQUIRES(context, out_backprop.dims() == 4,
+                absl::InvalidArgumentError(
+                    absl::StrCat("out_backprop must be 4-dimensional",
+                                 out_backprop.shape().DebugString())));
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
     const int batch = input.dim_size(0);
     const int depth = input.dim_size(3);
-    OP_REQUIRES(context,
-                batch == out_backprop.dim_size(0) &&
-                    out_rows == out_backprop.dim_size(1) &&
-                    out_cols == out_backprop.dim_size(2) &&
-                    depth == out_backprop.dim_size(3),
-                errors::InvalidArgument("out_backprop has incompatible size."));
+    OP_REQUIRES(
+        context,
+        batch == out_backprop.dim_size(0) &&
+            out_rows == out_backprop.dim_size(1) &&
+            out_cols == out_backprop.dim_size(2) &&
+            depth == out_backprop.dim_size(3),
+        absl::InvalidArgumentError("out_backprop has incompatible size."));
 
     // The computed filter_backprop has the same dimensions as the filter:
     // [ batch, input_rows, input_cols, depth ]
@@ -379,8 +411,8 @@ class DilationBackpropFilterOp : public OpKernel {
         filter_backprop->tensor<T, 3>());
   }
 
-  std::vector<int32> strides_;
-  std::vector<int32> rates_;
+  std::vector<int32_t> strides_;
+  std::vector<int32_t> rates_;
   Padding padding_;
 };
 
@@ -438,8 +470,10 @@ struct DilationBackpropFilter<CPUDevice, T> {
                 }
               }
             }
-            filter_backprop(h_max, w_max, d) +=
-                out_backprop(b, h_out, w_out, d);
+            if (h_max < filter_rows && w_max < filter_cols) {
+              filter_backprop(h_max, w_max, d) +=
+                  out_backprop(b, h_out, w_out, d);
+            }
           }
         }
       }

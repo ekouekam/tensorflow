@@ -14,10 +14,6 @@
 # ==============================================================================
 """Ops for computing common window functions."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import numpy as np
 
 from tensorflow.python.framework import constant_op
@@ -25,8 +21,11 @@ from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import control_flow_ops
+from tensorflow.python.ops import cond
 from tensorflow.python.ops import math_ops
+from tensorflow.python.ops import nn_ops
+from tensorflow.python.ops import special_math_ops
+from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 
@@ -52,6 +51,7 @@ def _check_params(window_length, dtype):
 
 
 @tf_export('signal.kaiser_window')
+@dispatch.add_dispatch_support
 def kaiser_window(window_length, beta=12., dtype=dtypes.float32, name=None):
   """Generate a [Kaiser window][kaiser].
 
@@ -79,18 +79,21 @@ def kaiser_window(window_length, beta=12., dtype=dtypes.float32, name=None):
                          dtype=dtypes.float32)
     # Convert everything into given dtype which can be float16.
     arg = math_ops.cast(arg, dtype=dtype)
-    beta = math_ops.cast(beta, dtype=dtype)
+    # I0 (modified Bessel function of the first kind) is an even function,
+    # i.e., I0(-x) = I0(x). Take abs(beta) so that negative beta values
+    # produce the same (correct) result as positive ones.
+    beta = math_ops.abs(math_ops.cast(beta, dtype=dtype))
     one = math_ops.cast(1.0, dtype=dtype)
-    two = math_ops.cast(2.0, dtype=dtype)
     halflen_float = math_ops.cast(halflen_float, dtype=dtype)
-    num = beta * math_ops.sqrt(
-        one - math_ops.pow(arg, two) / math_ops.pow(halflen_float, two))
-    window = math_ops.exp(num - beta) * (math_ops.bessel_i0e(num) /
-                                         math_ops.bessel_i0e(beta))
+    num = beta * math_ops.sqrt(nn_ops.relu(
+        one - math_ops.square(arg / halflen_float)))
+    window = math_ops.exp(num - beta) * (
+        special_math_ops.bessel_i0e(num) / special_math_ops.bessel_i0e(beta))
   return window
 
 
 @tf_export('signal.kaiser_bessel_derived_window')
+@dispatch.add_dispatch_support
 def kaiser_bessel_derived_window(window_length, beta=12.,
                                  dtype=dtypes.float32, name=None):
   """Generate a [Kaiser Bessel derived window][kbd].
@@ -118,6 +121,7 @@ def kaiser_bessel_derived_window(window_length, beta=12.,
 
 
 @tf_export('signal.vorbis_window')
+@dispatch.add_dispatch_support
 def vorbis_window(window_length, dtype=dtypes.float32, name=None):
   """Generate a [Vorbis power complementary window][vorbis].
 
@@ -142,6 +146,7 @@ def vorbis_window(window_length, dtype=dtypes.float32, name=None):
 
 
 @tf_export('signal.hann_window')
+@dispatch.add_dispatch_support
 def hann_window(window_length, periodic=True, dtype=dtypes.float32, name=None):
   """Generate a [Hann window][hann].
 
@@ -167,6 +172,7 @@ def hann_window(window_length, periodic=True, dtype=dtypes.float32, name=None):
 
 
 @tf_export('signal.hamming_window')
+@dispatch.add_dispatch_support
 def hamming_window(window_length, periodic=True, dtype=dtypes.float32,
                    name=None):
   """Generate a [Hamming][hamming] window.
@@ -236,7 +242,7 @@ def _raised_cosine_window(name, default_name, window_length, periodic,
 
     if window_length_const is not None:
       return math_ops.cast(a - b * math_ops.cos(cos_arg), dtype=dtype)
-    return control_flow_ops.cond(
+    return cond.cond(
         math_ops.equal(window_length, 1),
-        lambda: array_ops.ones([1], dtype=dtype),
+        lambda: array_ops.ones([window_length], dtype=dtype),
         lambda: math_ops.cast(a - b * math_ops.cos(cos_arg), dtype=dtype))

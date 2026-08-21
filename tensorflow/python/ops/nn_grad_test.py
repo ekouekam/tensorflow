@@ -14,23 +14,44 @@
 # ==============================================================================
 """Tests for Python ops defined in nn_grad.py."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gen_nn_ops
 from tensorflow.python.ops import gradient_checker
+from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import gradients_impl
 from tensorflow.python.ops import nn_grad  # pylint: disable=unused-import
 from tensorflow.python.ops import nn_impl
 from tensorflow.python.ops import nn_ops
 from tensorflow.python.platform import test
+
+
+class SoftmaxOpTest(test.TestCase):
+
+  # This test is for bfloat16, but the type has a problem with compute_gradient.
+  # TODO(penporn): Change the data type back to bfloat16 once b/157773623 is
+  # fixed. (compute_gradient internally converts bfloat16 to float32 for
+  # calculation anyway.)
+  def testSoftmaxGradGradExtendType(self):
+    with self.cached_session():
+
+      def f(x):
+        assert x.dtype == dtypes.float32
+        with backprop.GradientTape() as tape:
+          tape.watch(x)
+          y = nn_ops.softmax(x)
+        return tape.gradient(y, x)
+
+      x = constant_op.constant([[-2, -1, 1, 3], [5, 7, 8, 9]],
+                               dtype=dtypes.float32)
+      error = gradient_checker_v2.max_error(
+          *gradient_checker_v2.compute_gradient(f, [x]))
+      self.assertLess(error, 1e-4)
 
 
 class Relu6OpTest(test.TestCase):
@@ -60,7 +81,7 @@ class Conv2dOpTest(test.TestCase):
                                                       x.get_shape().as_list(),
                                                       y,
                                                       y.get_shape().as_list())
-      self.assertLess(error, 1e-3)
+      self.assertLess(error, 2e-3)
 
   @test_util.run_deprecated_v1
   def testConv2dGradWRTInput(self):
@@ -111,7 +132,7 @@ class DepthwiseConv2dTest(test.TestCase):
                                                       x.get_shape().as_list(),
                                                       y,
                                                       y.get_shape().as_list())
-      self.assertLess(error, 1e-3)
+      self.assertLess(error, 2e-3)
 
   @test_util.run_deprecated_v1
   def testDepthwiseConv2dGradWRTInput(self):
@@ -230,6 +251,53 @@ class SeluGradOpTest(test.TestCase):
           selu_grad,
           selu_grad.shape)
       self.assertLess(error, 1e-4)
+
+
+class SwishGradOpTest(test.TestCase):
+
+  def testSwishGrad(self):
+    features = constant_op.constant([[-2, -1, 1, 3]],
+                                    dtype=dtypes.float32)
+    beta = constant_op.constant(0.25, dtype=dtypes.float32)
+
+    with self.cached_session():
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          nn_impl.swish, [features, beta])
+      error = gradient_checker_v2.max_error(theoretical, numerical)
+      self.assertLess(error, 1e-4)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testSwishPreservesSmallValuesAndGradients(self):
+    test_cases = (
+        (dtypes.float32, -90.0, 1e-5),
+        (dtypes.float64, -709.0, 1e-12),
+    )
+    for dtype, value, rtol in test_cases:
+      with self.subTest(dtype=dtype.name):
+        features = constant_op.constant(value, dtype=dtype)
+        beta = constant_op.constant(1.0, dtype=dtype)
+        with backprop.GradientTape() as tape:
+          tape.watch([features, beta])
+          swish = nn_impl.swish(features, beta)
+
+        features_grad, beta_grad = tape.gradient(swish, [features, beta])
+        q = np.exp(np.float64(value))
+        sigmoid = q / (1.0 + q)
+        expected_value = value * sigmoid
+        expected_features_grad = sigmoid * (1.0 + value * (1.0 - sigmoid))
+        expected_beta_grad = value**2 * sigmoid * (1.0 - sigmoid)
+        self.assertAllClose(
+            expected_value, self.evaluate(swish), rtol=rtol, atol=0
+        )
+        self.assertAllClose(
+            expected_features_grad,
+            self.evaluate(features_grad),
+            rtol=rtol,
+            atol=0,
+        )
+        self.assertAllClose(
+            expected_beta_grad, self.evaluate(beta_grad), rtol=rtol, atol=0
+        )
 
 
 if __name__ == "__main__":

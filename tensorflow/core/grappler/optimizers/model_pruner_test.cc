@@ -84,7 +84,7 @@ TEST_F(ModelPrunerTest, StopGradientPruning) {
 
   CompareGraphs(expected, output);
 
-  std::vector<string> fetch = {"e"};
+  std::vector<std::string> fetch = {"e"};
   auto expected_tensors = EvaluateNodes(item.graph, fetch);
   auto actual_tensors = EvaluateNodes(output, fetch);
   ASSERT_EQ(expected_tensors.size(), 1);
@@ -100,12 +100,13 @@ TEST_F(ModelPrunerTest, IdentityPruning) {
 
     Output a = ops::Const(s.WithOpName("a"), 0.0f, {10, 10});
     Output b = ops::Sqrt(s.WithOpName("b"), {a});
-    Output c = ops::Identity(s.WithOpName("c"), b);
+    Output c = ops::Identity(s.WithOpName("c").WithControlDependencies(b), b);
     Output d = ops::Identity(s.WithOpName("d"), c);
     Output e = ops::Sqrt(s.WithOpName("e"), {d});
 
     TF_ASSERT_OK(s.ToGraphDef(&item.graph));
   }
+  item.fetch.push_back("e");
 
   ModelPruner pruner;
   GraphDef output;
@@ -117,8 +118,6 @@ TEST_F(ModelPrunerTest, IdentityPruning) {
 
     Output a = ops::Const(s.WithOpName("a"), 0.0f, {10, 10});
     Output b = ops::Sqrt(s.WithOpName("b"), {a});
-    Output c = ops::Identity(s.WithOpName("c"), b);
-    Output d = ops::Identity(s.WithOpName("d"), b);
     Output e = ops::Sqrt(s.WithOpName("e"), {b});
 
     TF_ASSERT_OK(s.ToGraphDef(&expected));
@@ -126,10 +125,9 @@ TEST_F(ModelPrunerTest, IdentityPruning) {
 
   CompareGraphs(expected, output);
 
-  std::vector<string> fetch = {"e"};
-  auto actual_tensors = EvaluateNodes(output, fetch);
+  auto actual_tensors = EvaluateNodes(output, item.fetch);
   ASSERT_EQ(actual_tensors.size(), 1);
-  auto expected_tensors = EvaluateNodes(item.graph, fetch);
+  auto expected_tensors = EvaluateNodes(item.graph, item.fetch);
   ASSERT_EQ(expected_tensors.size(), 1);
   test::ExpectTensorEqual<float>(actual_tensors[0], expected_tensors[0]);
 }
@@ -263,7 +261,7 @@ TEST_F(ModelPrunerTest, NoOpPruning) {
 
   CompareGraphs(expected, output);
 
-  std::vector<string> fetch = {"e"};
+  std::vector<std::string> fetch = {"e"};
   auto actual_tensors = EvaluateNodes(output, fetch);
   ASSERT_EQ(actual_tensors.size(), 1);
   auto expected_tensors = EvaluateNodes(item.graph, fetch);
@@ -349,17 +347,17 @@ TEST_F(ModelPrunerTest, PruningSkipsRefOutputs) {
 
   CompareGraphs(expected, output);
 
-  std::vector<string> fetch = {"e"};
+  std::vector<std::string> fetch = {"e"};
   auto a_t = GenerateRandomTensor<DT_INT64>(TensorShape({}));
   auto actual_tensors = EvaluateNodes(output, fetch, {{"a", a_t}});
   ASSERT_EQ(actual_tensors.size(), 1);
   auto expected_tensors = EvaluateNodes(item.graph, fetch, {{"a", a_t}});
   ASSERT_EQ(expected_tensors.size(), 1);
-  test::ExpectTensorEqual<int64>(actual_tensors[0], expected_tensors[0]);
+  test::ExpectTensorEqual<int64_t>(actual_tensors[0], expected_tensors[0]);
 }
 
 // TODO(rmlarsen): Reenable this test when the issues with
-// //robotics/learning/sensor_predict:utils_multi_sensor_rnn_test
+// robotics/learning/sensor_predict:utils_multi_sensor_rnn_test
 // have been resolved.
 /*
 TEST_F(ModelPrunerTest, PruningForwardsCtrlDependencies) {
@@ -406,7 +404,7 @@ TEST_F(ModelPrunerTest, PruningForwardsCtrlDependencies) {
 }
 */
 
-TEST_F(ModelPrunerTest, PruningPerservesFetch) {
+TEST_F(ModelPrunerTest, PruningPreservesFetch) {
   // Build a simple graph with a few trivially prunable ops.
   GrapplerItem item;
   {
@@ -445,7 +443,7 @@ TEST_F(ModelPrunerTest, PruningPerservesFetch) {
   test::ExpectTensorEqual<float>(actual_tensors[0], expected_tensors[0]);
 }
 
-TEST_F(ModelPrunerTest, PruningPerservesCrossDeviceIdentity) {
+TEST_F(ModelPrunerTest, PruningPreservesCrossDeviceIdentity) {
   GrapplerItem item;
   {
     tensorflow::Scope s = tensorflow::Scope::NewRootScope();
@@ -567,7 +565,7 @@ TEST_F(ModelPrunerTest, PruneConstantsWithoutInputsAndOutputs) {
   item.fetch = {"id1"};
   ModelPruner pruner;
   GraphDef output;
-  Status status = pruner.Optimize(nullptr, item, &output);
+  absl::Status status = pruner.Optimize(nullptr, item, &output);
   TF_ASSERT_OK(status);
 
   GraphDef expected;

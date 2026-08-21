@@ -45,10 +45,9 @@ namespace tensorflow {
 class ConditionalAccumulatorBaseOp : public OpKernel {
  public:
   explicit ConditionalAccumulatorBaseOp(OpKernelConstruction* context)
-      : OpKernel(context), accumulator_handle_set_(false) {
-    OP_REQUIRES_OK(context,
-                   context->allocate_persistent(DT_STRING, TensorShape({2}),
-                                                &accumulator_handle_, nullptr));
+      : OpKernel(context), accumulator_set_(false) {
+    OP_REQUIRES_OK(context, context->allocate_temp(DT_STRING, TensorShape({2}),
+                                                   &accumulator_));
     OP_REQUIRES_OK(context, context->GetAttr("shape", &shape_));
     OP_REQUIRES_OK(context, context->GetAttr("dtype", &dtype_));
     OP_REQUIRES_OK(context,
@@ -57,7 +56,7 @@ class ConditionalAccumulatorBaseOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     mutex_lock l(mu_);
-    if (!accumulator_handle_set_) {
+    if (!accumulator_set_) {
       OP_REQUIRES_OK(ctx, SetAccumulatorHandle(ctx));
     }
     SetHandleToOutput(ctx);
@@ -66,7 +65,7 @@ class ConditionalAccumulatorBaseOp : public OpKernel {
  protected:
   ~ConditionalAccumulatorBaseOp() override {
     // If the accumulator object was not shared, delete it.
-    if (accumulator_handle_set_ && cinfo_.resource_is_private_to_kernel()) {
+    if (accumulator_set_ && cinfo_.resource_is_private_to_kernel()) {
       TF_CHECK_OK((cinfo_.resource_manager()
                        ->template Delete<ConditionalAccumulatorBase>(
                            cinfo_.container(), cinfo_.name())));
@@ -75,12 +74,12 @@ class ConditionalAccumulatorBaseOp : public OpKernel {
 
  protected:
   virtual void SetHandleToOutput(OpKernelContext* ctx)
-      SHARED_LOCKS_REQUIRED(mu_) = 0;
+      TF_SHARED_LOCKS_REQUIRED(mu_) = 0;
 
-  virtual Status CheckSignature(OpKernelContext* ctx) = 0;
+  virtual absl::Status CheckSignature(OpKernelContext* ctx) = 0;
 
  protected:
-  typedef std::function<Status(ConditionalAccumulatorBase**)> Creator;
+  typedef std::function<absl::Status(ConditionalAccumulatorBase**)> Creator;
 
   // Subclasses must override this
   virtual Creator GetCreator() const = 0;
@@ -89,14 +88,14 @@ class ConditionalAccumulatorBaseOp : public OpKernel {
   DataType dtype_;
   PartialTensorShape shape_;
   ContainerInfo cinfo_;
-  string reduction_type_;
+  std::string reduction_type_;
   mutex mu_;
-  PersistentTensor accumulator_handle_ GUARDED_BY(mu_);
-  bool accumulator_handle_set_ GUARDED_BY(mu_);
+  Tensor accumulator_ TF_GUARDED_BY(mu_);
+  bool accumulator_set_ TF_GUARDED_BY(mu_);
 
  private:
-  Status SetAccumulatorHandle(OpKernelContext* ctx)
-      EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+  absl::Status SetAccumulatorHandle(OpKernelContext* ctx)
+      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     TF_RETURN_IF_ERROR(cinfo_.Init(ctx->resource_manager(), def()));
 
     // Check input signature
@@ -113,13 +112,12 @@ class ConditionalAccumulatorBaseOp : public OpKernel {
     // Verify that the shared accumulator is compatible
     // with the requested arguments.
     TF_RETURN_IF_ERROR(accumulator->MatchesNodeDef(def()));
-    auto h = accumulator_handle_.AccessTensor(ctx)->template flat<tstring>();
+    auto h = accumulator_.template flat<tstring>();
     h(0) = cinfo_.container();
     h(1) = cinfo_.name();
-    accumulator_handle_set_ = true;
-    return Status::OK();
+    accumulator_set_ = true;
+    return absl::OkStatus();
   }
-
 };
 
 // ------------------Sync kernels ------------------------------------------
@@ -175,13 +173,13 @@ class ConditionalAccumulatorBaseApplyGradientOp
     const Tensor* local_step_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("local_step", &local_step_tensor));
     if (!TensorShapeUtils::IsScalar(local_step_tensor->shape())) {
-      ctx->CtxFailureWithWarning(errors::InvalidArgument(
-          "Argument local_step must be scalar, but had bad shape ",
-          local_step_tensor->shape().DebugString()));
+      ctx->CtxFailureWithWarning(absl::InvalidArgumentError(
+          absl::StrCat("Argument local_step must be scalar, but had bad shape ",
+                       local_step_tensor->shape().DebugString())));
     }
 
     // Actually try to apply gradient now
-    accumulator->TryApplyGrad(local_step_tensor->scalar<int64>()(), ctx);
+    accumulator->TryApplyGrad(local_step_tensor->scalar<int64_t>()(), ctx);
   }
 };
 
@@ -247,14 +245,14 @@ class ConditionalAccumulatorBaseTakeGradientOp
     OP_REQUIRES_OK_ASYNC(ctx, ctx->input("num_required", &num_required_tensor),
                          callback);
     if (!TensorShapeUtils::IsScalar(num_required_tensor->shape())) {
-      ctx->CtxFailureWithWarning(errors::InvalidArgument(
+      ctx->CtxFailureWithWarning(absl::InvalidArgumentError(absl::StrCat(
           "Argument num_required must be scalar, but had bad shape ",
-          num_required_tensor->shape().DebugString()));
+          num_required_tensor->shape().DebugString())));
       callback();
     }
 
     // Actually try to take gradient now
-    accumulator->TryTakeGrad(num_required_tensor->scalar<int32>()(), ctx,
+    accumulator->TryTakeGrad(num_required_tensor->scalar<int32_t>()(), ctx,
                              callback);
   }
 };

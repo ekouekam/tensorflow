@@ -15,32 +15,6 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PROFILER_UTILS_DERIVED_TIMELINE_H_
 #define TENSORFLOW_CORE_PROFILER_UTILS_DERIVED_TIMELINE_H_
 
-#include "absl/strings/string_view.h"
-#include "tensorflow/core/profiler/protobuf/xplane.pb.h"
-#include "tensorflow/core/profiler/utils/group_events.h"
-
-namespace tensorflow {
-namespace profiler {
-
-typedef std::function<absl::string_view(absl::string_view hlo_module_name,
-                                        absl::string_view hlo_op)>
-    SymbolResolver;
-
-// Derives "Step Info", "Tensorflow Ops", "XLA Ops" and "XLA Module" lines in
-// an NVIDIA_GPU device trace from data passed as ScopedAnnotations and stored
-// as XStats in XEvents corresponding to GPU Kernels. Consecutive annotations
-// with the same value are merged into a single event except for XLA modules.
-// The device_trace is both input and output.
-void DeriveEventsFromAnnotations(const SymbolResolver& symbol_resolver,
-                                 const EventGroupNameMap& event_group_name_map,
-                                 XPlane* device_trace);
-
-// Loops through XPlanes of input XSpace, if it is "device" XPlane, generating
-// derived timelines for the plane by calling DeriveEventsFromAnnotations.
-void GenerateDerivedTimeLines(const EventGroupNameMap& event_group_name_map,
-                              XSpace* space);
-
-}  // namespace profiler
-}  // namespace tensorflow
+#include "xprof/utils/derived_timeline.h"  // from @org_xprof  // IWYU pragma: export
 
 #endif  // TENSORFLOW_CORE_PROFILER_UTILS_DERIVED_TIMELINE_H_

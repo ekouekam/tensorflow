@@ -13,13 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "tensorflow/core/data/captured_function.h"
+#include "tensorflow/core/data/dataset_utils.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/common_shape_fns.h"
 #include "tensorflow/core/framework/dataset.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/kernels/data/captured_function.h"
-#include "tensorflow/core/kernels/data/dataset_utils.h"
 #include "tensorflow/core/kernels/data/take_dataset_op.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/histogram/histogram.h"
@@ -53,24 +53,32 @@ class WrapperDataset : public DatasetBase {
     return *output_shapes_;
   }
 
-  string DebugString() const override { return "WrapperDataset"; }
+  std::string DebugString() const override { return "WrapperDataset"; }
+
+  absl::Status InputDatasets(
+      std::vector<const DatasetBase*>* inputs) const override {
+    return absl::OkStatus();
+  }
+
+  absl::Status CheckExternalState() const override { return absl::OkStatus(); }
 
  protected:
-  Status AsGraphDefInternal(SerializationContext* ctx,
-                            DatasetGraphDefBuilder* b,
-                            Node** node) const override {
-    return errors::Unimplemented(DebugString(), "::AsGraphDefInternal");
+  absl::Status AsGraphDefInternal(SerializationContext* ctx,
+                                  DatasetGraphDefBuilder* b,
+                                  Node** node) const override {
+    return absl::UnimplementedError(
+        absl::StrCat(DebugString(), "::AsGraphDefInternal"));
   }
 
   std::unique_ptr<IteratorBase> MakeIteratorInternal(
-      const string& prefix) const override {
+      const std::string& prefix) const override {
     // MakeIterator should only be called once per WrapperDataset. However,
     // since this function expects an iterator return value, we raise the
     // error only at iterator initialization time.
     bool error = iterator_created_;
     iterator_created_ = true;
-    return absl::make_unique<WrapperIterator>(
-        WrapperIterator::Params{this, strings::StrCat(prefix, "::Wrapper")},
+    return std::make_unique<WrapperIterator>(
+        WrapperIterator::Params{this, absl::StrCat(prefix, "::Wrapper")},
         error);
   }
 
@@ -80,19 +88,19 @@ class WrapperDataset : public DatasetBase {
     explicit WrapperIterator(const Params& params, bool error)
         : DatasetIterator<WrapperDataset>(params), error_(error) {}
 
-    Status Initialize(IteratorContext* ctx) override {
+    absl::Status Initialize(IteratorContext* ctx) override {
       if (error_) {
-        return errors::InvalidArgument(
+        return absl::InvalidArgumentError(
             "Cannot create more than one WrapperIterator per WrapperDataset. "
             "Make sure the branches to ChooseFastestDataset do not expect the "
             "input to repeat.");
       }
-      return Status::OK();
+      return absl::OkStatus();
     }
 
-    Status GetNextInternal(IteratorContext* ctx,
-                           std::vector<Tensor>* out_tensors,
-                           bool* end_of_sequence) override {
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
       return dataset()->real_iterator_->GetNext(ctx, out_tensors,
                                                 end_of_sequence);
     }
@@ -103,13 +111,14 @@ class WrapperDataset : public DatasetBase {
       return model::MakeKnownRatioNode(std::move(args), /*ratio=*/1.0);
     }
 
-    Status SaveInternal(IteratorStateWriter* writer) override {
-      return Status::OK();
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
+      return absl::OkStatus();
     }
 
-    Status RestoreInternal(IteratorContext* ctx,
-                           IteratorStateReader* reader) override {
-      return Status::OK();
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
+      return absl::OkStatus();
     }
 
    private:
@@ -148,25 +157,26 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
 
     OP_REQUIRES(
         ctx, func_metadatas_.size() == other_arguments_lengths_.size(),
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(
             "branches and other_arguments_lengths must have the same length."));
   }
 
   void MakeDataset(OpKernelContext* ctx, DatasetBase* input,
                    DatasetBase** output) override {
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64>(ctx, "ratio_numerator",
-                                                   &ratio_numerator_));
-    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64>(ctx, "ratio_denominator",
-                                                   &ratio_denominator_));
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64_t>(ctx, "ratio_numerator",
+                                                     &ratio_numerator_));
+    OP_REQUIRES_OK(ctx, ParseScalarArgument<int64_t>(ctx, "ratio_denominator",
+                                                     &ratio_denominator_));
     OP_REQUIRES(ctx, ratio_numerator_ > 0,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "`ratio_numerator` must be greater than zero."));
     OP_REQUIRES(ctx, ratio_denominator_ > 0,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "`ratio_denominator` must be greater than zero."));
-    OP_REQUIRES(ctx, num_elements_per_branch_ % ratio_denominator_ == 0,
-                errors::InvalidArgument("`num_elements_per_branch` must be "
-                                        "divisible by `ratio_denominator`."));
+    OP_REQUIRES(
+        ctx, num_elements_per_branch_ % ratio_denominator_ == 0,
+        absl::InvalidArgumentError("`num_elements_per_branch` must be "
+                                   "divisible by `ratio_denominator`."));
 
     std::vector<std::unique_ptr<CapturedFunction>> captured_funcs(
         func_metadatas_.size());
@@ -198,8 +208,8 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
             std::vector<std::unique_ptr<CapturedFunction>> captured_funcs,
             const DataTypeVector& output_types,
             const std::vector<PartialTensorShape>& output_shapes,
-            int64 num_elements_per_branch, int64 ratio_numerator,
-            int64 ratio_denominator)
+            int64_t num_elements_per_branch, int64_t ratio_numerator,
+            int64_t ratio_denominator)
         : DatasetBase(DatasetContext(ctx)),
           input_(input),
           captured_funcs_(std::move(captured_funcs)),
@@ -214,10 +224,10 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
     ~Dataset() override { input_->Unref(); }
 
     std::unique_ptr<IteratorBase> MakeIteratorInternal(
-        const string& prefix) const override {
-      return absl::make_unique<ChooseFastestIterator>(
+        const std::string& prefix) const override {
+      return std::make_unique<ChooseFastestIterator>(
           ChooseFastestIterator::Params{
-              this, strings::StrCat(prefix, "::ChooseFastestBranch")});
+              this, absl::StrCat(prefix, "::ChooseFastestBranch")});
     }
 
     const DataTypeVector& output_dtypes() const override {
@@ -228,12 +238,12 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
       return output_shapes_;
     }
 
-    string DebugString() const override {
+    std::string DebugString() const override {
       return "ChooseFastestBranchDatasetOp::Dataset";
     }
 
-    int64 Cardinality() const override {
-      int64 n = input_->Cardinality();
+    int64_t CardinalityInternal(CardinalityOptions options) const override {
+      int64_t n = input_->Cardinality(options);
       if (n == kInfiniteCardinality || n == kUnknownCardinality) {
         return n;
       }
@@ -242,7 +252,13 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
       return static_cast<double>(n) * ratio_numerator_ / ratio_denominator_;
     }
 
-    Status CheckExternalState() const override {
+    absl::Status InputDatasets(
+        std::vector<const DatasetBase*>* inputs) const override {
+      inputs->push_back(input_);
+      return absl::OkStatus();
+    }
+
+    absl::Status CheckExternalState() const override {
       for (const auto& captured_func : captured_funcs_) {
         TF_RETURN_IF_ERROR(captured_func->CheckExternalState());
       }
@@ -250,9 +266,9 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
     }
 
    protected:
-    Status AsGraphDefInternal(SerializationContext* ctx,
-                              DatasetGraphDefBuilder* b,
-                              Node** output) const override {
+    absl::Status AsGraphDefInternal(SerializationContext* ctx,
+                                    DatasetGraphDefBuilder* b,
+                                    Node** output) const override {
       Node* input_graph_node = nullptr;
       TF_RETURN_IF_ERROR(b->AddInputDataset(ctx, input_, &input_graph_node));
 
@@ -262,7 +278,7 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
       TF_RETURN_IF_ERROR(
           b->AddScalar(ratio_denominator_, &ratio_denominator_node));
 
-      std::vector<int32> other_arguments_lengths;
+      std::vector<int32_t> other_arguments_lengths;
       other_arguments_lengths.reserve(captured_funcs_.size());
       int num_captured_inputs = 0;
       for (const auto& func : captured_funcs_) {
@@ -328,7 +344,7 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
             instantiated_captured_funcs_(dataset()->captured_funcs_.size()),
             histograms_(dataset()->captured_funcs_.size()) {}
 
-      Status Initialize(IteratorContext* ctx) override {
+      absl::Status Initialize(IteratorContext* ctx) override {
         mutex_lock l(mu_);
         TF_RETURN_IF_ERROR(
             dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_));
@@ -338,25 +354,27 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
               ctx, &instantiated_captured_funcs_[i]));
         }
 
-        return Status::OK();
+        return absl::OkStatus();
       }
 
       // The first num_elements_per_branch * num_branches iterations, we run
       // experiments on the branches, using (branch_index_, experiment_counter_)
       // to keep track of which experiment we're on.
-      Status GetNextInternal(IteratorContext* ctx,
-                             std::vector<Tensor>* out_tensors,
-                             bool* end_of_sequence) override {
+      absl::Status GetNextInternal(IteratorContext* ctx,
+                                   std::vector<Tensor>* out_tensors,
+                                   bool* end_of_sequence) override {
         {  // Locking scope
           mutex_lock l(mu_);
           if (branch_index_ < dataset()->captured_funcs_.size()) {
             // Still running experiments
             if (!current_iterator_) {
               TF_RETURN_IF_ERROR(MakeCurrentIterator(ctx, branch_index_,
-                                                     /*is_experiment=*/true));
+                                                     /*is_experiment=*/true,
+                                                     /*is_get_next=*/true));
             }
 
-            Status s = GetNextFromExperiment(ctx, out_tensors, end_of_sequence);
+            absl::Status s =
+                GetNextFromExperiment(ctx, out_tensors, end_of_sequence);
             experiment_counter_++;
 
             if (experiment_counter_ >= dataset()->num_elements_per_branch_) {
@@ -372,7 +390,8 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
           if (!current_iterator_) {
             SelectFastestInputIndex();
             TF_RETURN_IF_ERROR(MakeCurrentIterator(ctx, fastest_index_,
-                                                   /*is_experiment=*/false));
+                                                   /*is_experiment=*/false,
+                                                   /*is_get_next=*/true));
           }
         }
 
@@ -391,9 +410,10 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
       // TODO(rachelim): Save and restore histogram state as well. Currently,
       // if an iterator is saved and restored, the histograms start recording
       // from scratch.
-      Status SaveInternal(IteratorStateWriter* writer) override {
+      absl::Status SaveInternal(SerializationContext* ctx,
+                                IteratorStateWriter* writer) override {
         mutex_lock l(mu_);
-        TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
+        TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
         TF_RETURN_IF_ERROR(writer->WriteScalar(full_name("experiment_counter"),
                                                experiment_counter_));
         TF_RETURN_IF_ERROR(
@@ -401,16 +421,16 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
         TF_RETURN_IF_ERROR(
             writer->WriteScalar(full_name("fastest_index"), fastest_index_));
         if (current_iterator_) {
-          TF_RETURN_IF_ERROR(SaveInput(writer, current_iterator_));
+          TF_RETURN_IF_ERROR(SaveInput(ctx, writer, current_iterator_));
         } else {
           TF_RETURN_IF_ERROR(
               writer->WriteScalar(full_name("input_impl_empty"), ""));
         }
-        return Status::OK();
+        return absl::OkStatus();
       }
 
-      Status RestoreInternal(IteratorContext* ctx,
-                             IteratorStateReader* reader) override {
+      absl::Status RestoreInternal(IteratorContext* ctx,
+                                   IteratorStateReader* reader) override {
         mutex_lock l(mu_);
         TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
         TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("experiment_counter"),
@@ -424,26 +444,28 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
         if (!reader->Contains(full_name("input_impl_empty"))) {
           if (branch_index_ < dataset()->captured_funcs_.size()) {
             TF_RETURN_IF_ERROR(MakeCurrentIterator(ctx, branch_index_,
-                                                   /*is_experiment=*/true));
+                                                   /*is_experiment=*/true,
+                                                   /*is_get_next=*/false));
           } else {
             TF_RETURN_IF_ERROR(MakeCurrentIterator(ctx, fastest_index_,
-                                                   /*is_experiment=*/false));
+                                                   /*is_experiment=*/false,
+                                                   /*is_get_next=*/false));
           }
           TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, current_iterator_));
         }
-        return Status::OK();
+        return absl::OkStatus();
       }
 
      private:
-      Status GetNextFromExperiment(IteratorContext* ctx,
-                                   std::vector<Tensor>* out_tensors,
-                                   bool* end_of_sequence)
-          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      absl::Status GetNextFromExperiment(IteratorContext* ctx,
+                                         std::vector<Tensor>* out_tensors,
+                                         bool* end_of_sequence)
+          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         DCHECK_GE(branch_index_, 0);
         DCHECK_LT(branch_index_, histograms_.size());
 
-        int64 start = EnvTime::NowNanos();
-        Status s =
+        int64_t start = EnvTime::NowNanos();
+        absl::Status s =
             current_iterator_->GetNext(ctx, out_tensors, end_of_sequence);
 
         if (experiment_counter_ > 0) {
@@ -458,7 +480,7 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
       // Select the fastest input to use based on the histograms of timings
       // of the completed iterations. The input with the best 90th percentile
       // iteration time is selected.
-      void SelectFastestInputIndex() EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      void SelectFastestInputIndex() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         fastest_index_ = 0;
 
         VLOG(2) << "90.0 percentile iteration time:";
@@ -477,23 +499,24 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
                 << " as the fastest index.";
       }
 
-      Status MakeCurrentIterator(IteratorContext* ctx, int64 branch_index,
-                                 bool is_experiment)
-          EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      absl::Status MakeCurrentIterator(IteratorContext* ctx,
+                                       int64_t branch_index, bool is_experiment,
+                                       bool is_get_next)
+          TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
         DCHECK_GE(branch_index, 0);
         DCHECK_LT(branch_index, histograms_.size());
 
         // `StoreDatasetInVariantTensor` transfers ownership of the dataset
         // to the tensor, so the tensor must persist between iterations.
         wrapper_dataset_tensor_ =
-            absl::make_unique<Tensor>(DT_VARIANT, TensorShape({}));
+            std::make_unique<Tensor>(DT_VARIANT, TensorShape({}));
 
         DatasetContext::Params params;
         params.type_string = "ChooseFastestBranch_Wrapper";
-        params.node_name = strings::StrCat(params.type_string, branch_index);
-        DatasetBase* temp_dataset =
-            new WrapperDataset(std::move(params), &dataset()->output_types_,
-                               &dataset()->output_shapes_, input_impl_.get());
+        params.node_name = absl::StrCat(params.type_string, branch_index);
+        DatasetBase* temp_dataset = new WrapperDataset(
+            std::move(params), &input_impl_->output_dtypes(),
+            &input_impl_->output_shapes(), input_impl_.get());
 
         if (is_experiment) {
           // When running experiment iterations, we add a TakeDataset in between
@@ -503,10 +526,10 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
           DatasetContext::Params take_dataset_params;
           take_dataset_params.type_string = "ChooseFastestBranch_Take";
           take_dataset_params.node_name =
-              strings::StrCat(take_dataset_params.type_string, branch_index);
-          int64 count = dataset()->num_elements_per_branch_ *
-                        dataset()->ratio_numerator_ /
-                        dataset()->ratio_denominator_;
+              absl::StrCat(take_dataset_params.type_string, branch_index);
+          int64_t count = dataset()->num_elements_per_branch_ *
+                          dataset()->ratio_numerator_ /
+                          dataset()->ratio_denominator_;
           temp_dataset = new TakeDataset(std::move(take_dataset_params), count,
                                          temp_dataset);
         }
@@ -514,46 +537,54 @@ class ChooseFastestBranchDatasetOp : public UnaryDatasetOpKernel {
         TF_RETURN_IF_ERROR(StoreDatasetInVariantTensor(
             temp_dataset, wrapper_dataset_tensor_.get()));
 
-        TF_RETURN_IF_ERROR(MakeIteratorFromInputElement(
-            ctx, this, {*wrapper_dataset_tensor_}, branch_index,
-            *instantiated_captured_funcs_[branch_index], prefix(),
-            &current_iterator_));
+        if (is_get_next) {
+          TF_RETURN_IF_ERROR(MakeIteratorFromInputElement(
+              ctx, this, {*wrapper_dataset_tensor_}, branch_index,
+              *instantiated_captured_funcs_[branch_index], prefix(),
+              &current_iterator_, model_node()));
+        } else {
+          // NOTE: We intentionally ignore resource modeling outside GetNext().
+          TF_RETURN_IF_ERROR(MakeIteratorFromInputElement(
+              ctx, this, {*wrapper_dataset_tensor_}, branch_index,
+              *instantiated_captured_funcs_[branch_index], prefix(),
+              &current_iterator_, /*node=*/nullptr));
+        }
 
-        return Status::OK();
+        return absl::OkStatus();
       }
 
       mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
+      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
       std::vector<std::unique_ptr<InstantiatedCapturedFunction>>
-          instantiated_captured_funcs_ GUARDED_BY(mu_);
+          instantiated_captured_funcs_ TF_GUARDED_BY(mu_);
 
       // For tracking the time taken for each input's iterations.
-      std::vector<histogram::Histogram> histograms_ GUARDED_BY(mu_);
-      int64 fastest_index_ = -1;
+      std::vector<histogram::Histogram> histograms_ TF_GUARDED_BY(mu_);
+      int64_t fastest_index_ = -1;
       std::unique_ptr<Tensor> wrapper_dataset_tensor_;
       std::unique_ptr<IteratorBase> current_iterator_;
 
       // Keeps track of which (branch, experiment) the next iteration is on.
-      int64 branch_index_ GUARDED_BY(mu_) = 0;
-      int64 experiment_counter_ GUARDED_BY(mu_) = 0;
+      int64_t branch_index_ TF_GUARDED_BY(mu_) = 0;
+      int64_t experiment_counter_ TF_GUARDED_BY(mu_) = 0;
     };  // class Iterator
 
     const DatasetBase* const input_;
     const std::vector<std::unique_ptr<CapturedFunction>> captured_funcs_;
     const DataTypeVector output_types_;
     const std::vector<PartialTensorShape> output_shapes_;
-    const int64 num_elements_per_branch_;
-    const int64 ratio_numerator_;
-    const int64 ratio_denominator_;
+    const int64_t num_elements_per_branch_;
+    const int64_t ratio_numerator_;
+    const int64_t ratio_denominator_;
   };  // class Dataset
 
-  int64 ratio_numerator_;
-  int64 ratio_denominator_;
-  int64 num_elements_per_branch_;
+  int64_t ratio_numerator_;
+  int64_t ratio_denominator_;
+  int64_t num_elements_per_branch_;
   std::vector<std::shared_ptr<FunctionMetadata>> func_metadatas_;
   DataTypeVector output_types_;
   std::vector<PartialTensorShape> output_shapes_;
-  std::vector<int32> other_arguments_lengths_;
+  std::vector<int32_t> other_arguments_lengths_;
 };  // class ChooseFastestBranchDatasetOp
 
 // Register the kernel implementation for ChooseFastestBranchDataset.

@@ -2,44 +2,212 @@
 # TensorFlow is a computational framework, primarily for use in machine
 # learning applications.
 
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+
+# buildifier: disable=out-of-order-load
+# copybara:comment_begin(oss-only)
+load("//tensorflow:strict.default.bzl", "py_strict_library")
+
+# copybara:comment_end
+# buildifier: enable=out-of-order-load
 load("@bazel_skylib//lib:selects.bzl", "selects")
-load("//tensorflow:tensorflow.bzl", "VERSION", "tf_cc_shared_object", "tf_custom_op_library_additional_deps_impl", "tf_native_cc_binary")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
+load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda")
+load(
+    "//tensorflow:tensorflow.bzl",
+    "VERSION",
+    "VERSION_MAJOR",
+    "check_deps",
+    "if_google",
+    "if_oss",
+    "if_xla_available",
+    "pywrap_aware_tf_cc_shared_object",
+    "tf_custom_op_library_additional_deps_impl",
+    "tf_monitoring_python_deps",
+    "tf_native_cc_binary",
+    "tsl_async_value_deps",
+)
+load(
+    "//tensorflow:tensorflow.default.bzl",
+    "ADDITIONAL_API_INDEXABLE_SETTINGS",
+    "tf_cc_shared_library",
+)
+load(
+    "@xla//xla/tsl/mkl:build_defs.bzl",
+    "if_mkl_ml",
+)
 load(
     "//tensorflow/core/platform:build_config.bzl",
     "tf_additional_binary_deps",
 )
 load(
+    "//tensorflow/core/platform:build_config_root.bzl",
+    "if_static",
+    "tf_additional_plugin_deps",
+    "tf_additional_profiler_deps",
+)
+load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
+
+# Do not sort: Copybara rule
+# copybara:uncomment_begin
+# # buildifier: disable=out-of-order-load
+# load("//devtools/build_cleaner/skylark:action_config_test.bzl", "action_config_test")
+# load("//devtools/copybara/rules:copybara.bzl", "copybara_config_test")
+# load("@rules_license//rules:license.bzl", "license")
+# # buildifier: enable=out-of-order-load
+# copybara:uncomment_end
+
+# copybara:comment_begin(oss-only)
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load(
     "//tensorflow/python/tools/api/generator:api_gen.bzl",
-    "gen_api_init_files",  # @unused
     "get_compat_files",
     "get_nested_compat_files",
 )
 load(
     "//tensorflow/python/tools/api/generator:api_init_files.bzl",
-    "TENSORFLOW_API_INIT_FILES",  # @unused
+    "TENSORFLOW_API_INIT_FILES",
 )
 load(
     "//tensorflow/python/tools/api/generator:api_init_files_v1.bzl",
-    "TENSORFLOW_API_INIT_FILES_V1",  # @unused
+    "TENSORFLOW_API_INIT_FILES_V1",
 )
-load(
-    "//third_party/ngraph:build_defs.bzl",
-    "if_ngraph",
-)
-load(
-    "//third_party/mkl:build_defs.bzl",
-    "if_mkl_ml",
-)
-load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
+load("//tensorflow/python/tools/api/generator2:generate_api.bzl", "generate_apis")
+# copybara:comment_end
+
+PACKAGE_STATIC_DEPS = [
+    "//:__subpackages__",
+    "@gif//:__subpackages__",
+    "@highwayhash//:__subpackages__",
+    "@hwloc//:__subpackages__",
+    "@icu//:__subpackages__",
+    "@libjpeg_turbo//:__subpackages__",
+    "@llvm-project//:__subpackages__",
+    "@png//:__subpackages__",
+    "@sobol_data//:__subpackages__",
+    "@stablehlo//:__subpackages__",
+    "@tf_runtime//:__subpackages__",
+    "@bazel_tools//:__subpackages__",
+    "@boringssl//:__subpackages__",
+    "@com_github_cares_cares//:__subpackages__",
+    "@com_github_googlecloudplatform_tensorflow_gcp_tools//:__subpackages__",
+    "@grpc//:__subpackages__",
+    "@com_google_absl//:__subpackages__",
+    "@com_google_googleapis//:__subpackages__",
+    "@com_google_protobuf//:__subpackages__",
+    "@com_googlesource_code_re2//:__subpackages__",
+    "@compute_library//:__subpackages__",
+    "@curl//:__subpackages__",
+    "@eigen_archive//:__subpackages__",
+    "@farmhash_archive//:__subpackages__",
+    "@farmhash_gpu_archive//:__subpackages__",
+    "@fft2d//:__subpackages__",
+    "@gemmlowp//:__subpackages__",
+    "@jsoncpp_git//:__subpackages__",
+    "@llvm_openmp//:__subpackages__",
+    "@llvm_terminfo//:__subpackages__",
+    "@llvm_zlib//:__subpackages__",
+    "@local_config_cuda//:__subpackages__",
+    "@local_config_git//:__subpackages__",
+    "@local_config_nccl//:__subpackages__",
+    "@local_config_rocm//:__subpackages__",
+    "@local_config_tensorrt//:__subpackages__",
+    "@mkl_dnn_acl_compatible//:__subpackages__",
+    "@ml_dtypes_py//ml_dtypes:__subpackages__",
+    "@nccl_archive//:__subpackages__",
+    "@net_zstd//:__subpackages__",
+    "@nvtx_archive//:__subpackages__",
+    "@onednn_async//:__subpackages__",
+    "@org_sqlite//:__subpackages__",
+    "@platforms//:__subpackages__",
+    "@snappy//:__subpackages__",
+    "@upb//:__subpackages__",
+    "@zlib//:__subpackages__",
+    "@dlpack//:__subpackages__",
+    "@arm_neon_2_x86_sse//:__subpackages__",
+    "@cpuinfo//:__subpackages__",
+    "@ruy//:__subpackages__",
+    "@XNNPACK//:__subpackages__",
+    "@pthreadpool//:__subpackages__",
+    "@FXdiv//:__subpackages__",
+    "@FP16//:__subpackages__",
+    "@clog//:__subpackages__",
+    "@flatbuffers//:__subpackages__",
+    "@nccl_archive//:__subpackages__",
+    "@triton//:__subpackages__",
+    "@tsl//:__subpackages__",
+    "@xla//:__subpackages__",
+] + tsl_async_value_deps()
 
 package(
+    # copybara:uncomment default_applicable_licenses = [":license"],
     default_visibility = [":internal"],
-    licenses = ["notice"],  # Apache 2.0
 )
+
+# copybara:uncomment_begin
+# license(
+#     name = "license",
+#     package_name = "tensorflow",
+# )
+#
+# filegroup(
+#     name = "copybara_library",
+#     srcs = glob(
+#         [
+#             "*.bara.sky",
+#             "*.dic",
+#             "*.ftrcp",
+#         ],
+#         exclude = [
+#             "copy.bara.sky",
+#         ],
+#     ),
+#     visibility = ["//visibility:public"],
+# )
+#
+# filegroup(
+#     name = "copybara_config",
+#     srcs = ["copy.bara.sky"],
+#     data = [
+#         ":copybara_library",
+#         "//learning/brain/testing/copybara:all_bara_sky",
+#         "//third_party/tsl:copybara_library",
+#         "//third_party/xla:copybara_library",
+#     ],
+#     visibility = ["//visibility:public"],
+# )
+#
+# copybara_config_test(
+#     name = "copybara_config_test",
+#     config = "copy.bara.sky",
+#     tags = [
+#         "noasan",
+#         "nodfsan",
+#         "nogotsan",
+#         "nogpu",
+#         "nomsan",
+#         "nosan",
+#         "notsan",
+#         "noubsan",
+#     ],
+#     deps = [
+#         ":copybara_config",
+#         "//third_party/xla:leakr_badwords.dic",
+#     ],
+# )
+#
+# action_config_test(
+#     name = "build_cleaner_spec_test",
+#     src = "build_cleaner_spec.textproto",
+# )
+#
+# exports_files(srcs = ["METADATA"])
+# copybara:uncomment_end
+
+licenses(["notice"])
 
 exports_files([
     "LICENSE",
-    "ACKNOWLEDGMENTS",
     # The leakr files are used by //third_party/cloud_tpu and
     # //third_party/tensorboard/google:copybara_config_test.
     "leakr_badwords.dic",
@@ -47,7 +215,7 @@ exports_files([
     "leakr_file_type_recipe.ftrcp",
 ])
 
-# @unused
+# copybara:comment_begin(oss-only)
 TENSORFLOW_API_INIT_FILES_V2 = (
     TENSORFLOW_API_INIT_FILES +
     get_compat_files(TENSORFLOW_API_INIT_FILES, 2) +
@@ -57,7 +225,6 @@ TENSORFLOW_API_INIT_FILES_V2 = (
     ])
 )
 
-# @unused
 TENSORFLOW_API_INIT_FILES_V1 = (
     TENSORFLOW_API_INIT_FILES_V1 +
     get_compat_files(TENSORFLOW_API_INIT_FILES, 2) +
@@ -66,103 +233,198 @@ TENSORFLOW_API_INIT_FILES_V1 = (
         2,
     ])
 )
+# copybara:comment_end
 
 # Config setting used when building for products
 # which requires restricted licenses to be avoided.
 config_setting(
     name = "no_lgpl_deps",
-    values = {"define": "__TENSORFLOW_NO_LGPL_DEPS__=1"},
+    define_values = {"__TENSORFLOW_NO_LGPL_DEPS__": "1"},
+    visibility = ["//visibility:public"],
+)
+
+# Config setting that disables the default logger, only logging
+# to registered TFLogSinks
+config_setting(
+    name = "no_default_logger",
+    define_values = {"no_default_logger": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "force_rtti",
+    define_values = {
+        "tf_force_rtti": "true",
+    },
     visibility = ["//visibility:public"],
 )
 
 # Config setting for determining if we are building for Android.
 config_setting(
     name = "android",
-    values = {"crosstool_top": "//external:android/crosstool"},
+    constraint_values = if_google(
+        ["@platforms//os:android"],
+        [],
+    ),
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_x86",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "x86",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:x86_32",
+            "@platforms//os:android",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//external:android/crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_x86_64",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "x86_64",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:android",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//external:android/crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_armeabi",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "armeabi",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:armv6-m",
+            "@platforms//os:android",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//external:android/crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
+# copybara:uncomment_begin(google-only)
+# config_setting(
+#     name = "chromiumos_x86_64",
+#     constraint_values = [
+#         "@platforms//cpu:x86_64",
+#         "@platforms//os:chromiumos",
+#     ],
+#     visibility = ["//visibility:public"],
+# )
+#
+# config_setting(
+#     name = "chromiumos_arm64",
+#     constraint_values = [
+#         "@platforms//cpu:aarch64",
+#         "@platforms//os:chromiumos",
+#     ],
+#     visibility = ["//visibility:public"],
+# )
+#
+# config_setting(
+#     name = "chromiumos_armv7",
+#     constraint_values = [
+#         "@platforms//cpu:armv7",
+#         "@platforms//os:chromiumos",
+#     ],
+#     visibility = ["//visibility:public"],
+# )
+# copybara:uncomment_end
+
 config_setting(
     name = "emscripten",
-    values = {"crosstool_top": "//external:android/emscripten"},
+    constraint_values = if_google(
+        ["@platforms//os:emscripten"],
+        [],
+    ),
+    values = if_oss(
+        {"crosstool_top": "//external:android/emscripten"},
+        {},
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "raspberry_pi_armeabi",
-    values = {
-        "crosstool_top": "@local_config_arm_compiler//:toolchain",
-        "cpu": "armeabi",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:armv6-m",
+            "@platforms//os:linux",
+        ],
+    values = if_oss(
+        {"crosstool_top": "@local_config_arm_compiler//:toolchain"},
+        {},
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_arm",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "armeabi-v7a",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:armv7",
+            "@platforms//os:android",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//external:android/crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_arm64",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "arm64-v8a",
-    },
-    visibility = ["//visibility:public"],
-)
-
-config_setting(
-    name = "android_mips",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "mips",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:aarch64",
+            "@platforms//os:android",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//external:android/crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_mips64",
-    values = {
-        "crosstool_top": "//external:android/crosstool",
-        "cpu": "mips64",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:mips64",
+            "@platforms//os:android",
+        ],
+    values = if_oss(
+        {"crosstool_top": "//external:android/crosstool"},
+        {},
+    ),
     visibility = ["//visibility:public"],
 )
 
+# TODO(jakeharmon8): Remove in favor of TSL version
 config_setting(
     name = "windows",
-    values = {"cpu": "x64_windows"},
+    constraint_values =
+        [
+            "@platforms//os:windows",
+        ],
     visibility = ["//visibility:public"],
 )
 
@@ -173,62 +435,200 @@ config_setting(
 )
 
 config_setting(
-    name = "macos",
+    name = "macos_x86_64",
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:macos",
+        ],
     values = {
         "apple_platform_type": "macos",
-        "cpu": "darwin",
     },
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "macos_arm64",
+    constraint_values =
+        [
+            "@platforms//cpu:aarch64",
+            "@platforms//os:macos",
+        ],
+    values = {
+        "apple_platform_type": "macos",
+    },
+    visibility = ["//visibility:public"],
+)
+
+# TODO(jakeharmon8): Remove in favor of TSL version
+selects.config_setting_group(
+    name = "macos",
+    match_any = [
+        ":macos_x86_64",
+        ":macos_arm64",
+    ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "ios",
-    values = {"apple_platform_type": "ios"},
+    constraint_values = if_google(
+        ["@platforms//os:ios"],
+        [],
+    ),
+    values = if_oss(
+        {"apple_platform_type": "ios"},
+        {},
+    ),
+    visibility = ["//visibility:public"],
+)
+
+# TODO(jakeharmon8): Remove in favor of TSL version
+config_setting(
+    name = "fuchsia",
+    constraint_values =
+        ["@platforms//os:fuchsia"],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
-    name = "fuchsia",
-    values = {"cpu": "fuchsia"},
+    name = "fuchsia_x86_64",
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:fuchsia",
+        ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "ios_x86_64",
-    values = {
-        "crosstool_top": "//tools/osx/crosstool:crosstool",
-        "cpu": "ios_x86_64",
-    },
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:ios",
+        ],
+    values = dict(
+        if_oss(
+            {"crosstool_top": "//tools/osx/crosstool:crosstool"},
+        ),
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "chromiumos",
-    values = {"crosstool_top": "//external:android/chromiumos"},
+    constraint_values = if_google(
+        ["@platforms//os:chromiumos"],
+        [],
+    ),
+    values = if_oss(
+        {"crosstool_top": "//external:android/chromiumos"},
+        {},
+    ),
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "linux_aarch64",
-    values = {"cpu": "aarch64"},
+    constraint_values =
+        [
+            "@platforms//cpu:aarch64",
+            "@platforms//os:linux",
+        ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_arm64_cross_compile",
+    define_values = {"linux_arm64_cross_compile": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_armhf",
+    constraint_values =
+        [
+            "@platforms//cpu:armv7e-mf",
+            "@platforms//os:linux",
+        ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "linux_x86_64",
-    values = {"cpu": "k8"},
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:linux",
+        ],
+    visibility = ["//visibility:public"],
+)
+
+# This condition takes precedence over :linux_x86_64
+config_setting(
+    name = "linux_x86_64_no_sse",
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:linux",
+        ],
+    values = {
+        "copt": "-mno-sse4.2",
+    },
+    visibility = ["//visibility:public"],
+)
+
+# This condition takes precedence over :linux_x86_64
+# TODO(b/290533709): Remove this with PJRT build rule cleanup.
+config_setting(
+    name = "linux_x86_64_with_weightwatcher",
+    constraint_values =
+        [
+            "@platforms//cpu:x86_64",
+            "@platforms//os:linux",
+        ],
+    define_values = {"tensorflow_weightwatcher": "true"},
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "linux_ppc64le",
-    values = {"cpu": "ppc"},
+    constraint_values =
+        [
+            "@platforms//cpu:ppc64le",
+            "@platforms//os:linux",
+        ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "linux_s390x",
-    values = {"cpu": "s390x"},
+    constraint_values =
+        [
+            "@platforms//cpu:s390x",
+            "@platforms//os:linux",
+        ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_mips64",
+    constraint_values =
+        [
+            "@platforms//cpu:mips64",
+            "@platforms//os:linux",
+        ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_riscv64",
+    constraint_values =
+        [
+            "@platforms//cpu:riscv64",
+            "@platforms//os:linux",
+        ],
     visibility = ["//visibility:public"],
 )
 
@@ -248,56 +648,40 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
-    name = "arm",
-    values = {"cpu": "arm"},
-    visibility = ["//visibility:public"],
+selects.config_setting_group(
+    name = "arm_any",
+    match_any = [
+        "@platforms//cpu:aarch32",
+        "@platforms//cpu:aarch64",
+        "@platforms//cpu:armv6-m",
+        "@platforms//cpu:armv7",
+        "@platforms//cpu:armv7-m",
+        "@platforms//cpu:armv7e-m",
+        "@platforms//cpu:armv7e-mf",
+    ],
 )
 
 config_setting(
     name = "freebsd",
-    values = {"cpu": "freebsd"},
-    visibility = ["//visibility:public"],
-)
-
-config_setting(
-    name = "with_default_optimizations",
-    define_values = {"with_default_optimizations": "true"},
+    constraint_values = [
+        "@platforms//os:freebsd",
+        "@platforms//cpu:x86_64",
+    ],
     visibility = ["//visibility:public"],
 )
 
 # Features that are default ON are handled differently below.
 #
 config_setting(
-    name = "no_aws_support",
-    define_values = {"no_aws_support": "true"},
-    visibility = ["//visibility:public"],
-)
-
-config_setting(
     name = "no_gcp_support",
     define_values = {"no_gcp_support": "true"},
     visibility = ["//visibility:public"],
 )
 
+# Experimental features
 config_setting(
-    name = "no_hdfs_support",
-    define_values = {"no_hdfs_support": "true"},
-    visibility = ["//visibility:public"],
-)
-
-config_setting(
-    name = "no_nccl_support",
-    define_values = {"no_nccl_support": "true"},
-    visibility = ["//visibility:public"],
-)
-
-# Crosses between platforms and file system libraries not supported on those
-# platforms due to limitations in nested select() statements.
-config_setting(
-    name = "with_cuda_support_windows_override",
-    define_values = {"using_cuda_nvcc": "true"},
-    values = {"cpu": "x64_windows"},
+    name = "stackdriver_support",
+    define_values = {"stackdriver_support": "true"},
     visibility = ["//visibility:public"],
 )
 
@@ -316,24 +700,16 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
-    name = "with_numa_support",
-    define_values = {"with_numa_support": "true"},
-    visibility = ["//visibility:public"],
-)
-
 # Crosses between framework_shared_object and a bunch of other configurations
 # due to limitations in nested select() statements.
 config_setting(
     name = "framework_shared_object",
-    define_values = {
-        "framework_shared_object": "true",
-    },
+    define_values = {"framework_shared_object": "true"},
     visibility = ["//visibility:public"],
 )
 
 config_setting(
-    name = "macos_with_framework_shared_object",
+    name = "macos_x86_64_with_framework_shared_object",
     define_values = {
         "framework_shared_object": "true",
     },
@@ -345,35 +721,105 @@ config_setting(
 )
 
 config_setting(
-    name = "using_cuda_clang",
+    name = "macos_arm64_with_framework_shared_object",
     define_values = {
-        "using_cuda_clang": "true",
+        "framework_shared_object": "true",
     },
-)
-
-# Flag to indicate open source build, .bazelrc always has it set to be true
-config_setting(
-    name = "oss",
-    define_values = {
-        "open_source_build": "true",
+    values = {
+        "apple_platform_type": "macos",
+        "cpu": "darwin_arm64",
     },
     visibility = ["//visibility:public"],
 )
 
-config_setting(
-    name = "using_cuda_clang_with_dynamic_build",
-    define_values = {
-        "using_cuda_clang": "true",
-        "framework_shared_object": "true",
-    },
+selects.config_setting_group(
+    name = "macos_with_framework_shared_object",
+    match_any = [
+        ":macos_x86_64_with_framework_shared_object",
+        ":macos_arm64_with_framework_shared_object",
+    ],
 )
 
+# Config setting that is satisfied when TensorFlow is being built with CUDA
+# support through e.g. `--config=cuda` (or `--config=cuda_clang` in OSS).
+alias(
+    name = "is_cuda_enabled",
+    actual = if_oss(
+        "@local_config_cuda//:is_cuda_enabled",
+        "@local_config_cuda//cuda:using_config_cuda",
+    ),
+)
+
+# Config setting that is satisfied when CUDA device code should be compiled
+# with clang. It does not imply that CUDA support has been enabled.
+alias(
+    name = "is_cuda_compiler_clang",
+    actual = if_oss(
+        "@local_config_cuda//:is_cuda_compiler_clang",
+        "@local_config_cuda//cuda:TRUE",
+    ),
+)
+
+selects.config_setting_group(
+    name = "is_cuda_clang",
+    match_all = [
+        ":is_cuda_enabled",
+        ":is_cuda_compiler_clang",
+    ],
+)
+
+# Config setting that is satisfied when CUDA device code should be compiled
+# with nvcc. It does not imply that CUDA support has been enabled.
+alias(
+    name = "is_cuda_compiler_nvcc",
+    actual = if_oss(
+        "@local_config_cuda//:is_cuda_compiler_nvcc",
+        "@local_config_cuda//cuda:FALSE",
+    ),
+)
+
+selects.config_setting_group(
+    name = "is_cuda_nvcc",
+    match_all = [
+        ":is_cuda_enabled",
+        ":is_cuda_compiler_nvcc",
+    ],
+)
+
+# Config setting that is satisfied when building with --config=cuda in OSS.
+selects.config_setting_group(
+    name = "is_cuda_enabled_and_oss",
+    match_all = [
+        ":is_cuda_enabled",
+        ":oss",
+    ],
+)
+
+# Config setting that is satisfied when building with --config=cuda for Windows
+selects.config_setting_group(
+    name = "is_cuda_enabled_and_windows",
+    match_all = [
+        ":is_cuda_enabled",
+        ":windows",
+    ],
+)
+
+# Config setting to use in select()s to distinguish open source build from
+# google internal build on configurable attributes.
+#
+# For non-configurable distinction between OSS and Google builds, see
+# `if_oss()` and `if_google()` macros in tensorflow.bzl.
 config_setting(
-    name = "build_oss_using_cuda_clang",
-    define_values = {
-        "using_cuda_clang": "true",
-        "open_source_build": "true",
-    },
+    name = "oss",
+    flag_values = {":oss_setting": "True"},
+    visibility = ["//visibility:public"],
+)
+
+# Non-configurable setting to indicate open source build.
+bool_setting(
+    name = "oss_setting",
+    build_setting_default = if_oss(True, False),
+    visibility = ["//visibility:private"],
 )
 
 # Setting to use when loading kernels dynamically
@@ -387,46 +833,13 @@ config_setting(
 )
 
 config_setting(
-    name = "using_cuda_nvcc",
-    define_values = {
-        "using_cuda_nvcc": "true",
-    },
-)
-
-config_setting(
-    name = "using_cuda_nvcc_with_dynamic_build",
-    define_values = {
-        "using_cuda_nvcc": "true",
-        "framework_shared_object": "true",
-    },
-)
-
-config_setting(
-    name = "build_oss_using_cuda_nvcc",
-    define_values = {
-        "using_cuda_nvcc": "true",
-        "open_source_build": "true",
-    },
-)
-
-config_setting(
     name = "using_rocm_hipcc",
-    define_values = {
-        "using_rocm_hipcc": "true",
-    },
+    define_values = {"using_rocm_hipcc": "true"},
 )
 
 config_setting(
     name = "override_eigen_strong_inline",
-    values = {"define": "override_eigen_strong_inline=true"},
-    visibility = ["//visibility:public"],
-)
-
-# This flag is set from the configure step when the user selects with nGraph option.
-# By default it should be false
-config_setting(
-    name = "with_ngraph_support",
-    values = {"define": "with_ngraph_support=true"},
+    define_values = {"override_eigen_strong_inline": "true"},
     visibility = ["//visibility:public"],
 )
 
@@ -438,19 +851,67 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
-# This flag is defined for select statements that match both
-# on 'windows' and 'api_version_2'. In this case, bazel requires
-# having a flag which is a superset of these two.
+# This flag specifies the file prefixes to strip from the file imports
+# when generating python apis.
 config_setting(
-    name = "windows_and_api_version_2",
-    define_values = {"tf_api_version": "2"},
-    values = {"cpu": "x64_windows"},
+    name = "litert_prefixes",
+    define_values = {"litert_prefixes": "external/org_tensorflow/"},
+    visibility = ["//visibility:public"],
+)
+
+# This flag disables generating tensorflow.lite.python under LiteRT repo.
+# Avoid using flag for creating tflite wheels as tensorflow/lite is not yet fully split from tf.
+config_setting(
+    name = "disable_tf_lite_py",
+    define_values = {"disable_tf_lite_py": "true"},
+    visibility = ["//visibility:public"],
 )
 
 # This flag enables experimental MLIR support.
 config_setting(
     name = "with_mlir_support",
-    values = {"define": "with_mlir_support=true"},
+    define_values = {"with_mlir_support": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# This flag forcibly enables experimental MLIR bridge support.
+config_setting(
+    name = "enable_mlir_bridge",
+    define_values = {"enable_mlir_bridge": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# This flag forcibly disables experimental MLIR bridge support.
+config_setting(
+    name = "disable_mlir_bridge",
+    define_values = {"enable_mlir_bridge": "false"},
+    visibility = ["//visibility:public"],
+)
+
+# This flag enables experimental TPU support
+bool_flag(
+    name = "enable_tpu_support",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "with_tpu_support_define",
+    define_values = {"with_tpu_support": "true"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "with_tpu_support_flag",
+    flag_values = {":enable_tpu_support": "True"},
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "with_tpu_support",
+    match_any = [
+        ":with_tpu_support_define",
+        ":with_tpu_support_flag",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -461,26 +922,30 @@ selects.config_setting_group(
     match_any = [
         ":android",
         ":chromiumos",
+        # TODO(jakeharmon8): Move all platform configs to TSL with fuchsia (non-blocking)
+        ":fuchsia",
         ":emscripten",
         ":ios",
     ],
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "lite_protos_legacy",
-    values = {"define": "TENSORFLOW_PROTOS=lite"},
-    visibility = ["//visibility:private"],
+    define_values = {"TENSORFLOW_PROTOS": "lite"},
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "full_protos",
-    values = {"define": "TENSORFLOW_PROTOS=full"},
+    define_values = {"TENSORFLOW_PROTOS": "full"},
     visibility = ["//visibility:public"],
 )
 
 selects.config_setting_group(
     name = "lite_protos",
     match_any = [":lite_protos_legacy"],
+    visibility = if_google(["//visibility:public"]),
 )
 
 selects.config_setting_group(
@@ -489,6 +954,7 @@ selects.config_setting_group(
         ":lite_protos",
         ":mobile",
     ],
+    visibility = ["//visibility:public"],
 )
 
 selects.config_setting_group(
@@ -497,31 +963,135 @@ selects.config_setting_group(
         ":full_protos",
         ":mobile",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# copybara:uncomment_begin(google-only)
+# config_setting(
+#     name = "portable_proto_force_third_party",
+#     define_values = {"PORTABLE_PROTO_TRANSITION_MODE": "third_party"},
+#     visibility = ["//visibility:public"],
+# )
+# copybara:uncomment_end
+
+# 'enable_registration_v2' opts-in to a different implementation of op and
+# kernel registration - REGISTER_OP, REGISTER_KERNEL_BUILDER, etc.
+#
+# This setting is currently experimental. The 'v2' implementation does _not_
+# correspond to a particular, finalized design; rather, it relates to
+# developing one.
+#
+# The current aim of the 'v2' implementation is to allow 'unused' ops and
+# kernels to be discarded by the linker (to the benefit of binary size).
+bool_flag(
+    name = "enable_registration_v2",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "registration_v1",
+    flag_values = {":enable_registration_v2": "False"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "registration_v2",
+    flag_values = {":enable_registration_v2": "True"},
+    visibility = ["//visibility:public"],
+)
+
+bool_flag(
+    name = "enable_api_indexable",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "api_indexable_flag",
+    flag_values = {":enable_api_indexable": "True"},
+)
+
+selects.config_setting_group(
+    name = "api_indexable",
+    match_any = [":api_indexable_flag"] + ADDITIONAL_API_INDEXABLE_SETTINGS,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "tflite_converter",
+    define_values = {"tflite_converter": "true"},
+    visibility = ["//visibility:public"],
 )
 
 # DO NOT ADD ANY NEW EXCEPTIONS TO THIS LIST!
 # Instead, please use public APIs or public build rules TF provides.
 # If you need functionality that is not exposed, we will work with you to expand our public APIs.
+# TODO(b/173549186): Move Google-internal TF code out of learning/brain
 package_group(
     name = "internal",
     packages = [
-        "//learning/brain/swift/x10/...",
-        "//perftools/accelerators/xprof/api/...",
+        "//devtools/python/indexer/...",
+        "//learning/brain/keras/...",
+        "//learning/brain/mlir/...",
+        "//learning/brain/tfrt/...",
+        "//learning/lib/ami/simple_ml/...",
+        "//learning/pathways/...",
+        "//learning/serving/contrib/tfrt/mlir/canonical_ops/...",
+        "//learning/serving/experimental/remote_predict/...",
         "//tensorflow/...",
-        "//tensorflow_estimator/python/estimator/...",
-        "//tensorflow_models/official/...",
-        "//third_party/py/autograph/...",
-        "//third_party/swift/tensorflow/x10/...",
+        "//tensorflow_decision_forests/...",
+        "//tensorflow_federated/...",
+        "//tensorflow_models/google/recml/...",
+        "//third_party/cloud_tpu/convergence_tools/sdc_monitoring/...",
+        "//third_party/cloud_tpu/inference_converter/...",
+        "//third_party/pathways/...",
+        "//third_party/py/cloud_ml_autoflow/...",
+        "//third_party/py/envlogger/...",
+        "//third_party/py/gldm/...",
+        "//third_party/py/guesslang/...",
+        "//third_party/py/keras/...",
+        "//third_party/py/tf_keras/...",
+        "//third_party/yggdrasil_decision_forests/...",
+    ] + if_oss(["public"]),
+)
+
+package_group(
+    name = "ndarray_tensor_allow_list",
+    packages = [
+        "//learning/gemini/gemax/...",
+        "//third_party/py/courier/...",
+        "//third_party/py/tensorfn/...",
     ],
 )
+
+# Packages that use private types symbols, until they are exported.
+# TODO(b/154650521) Remove.
+# If this is modified, then copy.bara.sky must also be modified.
+package_group(name = "types_allowlist")
+
+# Packages that use StructuredTensors.
+# TODO(b/159007891) Remove this package once StructuredTensor is exported.
+# LINT.IfChange
+package_group(name = "structured_tensor_allowlist")
+# LINT.ThenChange(copy.bara.sky)
 
 filegroup(
     name = "intel_binary_blob",
     data = if_mkl_ml(
         [
-            "//third_party/mkl:intel_binary_blob",
+            "@xla//xla/tsl/mkl:intel_binary_blob",
         ],
     ),
+)
+
+bzl_library(
+    name = "tf_version_bzl",
+    srcs = [
+        "tf_version.bzl",
+        # copybara:uncomment "tf_version.google.bzl",
+    ],
+    # copybara:uncomment parse_tests = False,
+    visibility = ["//visibility:public"],
 )
 
 bzl_library(
@@ -529,23 +1099,33 @@ bzl_library(
     srcs = ["tensorflow.bzl"],
     visibility = ["//visibility:public"],
     deps = [
+        ":tf_version_bzl",
+        # copybara:uncomment "//devtools/build_cleaner/skylark:build_defs_lib",
+        # copybara:uncomment "@rules_cc//cc:core_rules",
+        "@rules_cc//cc/common",
+        "@rules_java//java:rules",
+        "@xla//xla/tsl:tsl_bzl",
+        "@xla//xla/tsl:tsl_default_bzl",
+        "@xla//xla/tsl/mkl:build_defs_bzl",
         "//tensorflow/core/platform:build_config_root_bzl",
         "//tensorflow/core/platform:rules_cc_bzl",
-        "//tensorflow/core/platform/default:cuda_build_defs_bzl",
-        "//third_party/mkl:build_defs_bzl",
-        "//third_party/mkl_dnn:build_defs_bzl",
-        "//third_party/ngraph:build_defs_bzl",
+        "@rules_ml_toolchain//py/rules_pywrap:pywrap_bzl",
+        "@xla//third_party/compute_library:build_defs_bzl",
+        "@xla//third_party/llvm_openmp:openmp_bzl",
+        "@bazel_skylib//lib:new_sets",
+        "@bazel_skylib//rules:common_settings",
         "@local_config_cuda//cuda:build_defs_bzl",
         "@local_config_rocm//rocm:build_defs_bzl",
         "@local_config_tensorrt//:build_defs_bzl",
     ],
 )
 
+# TODO(jakeharmon8): Remove these in favor of tsl:grpc
+# copybara:comment_begin(oss-only)
 cc_library(
     name = "grpc",
     visibility = ["//visibility:public"],
     deps = select({
-        ":linux_s390x": ["@grpc//:grpc_unsecure"],
         "//conditions:default": ["@grpc"],
     }),
 )
@@ -554,10 +1134,10 @@ cc_library(
     name = "grpc++",
     visibility = ["//visibility:public"],
     deps = select({
-        ":linux_s390x": ["@grpc//:grpc++_unsecure"],
         "//conditions:default": ["@grpc//:grpc++"],
     }),
 )
+# copybara:comment_end
 
 # A shared object which includes registration mechanisms for ops and
 # kernels. Does not include the implementations of any ops or kernels. Instead,
@@ -583,43 +1163,18 @@ cc_library(
 # global symbol table in order to support op registration. This means that
 # projects building with Bazel and importing TensorFlow as a dependency will not
 # depend on libtensorflow_framework.so unless they opt in.
-#
-# DEBUGGING DUPLICATE INITIALIZATION
-# ----------------------------------
-#
-# Having a dynamic library introduces a diamond dependency problem:
-# if a target X is depended on by both libtensorflow_framework.so and the
-# users of libtensorflow_framework.so, the definitions will get duplicated.
-# This causes global initializers which need to be run exactly once (e.g.
-# protobuf registration) to crash, as the initialization is run once from the
-# statically linked in global, and one by the global which comes in from
-# libtensorflow_framework.so.
-# Even worse, global objects which need to be singletons for semantical
-# correctness (e.g. registers) might get dupliacted.
-#
-# In order to avoid these HARD TO DEBUG CRASHES, it is sufficient to follow
-# these rules:
-#  - All globals with non-trivial static constructors or for which a
-#    single identity is required (e.g. registers) need to live in `*_impl`
-#    targets.
-#
-#  - An `*_impl` target has to be (transitively) included into
-#    `libtensorflow_framework.so`.
-#
-#  - A target T1 can depend on `*_impl` target T2 only if:
-#
-#    -> It's a tf_cc_shared_object, and there is no other tf_cc_shared_object
-#       transitively depending on T2.
-#    -> It's an `*_impl` target by itself
-#    -> The dependency is guarded by `if_static`. This is discouraged,
-#       as it diverges dependency topology between static and dynamic TF.
-#
-# TODO(cheshire): write tests to check for rule violations
-tf_cc_shared_object(
+tf_cc_shared_library(
     name = "tensorflow_framework",
+    additional_linker_inputs = [
+        "//tensorflow:tf_framework_version_script.lds",
+        "//tensorflow:tf_private_symbols.lds",
+    ],
     framework_so = [],
     linkopts = select({
-        "//tensorflow:macos": [],
+        "//tensorflow:macos": [
+            "-Wl,-rename_section,__TEXT,text_env,__TEXT,__text",
+            "-Wl,-unexported_symbols_list,$(location //tensorflow:tf_private_symbols.lds)",
+        ],
         "//tensorflow:windows": [],
         "//tensorflow:freebsd": [
             "-Wl,--version-script,$(location //tensorflow:tf_framework_version_script.lds)",
@@ -627,23 +1182,42 @@ tf_cc_shared_object(
         ],
         "//conditions:default": [
             "-Wl,--version-script,$(location //tensorflow:tf_framework_version_script.lds)",
+            # copybara:uncomment_begin(google-only)
+            # "-Wl,--undefined-version",
+            # copybara:uncomment_end(google-only)
         ],
     }),
     linkstatic = 1,
     per_os_targets = True,
-    soversion = VERSION,
-    visibility = ["//visibility:public"],
-    deps = [
+    roots = [
+        "//tensorflow/c/experimental/filesystem:filesystem_interface",
+        "//tensorflow/c/experimental/stream_executor:stream_executor",
+        "//tensorflow/c:env",
+        "//tensorflow/c:kernels",
+        "//tensorflow/c:kernels_experimental",
+        "//tensorflow/c:ops",
+        "//tensorflow/cc/saved_model:fingerprinting_impl",
         "//tensorflow/cc/saved_model:loader_lite_impl",
-        "//tensorflow/core:core_cpu_impl",
+        "//tensorflow/cc/saved_model:metrics_impl",
+        "//tensorflow/compiler/tf2tensorrt:op_converter_registry_impl",
+        "//tensorflow/core/common_runtime:core_cpu_impl",
+        "//tensorflow/core/common_runtime/gpu:gpu_runtime_impl",
+        "//tensorflow/core/common_runtime/pluggable_device:pluggable_device_runtime_impl",
         "//tensorflow/core:framework_internal_impl",
-        "//tensorflow/core:gpu_runtime_impl",
+        "//tensorflow/core/framework:tensor",
         "//tensorflow/core/grappler/optimizers:custom_graph_optimizer_registry_impl",
         "//tensorflow/core:lib_internal_impl",
         "//tensorflow/core/profiler:profiler_impl",
-        "//tensorflow/stream_executor:stream_executor_impl",
-        "//tensorflow:tf_framework_version_script.lds",
+        "//tensorflow/core/util:determinism",  # Must be linked and exported to libtensorflow_framework.so.
+        "//tensorflow/lite/kernels/shim:tf_kernel_shim",
+        "@xla//xla/stream_executor:stream_executor_impl",
+        "@xla//xla/tsl/framework:bfc_allocator",
+        "@xla//xla/tsl/framework:metrics",
+        "//tensorflow/core/data:captured_function",
     ] + tf_additional_binary_deps(),
+    soversion = VERSION,
+    static_deps = PACKAGE_STATIC_DEPS,
+    visibility = ["//visibility:public"],
 )
 
 # This is intended to be the same as tf_binary_additional_srcs:
@@ -654,8 +1228,9 @@ cc_import(
     name = "libtensorflow_framework_import_lib",
     shared_library = select({
         "//tensorflow:macos": ":libtensorflow_framework.dylib",
-        "//conditions:default": ":libtensorflow_framework.so",
+        "//conditions:default": ":libtensorflow_framework.so.%s" % VERSION_MAJOR,
     }),
+    visibility = ["//visibility:public"],
 )
 
 # -------------------------------------------
@@ -672,7 +1247,7 @@ cc_import(
 # an "-exported_symbols_list" command.  -z defs disallows undefined
 # symbols in object files.
 
-tf_cc_shared_object(
+pywrap_aware_tf_cc_shared_object(
     name = "tensorflow",
     linkopts = select({
         "//tensorflow:macos": [
@@ -680,6 +1255,20 @@ tf_cc_shared_object(
         ],
         "//tensorflow:windows": [
         ],
+        # copybara:uncomment_begin(google-only)
+        # "@bazel_tools//tools/cpp:asan_build": [
+        # "-Wl,--version-script,$(location //tensorflow/c:version_script.lds)",
+        # ],
+        # "//tools/cpp:hwasan_build": [
+        # "-Wl,--version-script,$(location //tensorflow/c:version_script.lds)",
+        # ],
+        # "//tools/cpp:msan_build": [
+        # "-Wl,--version-script,$(location //tensorflow/c:version_script.lds)",
+        # ],
+        # "//tools/cpp:tsan_build": [
+        # "-Wl,--version-script,$(location //tensorflow/c:version_script.lds)",
+        # ],
+        # copybara:uncomment_end
         "//conditions:default": [
             "-z defs",
             "-Wl,--version-script,$(location //tensorflow/c:version_script.lds)",
@@ -688,55 +1277,224 @@ tf_cc_shared_object(
     per_os_targets = True,
     soversion = VERSION,
     visibility = ["//visibility:public"],
-    # add win_def_file for tensorflow
+    # copybara:comment_begin(OSS Windows only: DEF file for exported symbols)
     win_def_file = select({
-        # We need this DEF file to properly export symbols on Windows
         "//tensorflow:windows": ":tensorflow_filtered_def_file",
         "//conditions:default": None,
     }),
+    # copybara:comment_end
     deps = [
         "//tensorflow/c:c_api",
         "//tensorflow/c:c_api_experimental",
         "//tensorflow/c:exported_symbols.lds",
         "//tensorflow/c:version_script.lds",
         "//tensorflow/c/eager:c_api",
+        "//tensorflow/c/eager:c_api_experimental",
+        "//tensorflow/core:distributed_tensorflow_dependencies",
         "//tensorflow/core:tensorflow",
-        "//tensorflow/core/distributed_runtime/rpc:grpc_session",
-    ],
+    ] + select({
+        "//tensorflow:windows": ["//tensorflow/c:kernels_experimental"],
+        "//conditions:default": [],
+    }),
 )
 
-tf_cc_shared_object(
+tf_cc_shared_library(
     name = "tensorflow_cc",
+    additional_linker_inputs = [
+        "//tensorflow:tf_exported_symbols.lds",
+        "//tensorflow:tf_private_symbols.lds",
+        "//tensorflow:tf_version_script.lds",
+    ],
+    dynamic_deps = select({
+        "//tensorflow:macos": ["//tensorflow:libtensorflow_framework.%s.dylib" % VERSION],
+        "//conditions:default": ["//tensorflow:libtensorflow_framework.so.%s" % VERSION],
+    }),
+    exports_filter = [
+        "//:__subpackages__",
+        "@tsl//tsl:__subpackages__",
+        "@xla//xla:__subpackages__",
+    ],
+    framework_so = [],
     linkopts = select({
         "//tensorflow:macos": [
             "-Wl,-exported_symbols_list,$(location //tensorflow:tf_exported_symbols.lds)",
         ],
         "//tensorflow:windows": [],
         "//conditions:default": [
-            "-z defs",
+            "-Wl,-z,defs",
             "-Wl,--version-script,$(location //tensorflow:tf_version_script.lds)",
         ],
     }),
     per_os_targets = True,
-    soversion = VERSION,
-    visibility = ["//visibility:public"],
-    # add win_def_file for tensorflow_cc
-    win_def_file = select({
-        # We need this DEF file to properly export symbols on Windows
-        "//tensorflow:windows": ":tensorflow_filtered_def_file",
-        "//conditions:default": None,
-    }),
-    deps = [
-        "//tensorflow:tf_exported_symbols.lds",
-        "//tensorflow:tf_version_script.lds",
+    roots = [
         "//tensorflow/c:c_api",
         "//tensorflow/c/eager:c_api",
         "//tensorflow/cc:cc_ops",
         "//tensorflow/cc:client_session",
         "//tensorflow/cc:scope",
-        "//tensorflow/cc/profiler",
         "//tensorflow/core:tensorflow",
-    ] + if_ngraph(["@ngraph_tf//:ngraph_tf"]),
+        "//tensorflow/core/data:standalone",
+        # Exports for pywrap_tensorflow_internal. Many of these are transitive
+        # dependencies of the above, but must be explicitly listed for
+        # cc_shared_library to work.
+        "//tensorflow/c/eager:c_api_experimental",
+        "//tensorflow/c/eager:c_api_internal",
+        "//tensorflow/c/eager:dlpack",
+        "//tensorflow/c/eager:tape",
+        "//tensorflow/c/eager:tfe_context_internal",
+        "//tensorflow/c/eager:tfe_op_internal",
+        "//tensorflow/c/eager:tfe_tensorhandle_internal",
+        "//tensorflow/c/experimental/gradients",
+        "//tensorflow/c/experimental/gradients/tape",
+        "//tensorflow/c/experimental/next_pluggable_device:c_api",
+        "//tensorflow/c/experimental/ops",
+        "//tensorflow/c:c_api_experimental",
+        "//tensorflow/c:c_api_internal",
+        "//tensorflow/c:c_api_no_xla",
+        "//tensorflow/c:checkpoint_reader",
+        "//tensorflow/c:tensor_interface",
+        "//tensorflow/c:tf_status_helper",
+        "//tensorflow/c:tf_tensor_internal",
+        "//tensorflow/cc/saved_model:loader",
+        "//tensorflow/compiler/mlir/lite/metrics:error_collector",
+        "//tensorflow/compiler/mlir/lite/python:flatbuffer_to_mlir",
+        "//tensorflow/compiler/mlir/lite/python:graphdef_to_tfl_flatbuffer",
+        "//tensorflow/compiler/mlir/lite/python:jax_to_tfl_flatbuffer",
+        "//tensorflow/compiler/mlir/lite/python:saved_model_to_tfl_flatbuffer",
+        "//tensorflow/compiler/mlir/lite/quantization/lite:quantize_model",
+        "//tensorflow/compiler/mlir/quantization/common/quantization_lib:quantization_config",
+        "//tensorflow/compiler/mlir/lite/sparsity:sparsify_model",
+        "//tensorflow/compiler/mlir/quantization/stablehlo/python:pywrap_quantization_lib_impl",
+        "//tensorflow/compiler/mlir/tensorflow_to_stablehlo/python:pywrap_tensorflow_to_stablehlo_lib_impl",
+        "//tensorflow/compiler/mlir/quantization/tensorflow/calibrator:custom_aggregator_op",
+        "//tensorflow/compiler/mlir/quantization/tensorflow/python:quantize_model_cc_impl",
+        "//tensorflow/compiler/mlir/quantization/tensorflow:passes",
+        "//tensorflow/compiler/mlir/tensorflow",
+        "//tensorflow/compiler/mlir/tensorflow/c:mlir_c_api_registration",
+        "//tensorflow/compiler/mlir/tensorflow:error_util",
+        "//tensorflow/compiler/mlir/tensorflow:mlir_import_options",
+        "//tensorflow/compiler/mlir/tensorflow:mlir_roundtrip_flags",
+        "//tensorflow/compiler/mlir/tensorflow:translate_lib",
+        "@xla//xla/service:computation_placer",
+        "//tensorflow/core",
+        "//tensorflow/core/common_runtime/eager:context",
+        "//tensorflow/core/common_runtime/eager:tensor_handle",
+        "//tensorflow/core/config:flag_defs",
+        "//tensorflow/core/config:flags",
+        "//tensorflow/core/data/service:dispatcher_client",
+        "//tensorflow/core/data/service:grpc_util",
+        "//tensorflow/core/data/service:py_utils",
+        "//tensorflow/core/data/service:server_lib",
+        "//tensorflow/core/debug",
+        "//tensorflow/core/distributed_runtime:server_lib",
+        "//tensorflow/core/framework:full_type_util",
+        "//tensorflow/core/function/runtime_client:runtime_client_cc",
+        "//tensorflow/core/grappler/clusters:cluster",
+        "//tensorflow/core/grappler/clusters:single_machine",
+        "//tensorflow/core/grappler/clusters:virtual_cluster",
+        "//tensorflow/core/grappler/costs:graph_memory",
+        "//tensorflow/core/grappler/graph_analyzer:graph_analyzer_tool",
+        "//tensorflow/core/grappler/optimizers:meta_optimizer",
+        "//tensorflow/core/grappler:grappler_item",
+        "//tensorflow/core/grappler:grappler_item_builder",
+        "//tensorflow/core/kernels:data_service_ops",
+        "//tensorflow/core/kernels:dataset_ops",
+        "//tensorflow/core/tpu/kernels:sparse_core_layout",
+        "//tensorflow/core/platform:logging",
+        "//tensorflow/core/platform:path",
+        "//tensorflow/core/platform:stacktrace_handler",
+        "//tensorflow/core/platform:statusor",
+        "//tensorflow/core/platform:stringpiece",
+        "//tensorflow/core/platform:types",
+        "//tensorflow/core/profiler/internal:print_model_analysis",
+        "//tensorflow/core/profiler/lib:traceme",
+        "//tensorflow/core/profiler/rpc/client:profiler_client_impl",
+        "//tensorflow/core/profiler/rpc:profiler_server_impl",
+        "//tensorflow/core/util:managed_stack_trace",
+        "//tensorflow/core:all_kernels",
+        "//tensorflow/core:core_cpu",
+        "//tensorflow/core:direct_session",
+        "//tensorflow/core:framework_internal",
+        "//tensorflow/core:graph",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:lib_internal",
+        "//tensorflow/core:ops",
+        "//tensorflow/core:reader_base",
+        "//tensorflow/core:script_ops_op_lib",
+        "//tensorflow/distribute/experimental/rpc/kernels:rpc_ops",
+        "//tensorflow/dtensor/cc:dtensor_device_cc",
+        "//tensorflow/dtensor/cc:tensor_layout",
+        "//tensorflow/lite/c:common",
+        "//tensorflow/lite/core/api",
+        "//tensorflow/lite/delegates/flex:delegate",
+        "//tensorflow/lite/kernels/internal:compatibility",
+        "//tensorflow/lite/kernels:builtin_ops",
+        "//tensorflow/lite/kernels:reference_ops",
+        "//tensorflow/compiler/mlir/lite/schema:schema_fbs",
+        "//tensorflow/lite/toco/logging:conversion_log_util",
+        "//tensorflow/lite/toco/logging:toco_conversion_log_proto_cc",
+        "//tensorflow/compiler/mlir/lite:model_flags_proto_cc",
+        "//tensorflow/compiler/mlir/lite:converter_flags_proto_cc",
+        "//tensorflow/compiler/mlir/lite:types_proto_cc",
+        "//tensorflow/lite/toco:model_flags_proto_cc",
+        "//tensorflow/lite/toco:toco_convert",
+        "//tensorflow/lite/toco:toco_flags_proto_cc",
+        "//tensorflow/lite/toco:toco_graphviz_dump_options",
+        "//tensorflow/lite/toco:toco_port",
+        "//tensorflow/lite/toco:toco_tooling",
+        "//tensorflow/lite/toco:tooling_util",
+        "//tensorflow/lite/toco:types_proto_cc",
+        "//tensorflow/lite:framework",
+        "//tensorflow/lite:shared_library",
+        "//tensorflow/lite:stateful_error_reporter",
+        "//tensorflow/lite:string_util",
+        "//tensorflow/lite:util",
+        "//tensorflow/python/grappler:cost_analyzer_lib",
+        "//tensorflow/tools/graph_transforms:transform_graph_lib",
+    ] + select({
+        "//tensorflow/compiler/mlir/python:disable_mlir_config": [],
+        "//conditions:default": [
+            "//tensorflow/compiler/mlir/python:mlir",
+        ],
+    }) + (tf_monitoring_python_deps() +
+          tf_additional_plugin_deps() +
+          tf_additional_profiler_deps()) + if_xla_available([
+        "//tensorflow/compiler/aot:tfcompile_lib",
+    ]) + if_static(extra_deps = [
+        "//tensorflow/core/platform:tensor_float_32_utils",
+        "//tensorflow/core/platform:enable_tf2_utils",
+    ]) + if_oss([
+        "//tensorflow/core/distributed_runtime/rpc:grpc_server_lib",
+        "//tensorflow/core/distributed_runtime/rpc:grpc_session",
+    ]),
+    soversion = VERSION,
+    static_deps = PACKAGE_STATIC_DEPS,
+    visibility = ["//visibility:public"],
+    win_def_file = ":tensorflow_filtered_def_file",
+)
+
+# To avoid duplication, check that the C++ or python library does not depend on
+# the stream executor cuda plugins. Targets that want to use cuda APIs should
+# instead depend on the dummy plugins in //tensorflow/compiler/xla/tsl/platform/default/build_config
+# and use header only targets.
+# TODO(ddunleavy): This seems completely broken. :tensorflow_cc depends on
+# cuda_platform from tf_additional_binary_deps and this doesn't break.
+check_deps(
+    name = "cuda_plugins_check_deps",
+    disallowed_deps = if_static(
+        [],
+        otherwise = [
+            "@xla//xla/stream_executor/cuda:all_runtime",
+            "@xla//xla/stream_executor/cuda:cuda_platform",
+            "@xla//xla/stream_executor/cuda:cudnn_plugin",
+            "@xla//xla/stream_executor/cuda:cufft_plugin",
+            "@xla//xla/stream_executor:cuda_platform",
+        ],
+    ),
+    deps = if_cuda([
+        "//tensorflow:tensorflow_cc",
+        "//tensorflow/python:pywrap_tensorflow_internal",
+    ]),
 )
 
 # ** Targets for Windows build (start) **
@@ -829,6 +1587,7 @@ exports_files(
     [
         "tf_version_script.lds",
         "tf_exported_symbols.lds",
+        "tf_private_symbols.lds",
     ],
 )
 
@@ -861,6 +1620,7 @@ genrule(
 
         d="$${d#*external/farmhash_archive/src}"
         d="$${d#*external/$${extname}/}"
+        d="$${d#_virtual_includes/*/}"
       fi
 
       mkdir -p "$@/$${d}"
@@ -871,17 +1631,14 @@ genrule(
     visibility = ["//visibility:public"],
 )
 
-genrule(
+# copybara:comment_begin(oss-only)
+copy_file(
     name = "root_init_gen",
-    srcs = select({
-        "api_version_2": [":tf_python_api_gen_v2"],
-        "//conditions:default": [":tf_python_api_gen_v1"],
+    src = select({
+        "api_version_2": "_api/v2/v2.py",
+        "//conditions:default": "_api/v1/v1.py",
     }),
-    outs = ["__init__.py"],
-    cmd = select({
-        "api_version_2": "cp $(@D)/_api/v2/v2.py $(OUTS) && sed -i'.original' 's:from . import:from ._api.v2 import:g' $(OUTS)",
-        "//conditions:default": "cp $(@D)/_api/v1/v1.py $(OUTS) && sed -i'.original' 's:from . import:from ._api.v1 import:g' $(OUTS)",
-    }),
+    out = "__init__.py",
 )
 
 genrule(
@@ -894,13 +1651,8 @@ genrule(
     cmd = "cp $(SRCS) $(OUTS)",
 )
 
-gen_api_init_files(
+generate_apis(
     name = "tf_python_api_gen_v1",
-    srcs = [
-        "api_template_v1.__init__.py",
-        "compat_template.__init__.py",
-        "compat_template_v1.__init__.py",
-    ],
     api_version = 1,
     compat_api_versions = [
         1,
@@ -910,20 +1662,21 @@ gen_api_init_files(
         "compat_template_v1.__init__.py",
         "compat_template.__init__.py",
     ],
+    file_prefixes_to_strip = select({
+        ":litert_prefixes": ["external/org_tensorflow/"],
+        "//conditions:default": [],
+    }),
     output_dir = "_api/v1/",
     output_files = TENSORFLOW_API_INIT_FILES_V1,
     output_package = "tensorflow._api.v1",
+    packages_to_ignore = ["tensorflow.python.framework.test_ops"],
     root_file_name = "v1.py",
-    root_init_template = "$(location api_template_v1.__init__.py)",
+    root_init_template = "api_template_v1.__init__.py",
 )
 
-gen_api_init_files(
+generate_apis(
     name = "tf_python_api_gen_v2",
-    srcs = [
-        "api_template.__init__.py",
-        "compat_template.__init__.py",
-        "compat_template_v1.__init__.py",
-    ],
+    api_packages_file_name = "api_packages.txt",
     api_version = 2,
     compat_api_versions = [
         1,
@@ -933,38 +1686,55 @@ gen_api_init_files(
         "compat_template_v1.__init__.py",
         "compat_template.__init__.py",
     ],
+    file_prefixes_to_strip = select({
+        ":litert_prefixes": ["external/org_tensorflow/"],
+        "//conditions:default": [],
+    }),
     output_dir = "_api/v2/",
     output_files = TENSORFLOW_API_INIT_FILES_V2,
     output_package = "tensorflow._api.v2",
+    packages_to_ignore = select({
+        ":disable_tf_lite_py": [
+            "tensorflow.python.framework.test_ops",
+            "tensorflow.lite",
+        ],
+        "//conditions:default": ["tensorflow.python.framework.test_ops"],
+    }),
     root_file_name = "v2.py",
-    root_init_template = "$(location api_template.__init__.py)",
+    root_init_template = "api_template.__init__.py",
+    visibility = ["//visibility:public"],
 )
 
-py_library(
+py_strict_library(
     name = "tensorflow_py",
-    srcs_version = "PY2AND3",
+    srcs_version = "PY3",
     visibility = ["//visibility:public"],
-    deps = select({
-        "api_version_2": [],
-        "//conditions:default": [],
-    }) + [
+    deps = [
         ":tensorflow_py_no_contrib",
-        "//tensorflow/python/estimator:estimator_py",
+        "//tensorflow/lite/python:analyzer",
+        "//tensorflow/lite/python:lite",
+        "//tensorflow/lite/python/authoring",
     ],
 )
 
-py_library(
+py_strict_library(
     name = "tensorflow_py_no_contrib",
     srcs = select({
         "api_version_2": [":tf_python_api_gen_v2"],
         "//conditions:default": [":tf_python_api_gen_v1"],
     }) + [
         ":root_init_gen",
-        "//tensorflow/python/keras/api:keras_python_api_gen",
-        "//tensorflow/python/keras/api:keras_python_api_gen_compat_v1",
-        "//tensorflow/python/keras/api:keras_python_api_gen_compat_v2",
     ],
-    srcs_version = "PY2AND3",
+    srcs_version = "PY3",
     visibility = ["//visibility:public"],
-    deps = ["//tensorflow/python:no_contrib"],
+    deps = [
+        "//tensorflow/lite/python:analyzer",
+        "//tensorflow/lite/python:lite",
+        "//tensorflow/lite/python/authoring",
+        "//tensorflow/python:no_contrib",
+        "//tensorflow/python/profiler:profiler_client",
+        "@pypi//keras_nightly",
+        "@pypi//tb_nightly",
+    ],
 )
+# copybara:comment_end

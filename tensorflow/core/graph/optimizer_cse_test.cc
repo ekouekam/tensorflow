@@ -17,10 +17,11 @@ limitations under the License.
 
 #include <utility>
 #include <vector>
+
+#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/graph/graph.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/testlib.h"
 #include "tensorflow/core/kernels/ops_util.h"
 #include "tensorflow/core/lib/random/simple_philox.h"
@@ -30,11 +31,12 @@ limitations under the License.
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
+#include "tsl/platform/protobuf.h"
 
 namespace tensorflow {
 namespace {
 
-static void InitGraph(const string& s, Graph* graph) {
+static void InitGraph(const std::string& s, Graph* graph) {
   GraphDef graph_def;
 
   auto parser = protobuf::TextFormat::Parser();
@@ -48,59 +50,60 @@ class OptimizerCSETest : public ::testing::Test {
  public:
   OptimizerCSETest() : graph_(OpRegistry::Global()) {}
 
-  void InitGraph(const string& s) {
+  void InitGraph(const std::string& s) {
     ::tensorflow::InitGraph(s, &graph_);
     original_ = CanonicalGraphString(&graph_);
   }
 
   static bool IncludeNode(const Node* n) { return n->IsOp(); }
 
-  static string EdgeId(const Node* n, int index) {
+  static std::string EdgeId(const Node* n, int index) {
     if (index == 0) {
       return n->name();
     } else if (index == Graph::kControlSlot) {
-      return strings::StrCat(n->name(), ":control");
+      return absl::StrCat(n->name(), ":control");
     } else {
-      return strings::StrCat(n->name(), ":", index);
+      return absl::StrCat(n->name(), ":", index);
     }
   }
 
-  string CanonicalGraphString(Graph* g) {
-    std::vector<string> nodes;
-    std::vector<string> edges;
+  std::string CanonicalGraphString(Graph* g) {
+    std::vector<std::string> nodes;
+    std::vector<std::string> edges;
     for (const Node* n : g->nodes()) {
       if (IncludeNode(n)) {
-        nodes.push_back(strings::StrCat(n->name(), "(", n->type_string(), ")"));
+        nodes.push_back(absl::StrCat(n->name(), "(", n->type_string(), ")"));
       }
     }
     for (const Edge* e : g->edges()) {
       if (IncludeNode(e->src()) && IncludeNode(e->dst())) {
-        edges.push_back(strings::StrCat(EdgeId(e->src(), e->src_output()), "->",
-                                        EdgeId(e->dst(), e->dst_input())));
+        edges.push_back(absl::StrCat(EdgeId(e->src(), e->src_output()), "->",
+                                     EdgeId(e->dst(), e->dst_input())));
       }
     }
     // Canonicalize
     std::sort(nodes.begin(), nodes.end());
     std::sort(edges.begin(), edges.end());
-    return strings::StrCat(absl::StrJoin(nodes, ";"), "|",
-                           absl::StrJoin(edges, ";"));
+    return absl::StrCat(absl::StrJoin(nodes, ";"), "|",
+                        absl::StrJoin(edges, ";"));
   }
 
-  string DoCSE(const std::function<bool(const Node*)>& consider_fn = nullptr) {
-    string before = CanonicalGraphString(&graph_);
+  std::string DoCSE(
+      const std::function<bool(const Node*)>& consider_fn = nullptr) {
+    std::string before = CanonicalGraphString(&graph_);
     LOG(ERROR) << "Before rewrites: " << before;
 
     OptimizeCSE(&graph_, consider_fn);
 
-    string result = CanonicalGraphString(&graph_);
+    std::string result = CanonicalGraphString(&graph_);
     LOG(ERROR) << "After rewrites:  " << result;
     return result;
   }
 
-  const string& OriginalGraph() const { return original_; }
+  const std::string& OriginalGraph() const { return original_; }
 
   Graph graph_;
-  string original_;
+  std::string original_;
 };
 
 REGISTER_OP("Input").Output("o: float").SetIsStateful();
@@ -332,13 +335,13 @@ TEST_F(OptimizerCSETest, Constant_Dedup) {
   }
   GraphDef gdef;
   test::graph::ToGraphDef(&g, &gdef);
-  InitGraph(gdef.DebugString());
+  InitGraph(tsl::LegacyUnredactedDebugString(gdef));
 
   EXPECT_EQ(OriginalGraph(),
             "n/_0(Const);n/_1(Const);n/_2(Const);n/_3(Const);"
             "n/_4(Const);n/_5(Const);n/_6(Const);n/_7(Const)|");
-  std::vector<string> nodes = str_util::Split(DoCSE(), ";|");
-  std::set<string> node_set(nodes.begin(), nodes.end());
+  std::vector<std::string> nodes = str_util::Split(DoCSE(), ";|");
+  std::set<std::string> node_set(nodes.begin(), nodes.end());
   // Expect exactly one of each type of node to be retained after CSE.
   EXPECT_EQ(node_set.count("n/_0(Const)") + node_set.count("n/_7(Const)"), 1);
   EXPECT_EQ(node_set.count("n/_1(Const)") + node_set.count("n/_6(Const)"), 1);
@@ -346,38 +349,38 @@ TEST_F(OptimizerCSETest, Constant_Dedup) {
   EXPECT_EQ(node_set.count("n/_3(Const)") + node_set.count("n/_4(Const)"), 1);
 }
 
-static void BM_CSE(int iters, int op_nodes) {
-  testing::StopTiming();
-  string s;
+void BM_CSE(::testing::benchmark::State& state) {
+  const int op_nodes = state.range(0);
+  std::string s;
   for (int in = 0; in < 10; in++) {
-    s += strings::Printf("node { name: 'in%04d' op: 'Input'}", in);
+    s += absl::StrFormat("node { name: 'in%04d' op: 'Input'}", in);
   }
   random::PhiloxRandom philox(301, 17);
   random::SimplePhilox rnd(&philox);
   for (int op = 0; op < op_nodes; op++) {
-    s += strings::Printf(
+    s += absl::StrFormat(
         "node { name: 'op%04d' op: 'Mul' attr { key: 'T' value { "
         "type: DT_FLOAT } } input: ['in%04d', 'in%04d' ] }",
         op, rnd.Uniform(10), rnd.Uniform(10));
   }
 
   bool first = true;
-  while (iters > 0) {
+  for (auto i : state) {
+    state.PauseTiming();
     Graph* graph = new Graph(OpRegistry::Global());
     InitGraph(s, graph);
     int N = graph->num_node_ids();
     if (first) {
-      testing::SetLabel(strings::StrCat("Per graph node.  Nodes: ", N));
+      state.SetLabel(absl::StrCat("Per graph node.  Nodes: ", N));
       first = false;
     }
     {
-      testing::StartTiming();
+      state.ResumeTiming();
       OptimizeCSE(graph, nullptr);
-      testing::StopTiming();
+      state.PauseTiming();
     }
-    iters -= N;  // Our benchmark units are individual graph nodes,
-                 // not whole graphs
     delete graph;
+    state.ResumeTiming();
   }
 }
 BENCHMARK(BM_CSE)->Arg(1000)->Arg(10000);

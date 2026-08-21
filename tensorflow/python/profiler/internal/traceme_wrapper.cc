@@ -13,39 +13,37 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <utility>
+#include "xla/python/profiler/internal/traceme_wrapper.h"
 
-#include "absl/types/optional.h"
-#include "include/pybind11/pybind11.h"
-#include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/traceme.h"
+#include "pybind11/attr.h"  // from @pybind11
+#include "pybind11/pybind11.h"  // from @pybind11
+#include "xla/python/profiler/internal/traceme_state.h"
 
-namespace py = pybind11;
+namespace py = ::pybind11;
 
-namespace {
+using ::xla::profiler::TraceMeWrapper;
 
-// Helper to implement TraceMe as a context manager in Python.
-class TraceMeWrapper {
- public:
-  explicit TraceMeWrapper(const tensorflow::string& name) : name_(name) {}
+// Returns true if TraceMe is enabled.
+// This is a low-overhead function that can be called frequently.
+static PyObject* traceme_enabled(PyObject* self, PyObject* args) {
+  if (xla::profiler::traceme_enabled) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+}
 
-  void Enter() { traceme_.emplace(std::move(name_)); }
-
-  void Exit() { traceme_.reset(); }
-
-  static bool IsEnabled() { return tensorflow::profiler::TraceMe::Active(); }
-
- private:
-  tensorflow::string name_;
-  absl::optional<tensorflow::profiler::TraceMe> traceme_;
-};
-
-}  // namespace
+static PyMethodDef traceme_method_def = {"traceme_enabled", traceme_enabled,
+                                         METH_NOARGS,
+                                         "Returns true if TraceMe is enabled."};
 
 PYBIND11_MODULE(_pywrap_traceme, m) {
-  py::class_<TraceMeWrapper> traceme_class(m, "TraceMe");
-  traceme_class.def(py::init<const tensorflow::string&>())
-      .def("Enter", &TraceMeWrapper::Enter)
-      .def("Exit", &TraceMeWrapper::Exit)
-      .def_static("IsEnabled", &TraceMeWrapper::IsEnabled);
+  py::class_<TraceMeWrapper>(m, "TraceMe", py::module_local())
+      .def(py::init<const py::str&, const py::kwargs&>())
+      .def("SetMetadata", &TraceMeWrapper::SetMetadata)
+      .def("Stop", &TraceMeWrapper::Stop);
+
+  py::object module_name = m.attr("__name__");
+  m.attr("traceme_enabled") =
+      py::reinterpret_steal<py::object>(PyCFunction_NewEx(
+          &traceme_method_def, /*self=*/nullptr, module_name.ptr()));
 };

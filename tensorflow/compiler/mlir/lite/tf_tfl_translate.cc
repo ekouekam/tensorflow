@@ -13,43 +13,60 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_split.h"
+#include "absl/types/span.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/ToolOutputFile.h"
-#include "mlir/IR/Diagnostics.h"  // TF:llvm-project
-#include "mlir/IR/Function.h"  // TF:llvm-project
-#include "mlir/IR/MLIRContext.h"  // TF:llvm-project
-#include "mlir/IR/Module.h"  // TF:llvm-project
-#include "mlir/Support/FileUtilities.h"  // TF:llvm-project
+#include "llvm/Support/raw_ostream.h"
+#include "mlir/Dialect/Func/Extensions/AllExtensions.h"  // from @llvm-project
+#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "mlir/IR/AsmState.h"  // from @llvm-project
+#include "mlir/IR/BuiltinOps.h"  // from @llvm-project
+#include "mlir/IR/Diagnostics.h"  // from @llvm-project
+#include "mlir/IR/DialectRegistry.h"  // from @llvm-project
+#include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/Parser/Parser.h"  // from @llvm-project
+#include "mlir/Pass/PassManager.h"  // from @llvm-project
+#include "mlir/Support/FileUtilities.h"  // from @llvm-project
+#include "stablehlo/dialect/ChloOps.h"  // from @stablehlo
+#include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "tensorflow/compiler/mlir/init_mlir.h"
 #include "tensorflow/compiler/mlir/lite/common/tfl_pass_config.h"
-#include "tensorflow/compiler/mlir/lite/flatbuffer_translate.h"
-#include "tensorflow/compiler/mlir/lite/flatbuffer_translate_flags.h"
-#include "tensorflow/compiler/mlir/lite/tf_tfl_passes.h"
+#include "tensorflow/compiler/mlir/lite/converter_flags.pb.h"
+#include "tensorflow/compiler/mlir/lite/flatbuffer_export_flags.h"
+#include "tensorflow/compiler/mlir/lite/ir/tfl_ops.h"
+#include "tensorflow/compiler/mlir/lite/quantization/common/quantization_lib/quantization_config.h"
 #include "tensorflow/compiler/mlir/lite/tf_tfl_translate_cl.h"
 #include "tensorflow/compiler/mlir/lite/tf_to_tfl_flatbuffer.h"
-#include "tensorflow/compiler/mlir/tensorflow/translate/tf_mlir_translate_cl.h"
+#include "tensorflow/compiler/mlir/lite/transforms/passes.h"
+#include "tensorflow/compiler/mlir/tensorflow/dialect_registration.h"
+#include "tensorflow/compiler/mlir/tensorflow/translate/mlir_roundtrip_flags.h"
+#include "xla/hlo/translate/hlo_to_mhlo/translate.h"
+#include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "tensorflow/core/framework/types.pb.h"
-#include "tensorflow/lite/model.h"
-#include "tensorflow/lite/schema/schema_generated.h"
-#include "tensorflow/stream_executor/lib/statusor.h"
+#include "tensorflow/core/platform/errors.h"
 
-using mlir::FuncOp;
+using llvm::cl::opt;
 using mlir::MLIRContext;
 using mlir::ModuleOp;
-using stream_executor::port::StatusOr;
 
-// Debugging flag to print function mapping in the flatbuffer.
 // NOLINTNEXTLINE
-static llvm::cl::opt<bool> print_function_result_mapping(
-    "print-function-result-mapping",
-    llvm::cl::desc(
-        "Print the mapping of function result to flatbuffer output buffer"),
-    llvm::cl::init(false));
+opt<bool> upgrade_legacy("tf-upgrade-legacy",
+                         llvm::cl::desc("Upgrade legacy TF graph behavior"),
+                         llvm::cl::init(false));
 
 // NOLINTNEXTLINE
 static llvm::cl::opt<std::string> weight_quantization(
@@ -59,56 +76,6 @@ static llvm::cl::opt<std::string> weight_quantization(
     llvm::cl::init("NONE"));
 
 enum TranslationStatus { kTrSuccess, kTrFailure };
-
-static int PrintFunctionResultMapping(const std::string &result,
-                                      ModuleOp module) {
-  // Build model from the resultant string to extract the return values from
-  // their source of truth.
-  auto model =
-      tflite::FlatBufferModel::BuildFromBuffer(result.data(), result.size());
-  if (!model) return kTrFailure;
-
-  // Get an unknown location for where we don't have a terminator to get the
-  // location of the return value from.
-  auto unknown_loc = mlir::UnknownLoc::get(module.getContext());
-
-  auto print_buffer = [&](const tflite::SubGraph &subgraph, int id, int buffer,
-                          std::function<mlir::Location(int)> loc) {
-    const auto &output_tensor = (*subgraph.tensors())[buffer];
-    std::cout << "\tname: '"
-              << (output_tensor->name() ? output_tensor->name()->str()
-                                        : "<<unnamed>>")
-              << "' buffer: " << buffer;
-    if (loc) std::cout << llvm::formatv(" {0}", loc(id)).str();
-    std::cout << '\n';
-  };
-
-  // For every subgraph print out the name (if available), each result's output
-  // buffer number and location of the return value (if available).
-  for (auto *subgraph : *(*model)->subgraphs()) {
-    std::string subgraph_name =
-        subgraph->name() ? subgraph->name()->str() : "<<unnamed subgraph>>";
-
-    std::cout << '\'' << subgraph_name << "' inputs:\n";
-    int i = 0;
-    for (auto input : *subgraph->inputs())
-      print_buffer(*subgraph, i++, input, nullptr);
-
-    std::cout << '\'' << subgraph_name << "' outputs:\n";
-    mlir::Operation *terminator = nullptr;
-    if (subgraph->name()) {
-      if (auto fn = module.lookupSymbol<FuncOp>(subgraph->name()->str()))
-        terminator = fn.back().getTerminator();
-    }
-    i = 0;
-    for (auto output : *subgraph->outputs()) {
-      print_buffer(*subgraph, i, output, [&](int i) {
-        return terminator ? terminator->getOperand(i).getLoc() : unknown_loc;
-      });
-    }
-  }
-  return kTrSuccess;
-}
 
 int main(int argc, char **argv) {
   // TODO(jpienaar): Revise the command line option parsing here.
@@ -123,25 +90,105 @@ int main(int argc, char **argv) {
   // We need to disable duplicated ones to provide a cleaner command-line option
   // interface. That also means we need to relay the value set in one option to
   // all its aliases.
+  mlir::registerAsmPrinterCLOptions();
+  mlir::registerMLIRContextCLOptions();
+  mlir::registerPassManagerCLOptions();
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "TF GraphDef to TFLite FlatBuffer converter\n");
 
-  MLIRContext context;
-  llvm::SourceMgr source_mgr;
-  mlir::SourceMgrDiagnosticHandler sourceMgrHandler(source_mgr, &context);
+  mlir::DialectRegistry registry;
+  mlir::func::registerAllExtensions(registry);
+  auto context = std::make_unique<mlir::MLIRContext>(registry);
 
-  StatusOr<mlir::OwningModuleRef> module =
-      tensorflow::LoadFromGraphdefOrMlirSource(
-          input_file_name, input_mlir, use_splatted_constant, custom_opdefs,
-          debug_info_file, input_arrays, input_dtypes, input_shapes,
-          output_arrays,
-          /*prune_unused_nodes=*/true, &source_mgr, &context);
+  if (input_mlir) {
+    // TODO(@zichuanwei): hack to enable mlir conversion via this tool, will get
+    // back to do it properly in the future
+    mlir::DialectRegistry registry;
+    RegisterAllTensorFlowDialects(registry);
+    registry.insert<mlir::func::FuncDialect, mlir::stablehlo::StablehloDialect,
+                    mlir::TFL::TensorFlowLiteDialect, mlir::mhlo::MhloDialect,
+                    mlir::chlo::ChloDialect>();
+    context->appendDialectRegistry(registry);
+  }
+
+  absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module;
+  std::unordered_set<std::string> tags;
+
+  tensorflow::GraphImportConfig specs;
+  specs.upgrade_legacy = upgrade_legacy;
+  specs.prune_unused_nodes = true;
+
+  if (!select_user_tf_ops.empty() && !emit_select_tf_ops) {
+    llvm::errs() << "You must specify `emit-select-tf-ops=true` when passing "
+                    "`select-user-tf-ops` flag.";
+    return kTrFailure;
+  }
+
+  // TODO(b/147435528): We need to test the e2e behavior once the graph freezing
+  // inside mlir is done.
+  if ((import_saved_model_object_graph || import_saved_model_signature_defs) &&
+      import_hlo) {
+    llvm::errs() << "Import saved model and import hlo cannot be both set.";
+    return kTrFailure;
+  }
+
+  if (import_saved_model_object_graph || import_saved_model_signature_defs) {
+    // Saved model import path.
+    int saved_model_version;
+    if (import_saved_model_object_graph) {
+      saved_model_version = 2;
+    } else {
+      saved_model_version = 1;
+    }
+    if (input_mlir)
+      module = absl::InvalidArgumentError(
+          "Importing saved model should not have input_mlir set");
+
+    tags = absl::StrSplit(saved_model_tags, ',');
+    std::vector<std::string> exported_names_vector =
+        absl::StrSplit(saved_model_exported_names, ',', absl::SkipEmpty());
+    absl::Span<std::string> exported_names(exported_names_vector);
+
+    std::vector<std::string> extra_opdefs(custom_opdefs.begin(),
+                                          custom_opdefs.end());
+    module = tensorflow::ImportSavedModel(
+        input_file_name, saved_model_version, tags, extra_opdefs,
+        exported_names, specs, /*enable_variable_lifting=*/true, context.get(),
+        /*saved_model_bundle=*/nullptr);
+  } else if (import_hlo) {
+    // HLO import path.
+    std::string error;
+    std::unique_ptr<llvm::MemoryBuffer> buffer =
+        mlir::openInputFile(input_file_name, &error);
+    if (buffer == nullptr) {
+      llvm::errs() << "Cannot open input file: " << input_file_name << " "
+                   << error;
+      return kTrFailure;
+    }
+
+    auto content = buffer->getBuffer();
+    if (hlo_import_type == HloImportType::hlotxt) {
+      module =
+          xla::HloTextToMlirHloTranslateFunction(content, context.get(), false);
+    } else if (hlo_import_type == HloImportType::proto) {
+      module =
+          xla::HloToMlirHloTranslateFunction(content, context.get(), false);
+    } else {
+      module = mlir::OwningOpRef<mlir::ModuleOp>(
+          mlir::parseSourceString<mlir::ModuleOp>(content, context.get()));
+    }
+  } else {
+    // Graphdef import path.
+    llvm::SourceMgr source_mgr;
+    module = tensorflow::LoadFromGraphdefOrMlirSource(
+        input_file_name, input_mlir, use_splatted_constant, custom_opdefs,
+        specs, debug_info_file, input_arrays, input_dtypes, input_shapes,
+        output_arrays, control_output_arrays, &source_mgr, context.get());
+  }
 
   // If errors occur, the library call in the above already logged the error
   // message. So we can just return here.
   if (!module.ok()) return kTrFailure;
-
-  mlir::PassManager pm(&context);
 
   // Set the quantization specifications from the command line flags.
   mlir::TFL::QuantizationSpecs quant_specs;
@@ -176,18 +223,62 @@ int main(int argc, char **argv) {
     quant_specs.serialized_quant_stats = file->getBuffer().str();
   }
 
+  tflite::ConverterFlags::ModelOriginFramework model_origin_framework_enum;
+  tflite::ConverterFlags::ModelOriginFramework_Parse(
+      model_origin_framework, &model_origin_framework_enum);
+
   mlir::TFL::PassConfig pass_config(quant_specs);
   pass_config.emit_builtin_tflite_ops = emit_builtin_tflite_ops;
   pass_config.lower_tensor_list_ops = lower_tensor_list_ops;
-  pass_config.inline_functions = inline_functions;
+  pass_config.unfold_batch_matmul = unfold_batchmatmul;
+  pass_config.unfold_large_splat_constant = unfold_large_splat_constant;
+  pass_config.guarantee_all_funcs_one_use = guarantee_all_funcs_one_use;
+  pass_config.enable_dynamic_update_slice = enable_dynamic_update_slice;
+  pass_config.runtime_verification = true;
+  pass_config.outline_tf_while = true;
+  pass_config.preserve_assert_op = preserve_assert_op;
+  pass_config.enable_stablehlo_conversion = enable_stablehlo_conversion;
+  pass_config.legalize_custom_tensor_list_ops = legalize_custom_tensor_list_ops;
+  pass_config.enable_hlo_to_tf_conversion = enable_hlo_to_tf_conversion;
+  pass_config.disable_hlo_to_tfl_conversion = disable_hlo_to_tfl_conversion;
+  pass_config.reduce_type_precision = reduce_type_precision;
+  pass_config.model_origin_framework = model_origin_framework_enum;
+  pass_config.enable_composite_direct_lowering =
+      enable_composite_direct_lowering;
 
-  tensorflow::AddTFToTFLConversionPasses(pass_config, &pm);
+  tflite::ConverterFlags converter_flags;
+  converter_flags.set_force_select_tf_ops(!emit_builtin_tflite_ops);
+  converter_flags.set_enable_select_tf_ops(emit_select_tf_ops);
+  converter_flags.set_allow_custom_ops(emit_custom_ops);
+  converter_flags.set_allow_all_select_tf_ops(allow_all_select_tf_ops);
+  converter_flags.set_enable_dynamic_update_slice(enable_dynamic_update_slice);
+  converter_flags.set_post_training_quantize(post_training_quantization);
+  converter_flags.set_use_buffer_offset(use_buffer_offset);
+  converter_flags.set_legalize_custom_tensor_list_ops(
+      legalize_custom_tensor_list_ops);
+  converter_flags.set_reduce_type_precision(reduce_type_precision);
+  converter_flags.set_enable_composite_direct_lowering(
+      enable_composite_direct_lowering);
+  converter_flags.set_model_origin_framework(model_origin_framework_enum);
+
+  // Read list of user select ops.
+  llvm::SmallVector<llvm::StringRef, 2> user_ops;
+  (llvm::StringRef(select_user_tf_ops))
+      .split(user_ops, ',', /*MaxSplit=*/-1,
+             /*KeepEmpty=*/false);
+  llvm::for_each(user_ops, [&converter_flags](llvm::StringRef op_name) {
+    *(converter_flags.add_select_user_tf_ops()) = op_name.str();
+  });
 
   std::string result;
   auto status = tensorflow::ConvertTFExecutorToTFLOrFlatbuffer(
-      module.ValueOrDie().get(), output_mlir, emit_builtin_tflite_ops,
-      emit_select_tf_ops, emit_custom_ops, quant_specs, &result, &pm);
-  if (!status.ok()) return kTrFailure;
+      std::move(context), std::move(module.value()), converter_flags,
+      pass_config, tags, /*saved_model_dir=*/"", &result,
+      /*export_to_mlir=*/output_mlir);
+  if (!status.ok()) {
+    llvm::errs() << status.message() << '\n';
+    return kTrFailure;
+  }
 
   std::string error_msg;
   auto output = mlir::openOutputFile(output_file_name, &error_msg);
@@ -198,8 +289,5 @@ int main(int argc, char **argv) {
   output->os() << result;
   output->keep();
 
-  // Print out debugging info related to function mapping.
-  if (print_function_result_mapping)
-    return PrintFunctionResultMapping(result, module.ValueOrDie().get());
   return kTrSuccess;
 }

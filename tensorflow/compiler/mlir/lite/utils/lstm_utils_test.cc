@@ -15,32 +15,36 @@ limitations under the License.
 
 #include "tensorflow/compiler/mlir/lite/utils/lstm_utils.h"
 
+#include <cstdint>
 #include <memory>
-#include <ostream>
 #include <string>
 #include <vector>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/Casting.h"
-#include "mlir/Dialect/StandardOps/Ops.h"  // TF:llvm-project
-#include "mlir/IR/Attributes.h"  // TF:llvm-project
-#include "mlir/IR/Builders.h"  // TF:llvm-project
-#include "mlir/IR/Function.h"  // TF:llvm-project
-#include "mlir/IR/Location.h"  // TF:llvm-project
-#include "mlir/IR/MLIRContext.h"  // TF:llvm-project
-#include "mlir/IR/StandardTypes.h"  // TF:llvm-project
-#include "mlir/IR/Types.h"  // TF:llvm-project
-#include "mlir/IR/Value.h"  // TF:llvm-project
-#include "mlir/Support/LLVM.h"  // TF:llvm-project
-#include "mlir/Support/LogicalResult.h"  // TF:llvm-project
+#include "mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
+#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "mlir/Dialect/Tensor/IR/Tensor.h"  // from @llvm-project
+#include "mlir/IR/Attributes.h"  // from @llvm-project
+#include "mlir/IR/Builders.h"  // from @llvm-project
+#include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
+#include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
+#include "mlir/IR/Location.h"  // from @llvm-project
+#include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/IR/Types.h"  // from @llvm-project
+#include "mlir/IR/Value.h"  // from @llvm-project
+#include "mlir/Support/LLVM.h"  // from @llvm-project
+#include "mlir/Support/LogicalResult.h"  // from @llvm-project
+#include "tensorflow/compiler/mlir/lite/ir/tfl_ops.h"
+#include "tensorflow/compiler/mlir/tensorflow/ir/tf_dialect.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace mlir {
 namespace TFL {
 
-FuncOp createLstmCompositeFunc(mlir::Builder* builder, bool ln, bool cifg) {
+func::FuncOp createLstmCompositeFunc(mlir::Builder* builder, bool ln,
+                                     bool cifg) {
   SmallVector<int64_t, 2> input_shape{1, 2};
   SmallVector<int64_t, 2> weight_shape{3, 12};
   SmallVector<int64_t, 1> bias_shape{2};
@@ -60,10 +64,9 @@ FuncOp createLstmCompositeFunc(mlir::Builder* builder, bool ln, bool cifg) {
                                          layer_norm_scale_type};
   auto func_type = builder->getFunctionType(input_types, output_type);
 
-  auto func =
-      FuncOp::create(mlir::NameLoc::get(builder->getIdentifier("fused_func"),
-                                        builder->getContext()),
-                     "fused_func", func_type, {});
+  auto func = func::FuncOp::create(
+      mlir::NameLoc::get(builder->getStringAttr("fused_func")), "fused_func",
+      func_type, {});
   func.addEntryBlock();
 
   std::vector<std::string> attributes;
@@ -80,19 +83,20 @@ FuncOp createLstmCompositeFunc(mlir::Builder* builder, bool ln, bool cifg) {
   mlir::StringAttr attr_values =
       builder->getStringAttr(llvm::join(attributes, ","));
 
-  func.setAttr(kTFImplements, attr_values);
+  func->setAttr(kTFImplements, attr_values);
   return func;
 }
 
-// TODO(ashwinm): Revisit if this test should be moved to a test pass
-// with FileCheck test after the pass that consumes the lstm_utils to stack
-// the layers.
 class LstmUtilsTest : public ::testing::Test {
  protected:
-  LstmUtilsTest() {}
+  LstmUtilsTest() = default;
 
   void SetUp() override {
-    builder_ = std::unique_ptr<mlir::Builder>(new Builder(&context_));
+    context_ = std::make_unique<mlir::MLIRContext>();
+    context_->loadDialect<arith::ArithDialect, mlir::func::FuncDialect,
+                          tensor::TensorDialect, mlir::TF::TensorFlowDialect,
+                          TensorFlowLiteDialect>();
+    builder_ = std::make_unique<mlir::Builder>(context_.get());
     fused_lstm_func_ = createLstmCompositeFunc(builder_.get(), false, false);
     fused_lstm_func_cifg_ =
         createLstmCompositeFunc(builder_.get(), false, true);
@@ -105,10 +109,11 @@ class LstmUtilsTest : public ::testing::Test {
     fused_ln_lstm_func_.erase();
     builder_.reset();
   }
-  FuncOp fused_lstm_func_;
-  FuncOp fused_lstm_func_cifg_;
-  FuncOp fused_ln_lstm_func_;
-  mlir::MLIRContext context_;
+
+  func::FuncOp fused_lstm_func_;
+  func::FuncOp fused_lstm_func_cifg_;
+  func::FuncOp fused_ln_lstm_func_;
+  std::unique_ptr<mlir::MLIRContext> context_;
   std::unique_ptr<mlir::Builder> builder_;
 };
 
@@ -121,32 +126,29 @@ TEST_F(LstmUtilsTest, ConvertLSTMCellSimple) {
 
   // verify transpose
   EXPECT_EQ(
-      fused_lstm_func_.getAttrOfType<StringAttr>(kTFImplements).getValue(),
+      fused_lstm_func_->getAttrOfType<StringAttr>(kTFImplements).getValue(),
       convert.GetCompositeOpName());
   EXPECT_EQ(fused_lstm_func_.getNumArguments(), 5);
-  EXPECT_EQ(fused_lstm_func_.getType().getNumResults(), 1);
+  EXPECT_EQ(fused_lstm_func_.getFunctionType().getNumResults(), 1);
 
   auto transpose_op = fused_lstm_func_.getBody().front().begin();
   transpose_op++;
-  EXPECT_EQ(
-      transpose_op->getOperand(0).getType().cast<RankedTensorType>().getDimSize(
-          0),
-      3);
-  EXPECT_EQ(
-      transpose_op->getOperand(0).getType().cast<RankedTensorType>().getDimSize(
-          1),
-      12);
-  EXPECT_EQ(
-      transpose_op->getResult(0).getType().cast<RankedTensorType>().getDimSize(
-          0),
-      12);
-  EXPECT_EQ(
-      transpose_op->getResult(0).getType().cast<RankedTensorType>().getDimSize(
-          1),
-      3);
+  EXPECT_EQ(mlir::cast<RankedTensorType>(transpose_op->getOperand(0).getType())
+                .getDimSize(0),
+            3);
+  EXPECT_EQ(mlir::cast<RankedTensorType>(transpose_op->getOperand(0).getType())
+                .getDimSize(1),
+            12);
+  EXPECT_EQ(mlir::cast<RankedTensorType>(transpose_op->getResult(0).getType())
+                .getDimSize(0),
+            12);
+  EXPECT_EQ(mlir::cast<RankedTensorType>(transpose_op->getResult(0).getType())
+                .getDimSize(1),
+            3);
 
   auto it = fused_lstm_func_.getBody().back().rbegin();
-  EXPECT_EQ(it->getName().getStringRef(), mlir::ReturnOp::getOperationName());
+  EXPECT_EQ(it->getName().getStringRef(),
+            mlir::func::ReturnOp::getOperationName());
   it++;  // tensor_cast
   it++;  // lstm
   EXPECT_EQ(it->getName().getStringRef(),
@@ -154,33 +156,31 @@ TEST_F(LstmUtilsTest, ConvertLSTMCellSimple) {
   EXPECT_EQ(it->getNumOperands(), 24);
   EXPECT_EQ(it->getNumResults(), 1);
   // cifg = false, so input2input is not None.
-  EXPECT_FALSE(it->getOperand(1).getType().isa<NoneType>());
+  EXPECT_FALSE(mlir::isa<NoneType>(it->getOperand(1).getType()));
   // input layer norm is None
-  EXPECT_TRUE(it->getOperand(20).getType().isa<NoneType>());
+  EXPECT_TRUE(mlir::isa<NoneType>(it->getOperand(20).getType()));
   // proj_bias is F32
-  EXPECT_TRUE(it->getOperand(17)
-                  .getType()
-                  .cast<RankedTensorType>()
+  EXPECT_TRUE(mlir::cast<RankedTensorType>(it->getOperand(17).getType())
                   .getElementType()
                   .isF32());
 
   // output gate bias is 0 since it is out of bounds of the bias tensor, so
   // we set its value as a const tensor of specified size and value 0.
   EXPECT_TRUE(
-      mlir::cast<mlir::ConstantOp>(it->getOpOperand(15).get().getDefiningOp())
-          .getValue()
-          .cast<ElementsAttr>()
-          .getValue<FloatAttr>(0)
+      mlir::cast<ElementsAttr>(mlir::cast<mlir::arith::ConstantOp>(
+                                   it->getOpOperand(15).get().getDefiningOp())
+                                   .getValue())
+          .getValues<FloatAttr>()[0]
           .getValue()
           .isExactlyValue(0.0f));
 
-  EXPECT_EQ(fused_lstm_func_.getType().getNumResults(), 1);
-  auto output_types = fused_lstm_func_.getType().getResults();
-  SmallVector<int64_t, 2> output_shape{1, -1};
-  EXPECT_EQ(output_types[0].cast<RankedTensorType>().getShape().size(),
+  EXPECT_EQ(fused_lstm_func_.getFunctionType().getNumResults(), 1);
+  auto output_types = fused_lstm_func_.getFunctionType().getResults();
+  SmallVector<int64_t, 2> output_shape{1, mlir::ShapedType::kDynamic};
+  EXPECT_EQ(mlir::cast<RankedTensorType>(output_types[0]).getShape().size(),
             output_shape.size());
   for (int i = 0; i < output_shape.size(); i++) {
-    EXPECT_EQ(output_types[0].cast<RankedTensorType>().getDimSize(i),
+    EXPECT_EQ(mlir::cast<RankedTensorType>(output_types[0]).getDimSize(i),
               output_shape[i]);
   }
 }
@@ -194,12 +194,13 @@ TEST_F(LstmUtilsTest, ConvertLSTMCellSimpleToFusedLSTMCoupleInputForget) {
 
   llvm::SmallVector<std::string, 2> attributes{kLstmCellSimple,
                                                kCoupleInputForgetGates};
-  EXPECT_EQ(
-      fused_lstm_func_cifg_.getAttrOfType<StringAttr>(kTFImplements).getValue(),
-      llvm::join(attributes, ","));
+  EXPECT_EQ(fused_lstm_func_cifg_->getAttrOfType<StringAttr>(kTFImplements)
+                .getValue(),
+            llvm::join(attributes, ","));
 
   auto it = fused_lstm_func_cifg_.getBody().back().rbegin();
-  EXPECT_EQ(it->getName().getStringRef(), mlir::ReturnOp::getOperationName());
+  EXPECT_EQ(it->getName().getStringRef(),
+            mlir::func::ReturnOp::getOperationName());
   it++;
   it++;
   EXPECT_EQ(it->getName().getStringRef(),
@@ -207,7 +208,7 @@ TEST_F(LstmUtilsTest, ConvertLSTMCellSimpleToFusedLSTMCoupleInputForget) {
   EXPECT_EQ(it->getNumOperands(), 24);
   EXPECT_EQ(it->getNumResults(), 1);
   // cifg = true, so input2input is None.
-  EXPECT_TRUE(it->getOperand(1).getType().isa<NoneType>());
+  EXPECT_TRUE(mlir::isa<NoneType>(it->getOperand(1).getType()));
 }
 
 TEST_F(LstmUtilsTest, ConvertLayerNormLSTMCellSimpleToFusedLSTM) {
@@ -219,13 +220,14 @@ TEST_F(LstmUtilsTest, ConvertLayerNormLSTMCellSimpleToFusedLSTM) {
   fused_ln_lstm_func_.dump();
 
   EXPECT_EQ(
-      fused_ln_lstm_func_.getAttrOfType<StringAttr>(kTFImplements).getValue(),
+      fused_ln_lstm_func_->getAttrOfType<StringAttr>(kTFImplements).getValue(),
       convert.GetCompositeOpName());
   EXPECT_EQ(fused_ln_lstm_func_.getNumArguments(), 5);
-  EXPECT_EQ(fused_ln_lstm_func_.getType().getNumResults(), 1);
+  EXPECT_EQ(fused_ln_lstm_func_.getFunctionType().getNumResults(), 1);
 
   auto it = fused_ln_lstm_func_.getBody().back().rbegin();
-  EXPECT_EQ(it->getName().getStringRef(), mlir::ReturnOp::getOperationName());
+  EXPECT_EQ(it->getName().getStringRef(),
+            mlir::func::ReturnOp::getOperationName());
   it++;
   it++;
   EXPECT_EQ(it->getName().getStringRef(),
@@ -233,23 +235,25 @@ TEST_F(LstmUtilsTest, ConvertLayerNormLSTMCellSimpleToFusedLSTM) {
   EXPECT_EQ(it->getNumOperands(), 24);
   EXPECT_EQ(it->getNumResults(), 1);
   // cifg = false, so input2input is not None.
-  EXPECT_FALSE(it->getOperand(1).getType().isa<NoneType>());
+  EXPECT_FALSE(mlir::isa<NoneType>(it->getOperand(1).getType()));
 
   // input layer norm
-  EXPECT_FALSE(it->getOperand(20).getType().isa<NoneType>());
+  EXPECT_FALSE(mlir::isa<NoneType>(it->getOperand(20).getType()));
+  EXPECT_EQ(mlir::cast<RankedTensorType>(it->getOperand(20).getType())
+                .getShape()
+                .size(),
+            1);
   EXPECT_EQ(
-      it->getOperand(20).getType().cast<RankedTensorType>().getShape().size(),
-      1);
-  EXPECT_EQ(it->getOperand(20).getType().cast<RankedTensorType>().getDimSize(0),
-            3);
+      mlir::cast<RankedTensorType>(it->getOperand(20).getType()).getDimSize(0),
+      3);
 
-  EXPECT_EQ(fused_ln_lstm_func_.getType().getNumResults(), 1);
-  auto output_types = fused_ln_lstm_func_.getType().getResults();
-  SmallVector<int64_t, 2> output_shape{1, -1};
-  EXPECT_EQ(output_types[0].cast<RankedTensorType>().getShape().size(),
+  EXPECT_EQ(fused_ln_lstm_func_.getFunctionType().getNumResults(), 1);
+  auto output_types = fused_ln_lstm_func_.getFunctionType().getResults();
+  SmallVector<int64_t, 2> output_shape{1, mlir::ShapedType::kDynamic};
+  EXPECT_EQ(mlir::cast<RankedTensorType>(output_types[0]).getShape().size(),
             output_shape.size());
   for (int i = 0; i < output_shape.size(); i++) {
-    EXPECT_EQ(output_types[0].cast<RankedTensorType>().getDimSize(i),
+    EXPECT_EQ(mlir::cast<RankedTensorType>(output_types[0]).getDimSize(i),
               output_shape[i]);
   }
 }

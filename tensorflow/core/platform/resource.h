@@ -16,15 +16,13 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PLATFORM_RESOURCE_H_
 #define TENSORFLOW_CORE_PLATFORM_RESOURCE_H_
 
-#include "tensorflow/core/platform/stringpiece.h"
+#include <memory>
+
+#include "xla/tsl/platform/resource.h"
 
 namespace tensorflow {
 
-// Tracks resource usage for tagged code paths.
-class ResourceTagger {
- public:
-  ResourceTagger(StringPiece key, StringPiece value);
-};
+using ::tsl::ResourceTagger;  // NOLINT(misc-unused-using-decls)
 
 }  // namespace tensorflow
 

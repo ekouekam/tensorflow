@@ -28,30 +28,30 @@ namespace tensorflow {
 namespace {
 
 template <DataType DT>
-Status HandleSliceToElement(const Tensor& parent, Tensor* element,
-                            int64 index) {
+absl::Status HandleSliceToElement(const Tensor& parent, Tensor* element,
+                                  int64_t index) {
   typedef typename EnumToDataType<DT>::Type T;
   DCHECK_NE(parent.dim_size(0), 0);
   DCHECK_GE(index, 0);
   if (element->NumElements() != (parent.NumElements() / parent.dim_size(0))) {
     TensorShape chip_shape = parent.shape();
     chip_shape.RemoveDim(0);
-    return errors::Internal(
+    return absl::InternalError(absl::StrCat(
         "HandleSliceToElement Cannot copy slice: number of elements does not "
         "match.  Shapes are: [element]: ",
         element->shape().DebugString(),
-        ", [parent slice]: ", chip_shape.DebugString());
+        ", [parent slice]: ", chip_shape.DebugString()));
   }
   auto parent_as_matrix = parent.flat_outer_dims<T>();
   element->flat<T>() = parent_as_matrix.chip(index, 0);
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace
 
-QueueBase::QueueBase(int32 capacity, const DataTypeVector& component_dtypes,
+QueueBase::QueueBase(int32_t capacity, const DataTypeVector& component_dtypes,
                      const std::vector<TensorShape>& component_shapes,
-                     const string& name)
+                     const std::string& name)
     : capacity_(capacity),
       component_dtypes_(component_dtypes),
       component_shapes_(component_shapes),
@@ -60,129 +60,131 @@ QueueBase::QueueBase(int32 capacity, const DataTypeVector& component_dtypes,
 
 QueueBase::~QueueBase() {}
 
-Status QueueBase::ValidateTupleCommon(const Tuple& tuple) const {
+absl::Status QueueBase::ValidateTupleCommon(const Tuple& tuple) const {
   if (tuple.size() != static_cast<size_t>(num_components())) {
-    return errors::InvalidArgument(
-        "Wrong number of components in tuple. Expected ", num_components(),
-        ", got ", tuple.size());
+    return absl::InvalidArgumentError(
+        absl::StrCat("Wrong number of components in tuple. Expected ",
+                     num_components(), ", got ", tuple.size()));
   }
   for (size_t i = 0; i < tuple.size(); ++i) {
     if (tuple[i].dtype() != component_dtypes_[i]) {
-      return errors::InvalidArgument(
-          "Type mismatch in tuple component ", i, ". Expected ",
-          DataTypeString(component_dtypes_[i]), ", got ",
-          DataTypeString(tuple[i].dtype()));
+      return absl::InvalidArgumentError(
+          absl::StrCat("Type mismatch in tuple component ", i, ". Expected ",
+                       DataTypeString(component_dtypes_[i]), ", got ",
+                       DataTypeString(tuple[i].dtype())));
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 // static
-string QueueBase::ShapeListString(const gtl::ArraySlice<TensorShape>& shapes) {
-  string result = "[";
+std::string QueueBase::ShapeListString(
+    const absl::Span<const TensorShape>& shapes) {
+  std::string result = "[";
   bool first = true;
   for (const TensorShape& shape : shapes) {
-    strings::StrAppend(&result, (first ? "" : ", "), shape.DebugString());
+    absl::StrAppend(&result, first ? "" : ", ", shape.DebugString());
     first = false;
   }
-  strings::StrAppend(&result, "]");
+  absl::StrAppend(&result, "]");
   return result;
 }
 
-Status QueueBase::MatchesNodeDefOp(const NodeDef& node_def,
-                                   const string& op) const {
+absl::Status QueueBase::MatchesNodeDefOp(const NodeDef& node_def,
+                                         const std::string& op) const {
   if (node_def.op() != op) {
-    return errors::InvalidArgument("Shared queue '", name_, "' has type '", op,
-                                   "' that does not match type of Node '",
-                                   node_def.name(), "': ", node_def.op());
+    return absl::InvalidArgumentError(
+        absl::StrCat("Shared queue '", name_, "' has type '", op,
+                     "' that does not match type of Node '", node_def.name(),
+                     "': ", node_def.op()));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status QueueBase::MatchesNodeDefCapacity(const NodeDef& node_def,
-                                         int32 capacity) const {
-  int32 requested_capacity = -1;
+absl::Status QueueBase::MatchesNodeDefCapacity(const NodeDef& node_def,
+                                               int32_t capacity) const {
+  int32_t requested_capacity = -1;
   TF_RETURN_IF_ERROR(GetNodeAttr(node_def, "capacity", &requested_capacity));
   if (requested_capacity < 0) requested_capacity = kUnbounded;
   if (requested_capacity != capacity) {
-    return errors::InvalidArgument("Shared queue '", name_, "' has capacity ",
-                                   capacity, " but requested capacity was ",
-                                   requested_capacity);
+    return absl::InvalidArgumentError(
+        absl::StrCat("Shared queue '", name_, "' has capacity ", capacity,
+                     " but requested capacity was ", requested_capacity));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status QueueBase::MatchesNodeDefTypes(const NodeDef& node_def) const {
+absl::Status QueueBase::MatchesNodeDefTypes(const NodeDef& node_def) const {
   DataTypeVector requested_dtypes;
   TF_RETURN_IF_ERROR(
       GetNodeAttr(node_def, "component_types", &requested_dtypes));
   if (requested_dtypes != component_dtypes_) {
-    return errors::InvalidArgument("Shared queue '", name_,
-                                   "' has component types ",
-                                   DataTypeSliceString(component_dtypes_),
-                                   " but requested component types were ",
-                                   DataTypeSliceString(requested_dtypes));
+    return absl::InvalidArgumentError(
+        absl::StrCat("Shared queue '", name_, "' has component types ",
+                     DataTypeSliceString(component_dtypes_),
+                     " but requested component types were ",
+                     DataTypeSliceString(requested_dtypes)));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status QueueBase::MatchesNodeDefShapes(const NodeDef& node_def) const {
+absl::Status QueueBase::MatchesNodeDefShapes(const NodeDef& node_def) const {
   std::vector<TensorShape> requested_shapes;
   TF_RETURN_IF_ERROR(GetNodeAttr(node_def, "shapes", &requested_shapes));
   if (requested_shapes != component_shapes_) {
-    return errors::InvalidArgument("Shared queue '", name_,
-                                   "' has component shapes ",
-                                   ShapeListString(component_shapes_),
-                                   " but requested component shapes were ",
-                                   ShapeListString(requested_shapes));
+    return absl::InvalidArgumentError(
+        absl::StrCat("Shared queue '", name_, "' has component shapes ",
+                     ShapeListString(component_shapes_),
+                     " but requested component shapes were ",
+                     ShapeListString(requested_shapes)));
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 // TODO(mrry): If these checks become a bottleneck, find a way to
 //   reduce the number of times that they are called.
-Status QueueBase::ValidateTuple(const Tuple& tuple) {
+absl::Status QueueBase::ValidateTuple(const Tuple& tuple) {
   TF_RETURN_IF_ERROR(ValidateTupleCommon(tuple));
   if (specified_shapes()) {
     for (size_t i = 0; i < tuple.size(); ++i) {
       if (!component_shapes_[i].IsSameSize(tuple[i].shape())) {
-        return errors::InvalidArgument(
-            "Shape mismatch in tuple component ", i, ". Expected ",
-            component_shapes_[i].DebugString(), ", got ",
-            tuple[i].shape().DebugString());
+        return absl::InvalidArgumentError(
+            absl::StrCat("Shape mismatch in tuple component ", i, ". Expected ",
+                         component_shapes_[i].DebugString(), ", got ",
+                         tuple[i].shape().DebugString()));
       }
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 // TODO(mrry): If these checks become a bottleneck, find a way to
 //   reduce the number of times that they are called.
-Status QueueBase::ValidateManyTuple(const Tuple& tuple) {
+absl::Status QueueBase::ValidateManyTuple(const Tuple& tuple) {
   TF_RETURN_IF_ERROR(ValidateTupleCommon(tuple));
-  const int64 batch_size = tuple[0].dim_size(0);
+  const int64_t batch_size = tuple[0].dim_size(0);
   if (specified_shapes()) {
     for (size_t i = 0; i < tuple.size(); ++i) {
       // Expected shape is [batch_size] + component_shapes_[i]
       const TensorShape expected_shape = ManyOutShape(i, batch_size);
       if (!expected_shape.IsSameSize(tuple[i].shape())) {
-        return errors::InvalidArgument("Shape mismatch in tuple component ", i,
-                                       ". Expected ",
-                                       expected_shape.DebugString(), ", got ",
-                                       tuple[i].shape().DebugString());
+        return absl::InvalidArgumentError(
+            absl::StrCat("Shape mismatch in tuple component ", i, ". Expected ",
+                         expected_shape.DebugString(), ", got ",
+                         tuple[i].shape().DebugString()));
       }
     }
   } else {
     for (size_t i = 1; i < tuple.size(); ++i) {
       if (tuple[i].dim_size(0) != batch_size) {
-        return errors::InvalidArgument(
+        return absl::InvalidArgumentError(absl::StrCat(
             "All input tensors must have the same size in the 0th ",
             "dimension. Component ", i, " has ", tuple[i].dim_size(0),
-            ", and should have ", batch_size);
+            ", and should have ", batch_size));
       }
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 void QueueBase::Cancel(Action action, CancellationManager* cancellation_manager,
@@ -200,10 +202,10 @@ void QueueBase::Cancel(Action action, CancellationManager* cancellation_manager,
           attempt.is_cancelled = true;
           if (action == kEnqueue) {
             attempt.context->SetStatus(
-                errors::Cancelled("Enqueue operation was cancelled"));
+                absl::CancelledError("Enqueue operation was cancelled"));
           } else {
             attempt.context->SetStatus(
-                errors::Cancelled("Dequeue operation was cancelled"));
+                absl::CancelledError("Dequeue operation was cancelled"));
           }
           std::swap(callback, attempt.done_callback);
         }
@@ -226,7 +228,7 @@ void QueueBase::CloseAndCancel() {
       if (!attempt.is_cancelled) {
         attempt.is_cancelled = true;
         attempt.context->SetStatus(
-            errors::Cancelled("Enqueue operation was cancelled"));
+            absl::CancelledError("Enqueue operation was cancelled"));
         callbacks.emplace_back(std::move(attempt.done_callback));
       }
     }
@@ -247,10 +249,10 @@ void QueueBase::Close(OpKernelContext* ctx, bool cancel_pending_enqueues,
       mutex_lock lock(mu_);
       enqueue_attempts_.emplace_back(
           0, callback, ctx, nullptr, CancellationManager::kInvalidToken,
-          [this](Attempt* attempt) EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+          [this](Attempt* attempt) TF_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
             if (closed_) {
-              attempt->context->SetStatus(
-                  errors::Cancelled("Queue '", name_, "' is already closed."));
+              attempt->context->SetStatus(absl::CancelledError(
+                  absl::StrCat("Queue '", name_, "' is already closed.")));
             } else {
               closed_ = true;
             }
@@ -334,14 +336,14 @@ void QueueBase::FlushUnlocked() {
   }
 }
 
-Status QueueBase::CopySliceToElement(const Tensor& parent, Tensor* element,
-                                     int64 index) {
+absl::Status QueueBase::CopySliceToElement(const Tensor& parent,
+                                           Tensor* element, int64_t index) {
   return batch_util::CopySliceToElement(parent, element, index);
 }
 
 /* static */
-Status QueueBase::CopyElementToSlice(const Tensor& element, Tensor* parent,
-                                     int64 index) {
+absl::Status QueueBase::CopyElementToSlice(const Tensor& element,
+                                           Tensor* parent, int64_t index) {
   return batch_util::CopyElementToSlice(element, parent, index);
 }
 

@@ -1,4 +1,4 @@
-/* Copyright 2016 The TensorFlow Authors All Rights Reserved.
+/* Copyright 2016 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,6 +14,8 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/profiler/internal/tfprof_node_show.h"
 
+#include <vector>
+
 namespace tensorflow {
 namespace tfprof {
 namespace {}
@@ -22,7 +24,7 @@ ShowNode::ShowNode(const TFGraphNode* node) : node(node), account(false) {
   ReInit(-1);
 }
 
-void ShowNode::ReInit(int64 step) {
+void ShowNode::ReInit(int64_t step) {
   mutable_proto()->set_name(name());
   mutable_proto()->clear_devices();
   if (!node->canonical_device().empty()) {
@@ -133,13 +135,13 @@ ShowMultiNode::ShowMultiNode(TFMultiGraphNode* node)
   ReInit(-1, {".*"});
 }
 
-bool ShowMultiNode::ReInit(int64 step,
-                           const std::vector<string>& type_regexes) {
+bool ShowMultiNode::ReInit(int64_t step,
+                           const std::vector<std::string>& type_regexes) {
   bool has_matched_type = node->SnapshotNodes(step, type_regexes);
 
   std::vector<ShowNode> snodes;
   mutable_proto()->mutable_graph_nodes()->Clear();
-  for (auto it : node->graph_nodes()) {
+  for (const auto& it : node->graph_nodes()) {
     ShowNode snode(it.second);
     snodes.push_back(snode);
     snodes.back().ReInit(step);

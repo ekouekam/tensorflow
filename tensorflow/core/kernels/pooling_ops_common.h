@@ -18,7 +18,12 @@ limitations under the License.
 
 #include <vector>
 
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#define EIGEN_USE_GPU
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
+#include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/numeric_op.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_shape.h"
@@ -40,12 +45,15 @@ typedef Eigen::GpuDevice GPUDevice;
 // A helper class to manage sizes and shapes for pooling operations.
 struct PoolParameters {
   // Updates context->status if there is an invalid input.
-  PoolParameters(OpKernelContext* context, const std::vector<int32>& ksize,
-                 const std::vector<int32>& stride, Padding padding,
+  // explicit_paddings has eight elements if padding==EXPLIICT, and zero
+  // elements otherwise.
+  PoolParameters(OpKernelContext* context, const std::vector<int32_t>& ksize,
+                 const std::vector<int32_t>& stride, Padding padding,
+                 std::vector<int64_t> explicit_paddings,
                  TensorFormat data_format, const TensorShape& tensor_in_shape);
 
   // Returns the shape of the output for "forward" pooling operations.
-  TensorShape forward_output_shape();
+  absl::Status forward_output_shape(TensorShape* shape);
 
   int depth;
 
@@ -61,12 +69,15 @@ struct PoolParameters {
   int col_stride;
   int depth_stride;
 
-  int64 out_height;
-  int64 out_width;
+  int64_t out_height;
+  int64_t out_width;
   int out_depth;
 
-  int64 pad_rows;
-  int64 pad_cols;
+  int64_t pad_top;
+  int64_t pad_bottom;
+  int64_t pad_left;
+  int64_t pad_right;
+
   int pad_depth;
 
   TensorFormat data_format;
@@ -79,64 +90,86 @@ template <typename Device, typename T>
 class MaxPoolingOp : public OpKernel {
  public:
   explicit MaxPoolingOp(OpKernelConstruction* context) : OpKernel(context) {
-    string data_format;
+    std::string data_format;
     auto status = context->GetAttr("data_format", &data_format);
     if (status.ok()) {
       OP_REQUIRES(context, FormatFromString(data_format, &data_format_),
-                  errors::InvalidArgument("Invalid data format"));
+                  absl::InvalidArgumentError("Invalid data format"));
       OP_REQUIRES(
           context, data_format_ == FORMAT_NHWC,
-          errors::InvalidArgument("Default MaxPoolingOp only supports NHWC ",
-                                  "on device type ",
-                                  DeviceTypeString(context->device_type())));
+          absl::InvalidArgumentError(absl::StrCat(
+              "Default MaxPoolingOp only supports NHWC ", "on device type ",
+              DeviceTypeString(context->device_type()))));
     } else {
       data_format_ = FORMAT_NHWC;
     }
     OP_REQUIRES_OK(context, context->GetAttr("ksize", &ksize_));
     OP_REQUIRES(context, ksize_.size() == 4,
-                errors::InvalidArgument("Sliding window ksize field must "
-                                        "specify 4 dimensions"));
-    for (int i = 0; i < ksize_.size(); ++i) {
-      OP_REQUIRES(context, ksize_[i] > 0,
-                  errors::InvalidArgument("Sliding window ksize for dimension ",
-                                          i, " was zero."));
-    }
+                absl::InvalidArgumentError("Sliding window ksize field must "
+                                           "specify 4 dimensions"));
+    OP_REQUIRES(
+        context,
+        ksize_[0] > 0 && ksize_[1] > 0 && ksize_[2] > 0 && ksize_[3] > 0,
+        absl::InvalidArgumentError(
+            absl::StrCat("Sliding window ksize must be positive. The "
+                         "specified or inferred ksize is: ",
+                         absl::StrJoin(ksize_, ","))));
     OP_REQUIRES_OK(context, context->GetAttr("strides", &stride_));
     OP_REQUIRES(context, stride_.size() == 4,
-                errors::InvalidArgument("Sliding window stride field must "
-                                        "specify 4 dimensions"));
+                absl::InvalidArgumentError("Sliding window stride field must "
+                                           "specify 4 dimensions"));
     OP_REQUIRES_OK(context, context->GetAttr("padding", &padding_));
+    if (padding_ == Padding::EXPLICIT) {
+      OP_REQUIRES_OK(
+          context, context->GetAttr("explicit_paddings", &explicit_paddings_));
+    }
     OP_REQUIRES(context, ksize_[0] == 1 && stride_[0] == 1,
-                errors::Unimplemented(
+                absl::UnimplementedError(
                     "Pooling is not yet supported on the batch dimension."));
   }
 
   void Compute(OpKernelContext* context) override {
     const Tensor& tensor_in = context->input(0);
-    PoolParameters params{context,  ksize_,      stride_,
-                          padding_, FORMAT_NHWC, tensor_in.shape()};
+    PoolParameters params{
+        context,     ksize_,           stride_, padding_, explicit_paddings_,
+        FORMAT_NHWC, tensor_in.shape()};
     if (!context->status().ok()) {
       return;
     }
 
     Tensor* output = nullptr;
+    TensorShape params_forward_output_shape;
+    OP_REQUIRES_OK(context,
+                   params.forward_output_shape(&params_forward_output_shape));
     OP_REQUIRES_OK(context, context->allocate_output(
-                                0, params.forward_output_shape(), &output));
+                                0, params_forward_output_shape, &output));
 
     if (params.depth_window > 1) {
       // Validate spec against the current implementation.  A
       // relaxation of these requirements would be ideal.
       OP_REQUIRES(context, params.depth % params.depth_window == 0,
-                  errors::Unimplemented(
+                  absl::UnimplementedError(
                       "Depthwise max pooling requires "
                       "the depth window to evenly divide the input depth."));
+      OP_REQUIRES(context, params.depth_window == params.depth_stride,
+                  absl::UnimplementedError(
+                      "Depthwise max pooling requires "
+                      "the depth window to equal the depth stride."));
       OP_REQUIRES(
-          context, params.depth_window == params.depth_stride,
-          errors::Unimplemented("Depthwise max pooling requires "
-                                "the depth window to equal the depth stride."));
+          context, padding_ != EXPLICIT,
+          absl::UnimplementedError("Depthwise max pooling does not support "
+                                   "explicit padding."));
 
       DepthwiseMaxPool(context, output, tensor_in, params);
     } else {
+      // MaxPoolingOp is only called on the GPU when the eigen_tensor label
+      // is used. In this case, explicit padding is not supported
+      if (std::is_same<Device, GPUDevice>::value &&
+          padding_ == Padding::EXPLICIT) {
+        context->SetStatus(absl::UnimplementedError(
+            "MaxPoolingOp does not support explicit padding."));
+        return;
+      }
       SpatialMaxPool(context, output, tensor_in, params, padding_);
     }
   }
@@ -161,6 +194,9 @@ class MaxPoolingOp : public OpKernel {
   void SpatialMaxPool(OpKernelContext* context, Tensor* output,
                       const Tensor& tensor_in, const PoolParameters& params,
                       const Padding& padding) {
+    if (output->NumElements() == 0) {
+      return;
+    }
     // On GPU, use Eigen's Spatial Max Pooling.  On CPU, use an
     // EigenMatrix version that is currently faster than Eigen's
     // Spatial MaxPooling implementation.
@@ -199,49 +235,50 @@ class MaxPoolingOp : public OpKernel {
       // tensor_in_as_matrix,
       //    and updates the corresponding column(s) in output_as_matrix with the
       //    max value.
-      auto shard = [&params, &in_mat, &out_mat](int64 start, int64 limit) {
-        const int32 in_rows = params.tensor_in_rows;
-        const int32 in_cols = params.tensor_in_cols;
-        const int32 pad_rows = params.pad_rows;
-        const int32 pad_cols = params.pad_cols;
-        const int32 window_rows = params.window_rows;
-        const int32 window_cols = params.window_cols;
-        const int32 row_stride = params.row_stride;
-        const int32 col_stride = params.col_stride;
-        const int32 out_height = params.out_height;
-        const int32 out_width = params.out_width;
+      auto shard = [&params, &in_mat, &out_mat](int64_t start, int64_t limit) {
+        const int32_t in_rows = params.tensor_in_rows;
+        const int32_t in_cols = params.tensor_in_cols;
+        const int32_t pad_top = params.pad_top;
+        const int32_t pad_left = params.pad_left;
+        const int32_t window_rows = params.window_rows;
+        const int32_t window_cols = params.window_cols;
+        const int32_t row_stride = params.row_stride;
+        const int32_t col_stride = params.col_stride;
+        const int32_t out_height = params.out_height;
+        const int32_t out_width = params.out_width;
 
         {
           // Initializes the output tensor with MIN<T>.
-          const int32 output_image_size = out_height * out_width * params.depth;
+          const int32_t output_image_size =
+              out_height * out_width * params.depth;
           EigenMatrixMap out_shard(out_mat.data() + start * output_image_size,
                                    1, (limit - start) * output_image_size);
           out_shard.setConstant(Eigen::NumTraits<T>::lowest());
         }
 
-        for (int32 b = start; b < limit; ++b) {
-          const int32 out_offset_batch = b * out_height;
-          for (int32 h = 0; h < in_rows; ++h) {
-            for (int32 w = 0; w < in_cols; ++w) {
+        for (int32_t b = start; b < limit; ++b) {
+          const int32_t out_offset_batch = b * out_height;
+          for (int32_t h = 0; h < in_rows; ++h) {
+            for (int32_t w = 0; w < in_cols; ++w) {
               // (h_start, h_end) * (w_start, w_end) is the range that the input
               // vector projects to.
-              const int32 hpad = h + pad_rows;
-              const int32 wpad = w + pad_cols;
-              const int32 h_start = (hpad < window_rows)
-                                        ? 0
-                                        : (hpad - window_rows) / row_stride + 1;
-              const int32 h_end = std::min(hpad / row_stride + 1, out_height);
-              const int32 w_start = (wpad < window_cols)
-                                        ? 0
-                                        : (wpad - window_cols) / col_stride + 1;
-              const int32 w_end = std::min(wpad / col_stride + 1, out_width);
+              const int32_t hpad = h + pad_top;
+              const int32_t wpad = w + pad_left;
+              const int32_t h_start =
+                  (hpad < window_rows) ? 0
+                                       : (hpad - window_rows) / row_stride + 1;
+              const int32_t h_end = std::min(hpad / row_stride + 1, out_height);
+              const int32_t w_start =
+                  (wpad < window_cols) ? 0
+                                       : (wpad - window_cols) / col_stride + 1;
+              const int32_t w_end = std::min(wpad / col_stride + 1, out_width);
               // compute elementwise max
-              const int32 in_offset = (b * in_rows + h) * in_cols + w;
-              for (int32 ph = h_start; ph < h_end; ++ph) {
-                const int32 out_offset_base =
+              const int32_t in_offset = (b * in_rows + h) * in_cols + w;
+              for (int32_t ph = h_start; ph < h_end; ++ph) {
+                const int32_t out_offset_base =
                     (out_offset_batch + ph) * out_width;
-                for (int32 pw = w_start; pw < w_end; ++pw) {
-                  const int32 out_offset = out_offset_base + pw;
+                for (int32_t pw = w_start; pw < w_end; ++pw) {
+                  const int32_t out_offset = out_offset_base + pw;
                   out_mat.col(out_offset) =
                       out_mat.col(out_offset).cwiseMax(in_mat.col(in_offset));
                 }
@@ -253,16 +290,17 @@ class MaxPoolingOp : public OpKernel {
 
       // TODO(andydavis) Consider sharding across batch x rows x cols.
       // TODO(andydavis) Consider a higher resolution shard cost model.
-      const int64 shard_cost =
+      const int64_t shard_cost =
           params.tensor_in_rows * params.tensor_in_cols * params.depth;
       Shard(worker_threads.num_threads, worker_threads.workers,
             params.tensor_in_batch, shard_cost, shard);
     }
   }
 
-  std::vector<int32> ksize_;
-  std::vector<int32> stride_;
+  std::vector<int32_t> ksize_;
+  std::vector<int32_t> stride_;
   Padding padding_;
+  std::vector<int64_t> explicit_paddings_;
   TensorFormat data_format_;
 };
 
@@ -275,17 +313,16 @@ struct LaunchMaxPoolingNoMask_NCHW_VECT_C<Eigen::GpuDevice> {
   static void launch(OpKernelContext* context, const PoolParameters& params,
                      const Tensor& input, Tensor* output) {
 #if GOOGLE_CUDA
-    bool status = functor::MaxPoolForwardNoMask_NCHW_VECT_C()(
-        reinterpret_cast<const int32*>(input.flat<qint8>().data()),
+    absl::Status status = functor::MaxPoolForwardNoMask_NCHW_VECT_C()(
+        reinterpret_cast<const int32_t*>(input.flat<qint8>().data()),
         params.tensor_in_batch, params.tensor_in_rows, params.tensor_in_cols,
         params.depth, params.out_height, params.out_width, params.window_rows,
         params.window_cols, params.row_stride, params.col_stride,
-        params.pad_rows, params.pad_cols,
-        reinterpret_cast<int32*>(output->flat<qint8>().data()),
+        params.pad_top, params.pad_left,
+        reinterpret_cast<int32_t*>(output->flat<qint8>().data()),
         context->eigen_gpu_device());
-    if (!status) {
-      context->SetStatus(errors::Internal(
-          "Failed launching LaunchMaxPoolingNoMask_NCHW_VECT_C"));
+    if (!status.ok()) {
+      context->SetStatus(status);
     }
 #else
     // ROCm TODO: add support __vmaxs4 on ROCm
@@ -300,31 +337,35 @@ template <typename Device, typename T>
 class MaxPoolingV2Op : public OpKernel {
  public:
   explicit MaxPoolingV2Op(OpKernelConstruction* context) : OpKernel(context) {
-    string data_format;
+    std::string data_format;
     auto status = context->GetAttr("data_format", &data_format);
     if (status.ok()) {
       OP_REQUIRES(context, FormatFromString(data_format, &data_format_),
-                  errors::InvalidArgument("Invalid data format"));
+                  absl::InvalidArgumentError("Invalid data format"));
       OP_REQUIRES(
           context,
           data_format_ == FORMAT_NHWC || data_format_ == FORMAT_NCHW_VECT_C,
-          errors::InvalidArgument(
+          absl::InvalidArgumentError(absl::StrCat(
               "MaxPoolingV2Op only supports NHWC or NCHW_VECT_C. Got: ",
-              data_format));
+              data_format)));
     } else {
       data_format_ = FORMAT_NHWC;
     }
     if (context->num_inputs() == 1) {
       OP_REQUIRES_OK(context, context->GetAttr("ksize", &ksize_));
       OP_REQUIRES(context, ksize_.size() == 4,
-                  errors::InvalidArgument("Sliding window ksize field must "
-                                          "specify 4 dimensions"));
+                  absl::InvalidArgumentError("Sliding window ksize field must "
+                                             "specify 4 dimensions"));
+      OP_REQUIRES(
+          context,
+          ksize_[0] > 0 && ksize_[1] > 0 && ksize_[2] > 0 && ksize_[3] > 0,
+          absl::InvalidArgumentError("Sliding window ksize must be positive."));
       OP_REQUIRES_OK(context, context->GetAttr("strides", &stride_));
       OP_REQUIRES(context, stride_.size() == 4,
-                  errors::InvalidArgument("Sliding window stride field must "
-                                          "specify 4 dimensions"));
+                  absl::InvalidArgumentError("Sliding window stride field must "
+                                             "specify 4 dimensions"));
       OP_REQUIRES(context, ksize_[0] == 1 && stride_[0] == 1,
-                  errors::Unimplemented(
+                  absl::UnimplementedError(
                       "Pooling is not yet supported on the batch dimension."));
     }
     OP_REQUIRES_OK(context, context->GetAttr("padding", &padding_));
@@ -333,52 +374,65 @@ class MaxPoolingV2Op : public OpKernel {
   void Compute(OpKernelContext* context) override {
     const Tensor& tensor_in = context->input(0);
 
-    std::vector<int32> ksize = ksize_;
-    std::vector<int32> stride = stride_;
+    std::vector<int32_t> ksize = ksize_;
+    std::vector<int32_t> stride = stride_;
 
     if (context->num_inputs() != 1) {
       const Tensor& tensor_ksize = context->input(1);
-      auto value_ksize = tensor_ksize.flat<int32>();
+      auto value_ksize = tensor_ksize.flat<int32_t>();
       ksize.resize(tensor_ksize.shape().num_elements());
       std::copy_n(&value_ksize(0), ksize.size(), ksize.begin());
 
       const Tensor& tensor_stride = context->input(2);
-      auto value_stride = tensor_stride.flat<int32>();
+      auto value_stride = tensor_stride.flat<int32_t>();
       stride.resize(tensor_stride.shape().num_elements());
       std::copy_n(&value_stride(0), stride.size(), stride.begin());
     }
 
     OP_REQUIRES(context, ksize.size() == 4,
-                errors::InvalidArgument("Sliding window ksize field must "
-                                        "specify 4 dimensions"));
+                absl::InvalidArgumentError("Sliding window ksize field must "
+                                           "specify 4 dimensions"));
+    OP_REQUIRES(
+        context, ksize[0] > 0 && ksize[1] > 0 && ksize[2] > 0 && ksize[3] > 0,
+        absl::InvalidArgumentError("Sliding window ksize must be positive."));
     OP_REQUIRES(context, stride.size() == 4,
-                errors::InvalidArgument("Sliding window stride field must "
-                                        "specify 4 dimensions"));
+                absl::InvalidArgumentError("Sliding window stride field must "
+                                           "specify 4 dimensions"));
     OP_REQUIRES(context, ksize[0] == 1 && stride[0] == 1,
-                errors::Unimplemented(
+                absl::UnimplementedError(
                     "Pooling is not yet supported on the batch dimension."));
 
-    PoolParameters params{context,  ksize,        stride,
-                          padding_, data_format_, tensor_in.shape()};
+    PoolParameters params{
+        context,
+        ksize,
+        stride,
+        padding_,
+        /*explicit_paddings=*/{},
+        data_format_,
+        tensor_in.shape(),
+    };
     if (!context->status().ok()) {
       return;
     }
 
     Tensor* output = nullptr;
+    TensorShape params_forward_output_shape;
+    OP_REQUIRES_OK(context,
+                   params.forward_output_shape(&params_forward_output_shape));
     OP_REQUIRES_OK(context, context->allocate_output(
-                                0, params.forward_output_shape(), &output));
+                                0, params_forward_output_shape, &output));
 
     if (params.depth_window > 1) {
       // Validate spec against the current implementation.  A
       // relaxation of these requirements would be ideal.
       OP_REQUIRES(context, params.depth % params.depth_window == 0,
-                  errors::Unimplemented(
+                  absl::UnimplementedError(
                       "Depthwise max pooling requires "
                       "the depth window to evenly divide the input depth."));
-      OP_REQUIRES(
-          context, params.depth_window == params.depth_stride,
-          errors::Unimplemented("Depthwise max pooling requires "
-                                "the depth window to equal the depth stride."));
+      OP_REQUIRES(context, params.depth_window == params.depth_stride,
+                  absl::UnimplementedError(
+                      "Depthwise max pooling requires "
+                      "the depth window to equal the depth stride."));
 
       DepthwiseMaxPool(context, output, tensor_in, params);
     } else {
@@ -406,6 +460,9 @@ class MaxPoolingV2Op : public OpKernel {
   void SpatialMaxPool(OpKernelContext* context, Tensor* output,
                       const Tensor& tensor_in, const PoolParameters& params,
                       const Padding& padding) {
+    if (output->NumElements() == 0) {
+      return;
+    }
     // On GPU, use Eigen's Spatial Max Pooling.  On CPU, use an
     // EigenMatrix version that is currently faster than Eigen's
     // Spatial MaxPooling implementation.
@@ -452,49 +509,50 @@ class MaxPoolingV2Op : public OpKernel {
       // tensor_in_as_matrix,
       //    and updates the corresponding column(s) in output_as_matrix with the
       //    max value.
-      auto shard = [&params, &in_mat, &out_mat](int64 start, int64 limit) {
-        const int32 in_rows = params.tensor_in_rows;
-        const int32 in_cols = params.tensor_in_cols;
-        const int32 pad_rows = params.pad_rows;
-        const int32 pad_cols = params.pad_cols;
-        const int32 window_rows = params.window_rows;
-        const int32 window_cols = params.window_cols;
-        const int32 row_stride = params.row_stride;
-        const int32 col_stride = params.col_stride;
-        const int32 out_height = params.out_height;
-        const int32 out_width = params.out_width;
+      auto shard = [&params, &in_mat, &out_mat](int64_t start, int64_t limit) {
+        const int32_t in_rows = params.tensor_in_rows;
+        const int32_t in_cols = params.tensor_in_cols;
+        const int32_t pad_top = params.pad_top;
+        const int32_t pad_left = params.pad_left;
+        const int32_t window_rows = params.window_rows;
+        const int32_t window_cols = params.window_cols;
+        const int32_t row_stride = params.row_stride;
+        const int32_t col_stride = params.col_stride;
+        const int32_t out_height = params.out_height;
+        const int32_t out_width = params.out_width;
 
         {
           // Initializes the output tensor with MIN<T>.
-          const int32 output_image_size = out_height * out_width * params.depth;
+          const int32_t output_image_size =
+              out_height * out_width * params.depth;
           EigenMatrixMap out_shard(out_mat.data() + start * output_image_size,
                                    1, (limit - start) * output_image_size);
           out_shard.setConstant(Eigen::NumTraits<T>::lowest());
         }
 
-        for (int32 b = start; b < limit; ++b) {
-          const int32 out_offset_batch = b * out_height;
-          for (int32 h = 0; h < in_rows; ++h) {
-            for (int32 w = 0; w < in_cols; ++w) {
+        for (int32_t b = start; b < limit; ++b) {
+          const int32_t out_offset_batch = b * out_height;
+          for (int32_t h = 0; h < in_rows; ++h) {
+            for (int32_t w = 0; w < in_cols; ++w) {
               // (h_start, h_end) * (w_start, w_end) is the range that the input
               // vector projects to.
-              const int32 hpad = h + pad_rows;
-              const int32 wpad = w + pad_cols;
-              const int32 h_start = (hpad < window_rows)
-                                        ? 0
-                                        : (hpad - window_rows) / row_stride + 1;
-              const int32 h_end = std::min(hpad / row_stride + 1, out_height);
-              const int32 w_start = (wpad < window_cols)
-                                        ? 0
-                                        : (wpad - window_cols) / col_stride + 1;
-              const int32 w_end = std::min(wpad / col_stride + 1, out_width);
+              const int32_t hpad = h + pad_top;
+              const int32_t wpad = w + pad_left;
+              const int32_t h_start =
+                  (hpad < window_rows) ? 0
+                                       : (hpad - window_rows) / row_stride + 1;
+              const int32_t h_end = std::min(hpad / row_stride + 1, out_height);
+              const int32_t w_start =
+                  (wpad < window_cols) ? 0
+                                       : (wpad - window_cols) / col_stride + 1;
+              const int32_t w_end = std::min(wpad / col_stride + 1, out_width);
               // compute elementwise max
-              const int32 in_offset = (b * in_rows + h) * in_cols + w;
-              for (int32 ph = h_start; ph < h_end; ++ph) {
-                const int32 out_offset_base =
+              const int32_t in_offset = (b * in_rows + h) * in_cols + w;
+              for (int32_t ph = h_start; ph < h_end; ++ph) {
+                const int32_t out_offset_base =
                     (out_offset_batch + ph) * out_width;
-                for (int32 pw = w_start; pw < w_end; ++pw) {
-                  const int32 out_offset = out_offset_base + pw;
+                for (int32_t pw = w_start; pw < w_end; ++pw) {
+                  const int32_t out_offset = out_offset_base + pw;
                   out_mat.col(out_offset) =
                       out_mat.col(out_offset).cwiseMax(in_mat.col(in_offset));
                 }
@@ -506,15 +564,15 @@ class MaxPoolingV2Op : public OpKernel {
 
       // TODO(andydavis) Consider sharding across batch x rows x cols.
       // TODO(andydavis) Consider a higher resolution shard cost model.
-      const int64 shard_cost =
+      const int64_t shard_cost =
           params.tensor_in_rows * params.tensor_in_cols * params.depth;
       Shard(worker_threads.num_threads, worker_threads.workers,
             params.tensor_in_batch, shard_cost, shard);
     }
   }
 
-  std::vector<int32> ksize_;
-  std::vector<int32> stride_;
+  std::vector<int32_t> ksize_;
+  std::vector<int32_t> stride_;
   Padding padding_;
   TensorFormat data_format_;
 };
@@ -523,6 +581,9 @@ template <typename Device, typename T>
 void SpatialAvgPool(OpKernelContext* context, Tensor* output,
                     const Tensor& input, const PoolParameters& params,
                     const Padding& padding) {
+  if (output->NumElements() == 0) {
+    return;
+  }
   typedef Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
       ConstEigenMatrixMap;
   typedef Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
@@ -531,13 +592,13 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
   auto in_flat = input.flat<T>();
   auto out_flat = output->flat<T>();
 
-  auto shard = [&params, &in_flat, &out_flat](int64 start, int64 limit) {
+  auto shard = [&params, &in_flat, &out_flat](int64_t start, int64_t limit) {
     // Calculate indices for this shards chunk of work.
-    const int64 input_image_size =
+    const int64_t input_image_size =
         params.tensor_in_rows * params.tensor_in_cols * params.depth;
-    const int64 output_image_size =
+    const int64_t output_image_size =
         params.out_width * params.out_height * params.depth;
-    const int64 shard_batch_size = limit - start;
+    const int64_t shard_batch_size = limit - start;
 
     ConstEigenMatrixMap in_mat(
         in_flat.data() + start * input_image_size, params.depth,
@@ -567,8 +628,8 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
         for (int w = 0; w < params.tensor_in_cols; ++w) {
           // (h_start, h_end) * (w_start, w_end) is the range that the input
           // vector projects to.
-          const int hpad = h + params.pad_rows;
-          const int wpad = w + params.pad_cols;
+          const int hpad = h + params.pad_top;
+          const int wpad = w + params.pad_left;
           const int h_start =
               (hpad < params.window_rows)
                   ? 0
@@ -600,14 +661,14 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
     out_mat.array().rowwise() /= out_count.transpose().array();
   };
 
-  const int64 work_unit_size =
+  const int64_t work_unit_size =
       params.tensor_in_rows * params.tensor_in_cols * params.depth;
   // NOTE: Constants in calculation below were estimated based on benchmarking.
   // Nanoseconds/work_unit for benchmarks ranged from 0.01 to 0.001, and
   // so the factor 0.01 (i.e. 1/100) with a max of 10000, was chosen to limit
-  // the work unit cost to an operating range in which it emperically performed
+  // the work unit cost to an operating range in which it empirically performed
   // best.
-  const int64 work_unit_cost = std::max(int64{10000}, work_unit_size / 100);
+  const int64_t work_unit_cost = std::max(int64_t{10000}, work_unit_size / 100);
   const DeviceBase::CpuWorkerThreads& worker_threads =
       *(context->device()->tensorflow_cpu_worker_threads());
   Shard(worker_threads.num_threads, worker_threads.workers,

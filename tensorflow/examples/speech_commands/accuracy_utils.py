@@ -13,10 +13,6 @@
 # limitations under the License.
 # ==============================================================================
 """Utils for getting accuracy statistics."""
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import numpy as np
 import tensorflow as tf
 
@@ -122,8 +118,10 @@ class StreamingAccuracyStats(object):
         if ground_truth_time < earliest_time:
           continue
         ground_truth_label = ground_truth[0]
-        if (ground_truth_label == found_label and
-            has_gt_matched.count(ground_truth_time) == 0):
+        if (
+            ground_truth_label == found_label
+            and ground_truth_time not in has_gt_matched
+        ):
           self._how_many_c += 1
         else:
           self._how_many_w += 1
@@ -137,14 +135,16 @@ class StreamingAccuracyStats(object):
   def print_accuracy_stats(self):
     """Write a human-readable description of the statistics to stdout."""
     if self._how_many_gt == 0:
-      tf.logging.info('No ground truth yet, {}false positives'.format(
+      tf.compat.v1.logging.info('No ground truth yet, {}false positives'.format(
           self._how_many_fp))
     else:
       any_match_percentage = self._how_many_gt_matched / self._how_many_gt * 100
       correct_match_percentage = self._how_many_c / self._how_many_gt * 100
       wrong_match_percentage = self._how_many_w / self._how_many_gt * 100
       false_positive_percentage = self._how_many_fp / self._how_many_gt * 100
-      tf.logging.info('{:.1f}% matched, {:.1f}% correct, {:.1f}% wrong, '
-                      '{:.1f}% false positive'.format(
-                          any_match_percentage, correct_match_percentage,
-                          wrong_match_percentage, false_positive_percentage))
+      tf.compat.v1.logging.info(
+          '{:.1f}% matched, {:.1f}% correct, {:.1f}% wrong, '
+          '{:.1f}% false positive'.format(any_match_percentage,
+                                          correct_match_percentage,
+                                          wrong_match_percentage,
+                                          false_positive_percentage))

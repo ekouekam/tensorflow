@@ -1,0 +1,604 @@
+# Copyright 2020 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Tests for tf numpy mathematical methods."""
+
+import itertools
+
+from absl.testing import parameterized
+import numpy as np
+
+from tensorflow.python.eager import def_function
+from tensorflow.python.framework import errors
+from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor
+from tensorflow.python.ops.numpy_ops import np_array_ops
+from tensorflow.python.ops.numpy_ops import np_arrays
+from tensorflow.python.ops.numpy_ops import np_math_ops
+from tensorflow.python.platform import test
+
+
+class MathTest(test.TestCase, parameterized.TestCase):
+
+  def setUp(self):
+    super(MathTest, self).setUp()
+    self.array_transforms = [
+        lambda x: x,  # Identity,
+        ops.convert_to_tensor,
+        np.array,
+        lambda x: np.array(x, dtype=np.float32),
+        lambda x: np.array(x, dtype=np.float64),
+        np_array_ops.array,
+        lambda x: np_array_ops.array(x, dtype=np.float32),
+        lambda x: np_array_ops.array(x, dtype=np.float64),
+    ]
+    self.types = [np.int32, np.int64, np.float32, np.float64]
+
+  def _testBinaryOp(self,
+                    math_fun,
+                    np_fun,
+                    name,
+                    operands=None,
+                    extra_operands=None,
+                    check_promotion=True,
+                    check_promotion_result_type=True):
+
+    def run_test(a, b):
+      for fn in self.array_transforms:
+        arg1 = fn(a)
+        arg2 = fn(b)
+        self.match(
+            math_fun(arg1, arg2),
+            np_fun(arg1, arg2),
+            msg='{}({}, {})'.format(name, arg1, arg2))
+      # Tests type promotion
+      for type_a in self.types:
+        for type_b in self.types:
+          if not check_promotion and type_a != type_b:
+            continue
+          arg1 = np_array_ops.array(a, dtype=type_a)
+          arg2 = np_array_ops.array(b, dtype=type_b)
+          self.match(
+              math_fun(arg1, arg2),
+              np_fun(arg1, arg2),
+              msg='{}({}, {})'.format(name, arg1, arg2),
+              check_dtype=check_promotion_result_type)
+
+    if operands is None:
+      operands = [(5, 2), (5, [2, 3]), (5, [[2, 3], [6, 7]]), ([1, 2, 3], 7),
+                  ([1, 2, 3], [5, 6, 7])]
+    for operand1, operand2 in operands:
+      run_test(operand1, operand2)
+    if extra_operands is not None:
+      for operand1, operand2 in extra_operands:
+        run_test(operand1, operand2)
+
+  def testDot(self):
+    extra_operands = [([1, 2], [[5, 6, 7], [8, 9, 10]]),
+                      (np.arange(2 * 3 * 5).reshape([2, 3, 5]).tolist(),
+                       np.arange(5 * 7 * 11).reshape([7, 5, 11]).tolist())]
+    return self._testBinaryOp(
+        np_math_ops.dot, np.dot, 'dot', extra_operands=extra_operands)
+
+  def testMinimum(self):
+    # The numpy version has strange result type when promotion happens,
+    # so set check_promotion_result_type to False.
+    return self._testBinaryOp(
+        np_math_ops.minimum,
+        np.minimum,
+        'minimum',
+        check_promotion_result_type=False)
+
+  def testMaximum(self):
+    # The numpy version has strange result type when promotion happens,
+    # so set check_promotion_result_type to False.
+    return self._testBinaryOp(
+        np_math_ops.maximum,
+        np.maximum,
+        'maximum',
+        check_promotion_result_type=False)
+
+  def testMatmul(self):
+    operands = [([[1, 2]], [[3, 4, 5], [6, 7, 8]])]
+    return self._testBinaryOp(
+        np_math_ops.matmul, np.matmul, 'matmul', operands=operands)
+
+  def testMatmulError(self):
+    with self.assertRaisesRegex(ValueError, r''):
+      np_math_ops.matmul(
+          np_array_ops.ones([], np.int32), np_array_ops.ones([2, 3], np.int32))
+    with self.assertRaisesRegex(ValueError, r''):
+      np_math_ops.matmul(
+          np_array_ops.ones([2, 3], np.int32), np_array_ops.ones([], np.int32))
+
+  def testVDot(self):
+    operands = [([[1, 2], [3, 4]], [[3, 4], [6, 7]]),
+                ([[1, 2], [3, 4]], [3, 4, 6, 7])]
+    return self._testBinaryOp(
+        np_math_ops.vdot, np.vdot, 'vdot', operands=operands)
+
+  def testLcm(self):
+    a = np_array_ops.array(6, dtype=np.int8)
+    b = np_array_ops.array(22, dtype=np.int8)
+    res_tf = np_math_ops.lcm(a, b)
+    res_np = np.lcm(np.array(a), np.array(b))
+    self.assertEqual(res_tf, res_np)
+
+  def _testUnaryOp(self, math_fun, np_fun, name):
+
+    def run_test(a):
+      for fn in self.array_transforms:
+        arg1 = fn(a)
+        self.match(
+            math_fun(arg1), np_fun(arg1), msg='{}({})'.format(name, arg1))
+
+    run_test(5)
+    run_test([2, 3])
+    run_test([[2, -3], [-6, 7]])
+
+  def testLog(self):
+    self._testUnaryOp(np_math_ops.log, np.log, 'log')
+
+  def testExp(self):
+    self._testUnaryOp(np_math_ops.exp, np.exp, 'exp')
+
+  def testTanh(self):
+    self._testUnaryOp(np_math_ops.tanh, np.tanh, 'tanh')
+
+  def testSqrt(self):
+    self._testUnaryOp(np_math_ops.sqrt, np.sqrt, 'sqrt')
+
+  def testAngle(self):
+    # The result must keep the dtype of the argument. Building the real-input
+    # branch out of Python scalars made it float32 for every real dtype, which
+    # for float64 also cost precision.
+    for dtype in [np.float16, np.float32, np.float64]:
+      arg = np.array([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=dtype)
+      self.match(
+          np_math_ops.angle(arg), np.angle(arg), msg='angle({})'.format(arg)
+      )
+      self.match(
+          np_math_ops.angle(arg, deg=True),
+          np.angle(arg, deg=True),
+          msg='angle({}, deg=True)'.format(arg),
+      )
+
+    for dtype in [np.complex64, np.complex128]:
+      arg = np.array([1 + 2j, -1 - 2j, 0j], dtype=dtype)
+      self.match(
+          np_math_ops.angle(arg), np.angle(arg), msg='angle({})'.format(arg)
+      )
+
+    # An integer argument is promoted to the default float type.
+    arg = np.array([-3, 0, 3], dtype=np.int32)
+    self.match(np_math_ops.angle(arg), np.angle(arg), msg='angle(int32)')
+
+  def testHypot(self):
+    self._testBinaryOp(np_math_ops.hypot, np.hypot, 'hypot')
+
+  def testHypotLargeFiniteNoOverflow(self):
+    # Regression for large finite float64 inputs that overflow the naive
+    # sqrt(x*x + y*y) formulation (tensorflow/tensorflow#124774).
+    x = np.array([1e200, 1e300, 1e308, 1e200, 0.0, -1e200], dtype=np.float64)
+    y = np.array([1e200, 1e300, 1e308, 1.0, 1e300, -1e200], dtype=np.float64)
+    actual = np_math_ops.hypot(x, y)
+    expected = np.hypot(x, y)
+    self.assertTrue(np.all(np.isfinite(actual)))
+    self.assertTrue(np.all(np.isfinite(expected)))
+    self.match(actual, expected, msg='hypot large finite')
+
+  def testHypotSpecialCases(self):
+    x = np.array([np.inf, -np.inf, np.nan, np.inf, 0.0, -3.0], dtype=np.float64)
+    y = np.array([np.nan, np.nan, np.inf, 5.0, 0.0, -4.0], dtype=np.float64)
+    actual = np_math_ops.hypot(x, y)
+    expected = np.hypot(x, y)
+    np.testing.assert_equal(actual.tolist(), expected.tolist())
+
+  def match(self, actual, expected, msg='', check_dtype=True):
+    self.assertIsInstance(actual, np_arrays.ndarray)
+    if check_dtype:
+      self.assertEqual(
+          actual.dtype, expected.dtype,
+          'Dtype mismatch.\nActual: {}\nExpected: {}\n{}'.format(
+              actual.dtype.as_numpy_dtype, expected.dtype, msg))
+    self.assertEqual(
+        actual.shape, expected.shape,
+        'Shape mismatch.\nActual: {}\nExpected: {}\n{}'.format(
+            actual.shape, expected.shape, msg))
+    np.testing.assert_allclose(actual.tolist(), expected.tolist(), rtol=1e-6)
+
+  def testArgsort(self):
+    self._testUnaryOp(np_math_ops.argsort, np.argsort, 'argsort')
+
+    # Test stability
+    r = np.arange(100)
+    a = np.zeros(100)
+    np.testing.assert_equal(np_math_ops.argsort(a, kind='stable'), r)
+
+    def testArgsortRaisesErrorForComplexDtypes(self):
+      """Test that argsort raises TypeError for complex64 and complex128."""
+      complex64_array = np.array([1 + 2j, 3 + 4j, 5 + 6j], dtype=np.complex64)
+      with self.assertRaisesRegex(
+          TypeError, 'argsort does not support complex64/complex128 dtypes'
+      ):
+        np_math_ops.argsort(complex64_array)
+
+      complex128_array = np.array([1 + 2j, 3 + 4j, 5 + 6j], dtype=np.complex128)
+      with self.assertRaisesRegex(
+          TypeError, 'argsort does not support complex64/complex128 dtypes'
+      ):
+        np_math_ops.argsort(complex128_array)
+
+  def testArgMaxArgMin(self):
+    data = [
+        0,
+        5,
+        [1],
+        [1, 2, 3],
+        [[1, 2, 3]],
+        [[4, 6], [7, 8]],
+        [[[4, 6], [9, 10]], [[7, 8], [12, 34]]],
+    ]
+    for fn, d in itertools.product(self.array_transforms, data):
+      arr = fn(d)
+      self.match(np_math_ops.argmax(arr), np.argmax(arr))
+      self.match(np_math_ops.argmin(arr), np.argmin(arr))
+      if hasattr(arr, 'shape'):
+        ndims = len(arr.shape)
+      else:
+        ndims = np_array_ops.array(arr, copy=False).ndim
+      if ndims == 0:
+        # Numpy flattens the scalar ndarray and treats it as a 1-d array of
+        # size 1.
+        ndims = 1
+      for axis in range(-ndims, ndims):
+        self.match(
+            np_math_ops.argmax(arr, axis=axis), np.argmax(arr, axis=axis))
+        self.match(
+            np_math_ops.argmin(arr, axis=axis), np.argmin(arr, axis=axis))
+
+  @parameterized.parameters([False, True])
+  def testIsCloseEqualNan(self, equal_nan):
+    a = np.asarray([1, 1, np.nan, 1, np.nan], np.float32)
+    b = np.asarray([1, 2, 1, np.nan, np.nan], np.float32)
+    self.match(
+        np_math_ops.isclose(a, b, equal_nan=equal_nan),
+        np.isclose(a, b, equal_nan=equal_nan))
+
+  @parameterized.parameters([np.int32, np.int64])
+  def testIsCloseIntegerTolerances(self, dtype):
+    # Regression test for GitHub issue 108657: integer inputs used to be
+    # compared with pure equality, ignoring rtol and atol.
+    a = np.array(
+        [[-13, -5, -12], [3, 17, -6], [5, 3, -8], [-18, 19, 10]], dtype
+    )
+    b = np.array([-7], dtype)
+    self.match(
+        np_math_ops.isclose(a, b, rtol=9, atol=0),
+        np.isclose(a, b, rtol=9, atol=0),
+    )
+    self.assertEqual(
+        bool(np_math_ops.allclose(a, b, rtol=9, atol=0)),
+        np.allclose(a, b, rtol=9, atol=0),
+    )
+    c = np.array([100, 200, -300, 0], dtype)
+    d = np.array([105, 900, -300, 4], dtype)
+    self.match(
+        np_math_ops.isclose(c, d, rtol=0, atol=5),
+        np.isclose(c, d, rtol=0, atol=5),
+    )
+
+  def testIsCloseSignedIntegerOverflow(self):
+    # max - min overflows int8 when the true difference exceeds 127; the
+    # wrapped negative difference must not compare as close.
+    a = np.array([127, -128, -128], np.int8)
+    b = np.array([-128, -128, -127], np.int8)
+    self.match(
+        np_math_ops.isclose(a, b, rtol=0, atol=5),
+        np.isclose(a, b, rtol=0, atol=5),
+    )
+
+  def testIsCloseMinIntIdenticalValues(self):
+    # Identical values are always close, even for the most negative value,
+    # where abs(b) overflows and wraps the rtol-scaled tolerance negative.
+    a = np.array([-128], np.int8)
+    b = np.array([-128], np.int8)
+    self.match(
+        np_math_ops.isclose(a, b, rtol=5, atol=0),
+        np.isclose(a, b, rtol=5, atol=0),
+    )
+
+  def testIsCloseMinIntNeighborDivergesFromNumPy(self):
+    # Documented divergence from NumPy: for values close to the most negative
+    # value but not identical, abs(b) overflow makes the wrapped rtol-scaled
+    # tolerance impossible to satisfy in integer arithmetic, so this reports
+    # not close where NumPy, computing in floating point, reports close.
+    # Enabling type promotion with float tolerances gives the NumPy result.
+    a = np.array([-127], np.int8)
+    b = np.array([-128], np.int8)
+    self.assertTrue(np.isclose(a, b, rtol=5, atol=0)[0])
+    self.assertAllEqual([False], np_math_ops.isclose(a, b, rtol=5, atol=0))
+
+  def testIsCloseUnsignedNoWraparound(self):
+    # The difference must be computed as max - min: 1 - 2 wraps around to 255
+    # in uint8 arithmetic and would defeat the tolerance comparison.
+    a = np.array([1, 250, 7], np.uint8)
+    b = np.array([2, 5, 7], np.uint8)
+    self.match(
+        np_math_ops.isclose(a, b, rtol=0, atol=3),
+        np.isclose(a, b, rtol=0, atol=3),
+    )
+
+  def testIsCloseIntegerFloatTolerancePromotes(self):
+    # Integer inputs with floating-point tolerances (including the defaults)
+    # rely on type promotion, which this test environment enables, and the
+    # promoted results match NumPy. Without promotion this combination
+    # raises instead of silently casting.
+    a = np.array([1000000, 1000001, 5], np.int32)
+    b = np.array([1000001, 1000000, 900], np.int32)
+    self.match(np_math_ops.isclose(a, b), np.isclose(a, b))
+    self.match(
+        np_math_ops.isclose(a, b, rtol=1e-6, atol=0.5),
+        np.isclose(a, b, rtol=1e-6, atol=0.5),
+    )
+
+  @parameterized.named_parameters(
+      ('isclose_int32', np_math_ops.isclose, np.int32),
+      ('allclose_int32', np_math_ops.allclose, np.int32),
+      ('isclose_float32', np_math_ops.isclose, np.float32),
+      ('allclose_float32', np_math_ops.allclose, np.float32),
+  )
+  def testCloseNonBroadcastableShapesXla(self, close_fn, dtype):
+    a = ops.convert_to_tensor(np.arange(4, dtype=dtype))
+    b = ops.convert_to_tensor(np.arange(8, dtype=dtype))
+
+    error_types = (ValueError, errors.InvalidArgumentError)
+    error_pattern = r'Incompatible shapes|Dimensions must be equal|broadcast'
+
+    with self.assertRaisesRegex(error_types, error_pattern):
+      close_fn(a, b)
+
+    compiled_close_fn = def_function.function(close_fn, jit_compile=True)
+    with self.assertRaisesRegex(error_types, error_pattern):
+      compiled_close_fn(a, b)
+
+  def testAverageWrongShape(self):
+    with self.assertRaisesWithPredicateMatch(errors.InvalidArgumentError, r''):
+      np_math_ops.average(np.ones([2, 3]), weights=np.ones([2, 4]))
+    with self.assertRaisesWithPredicateMatch(errors.InvalidArgumentError, r''):
+      np_math_ops.average(np.ones([2, 3]), axis=0, weights=np.ones([2, 4]))
+    with self.assertRaisesWithPredicateMatch(errors.InvalidArgumentError, r''):
+      np_math_ops.average(np.ones([2, 3]), axis=0, weights=np.ones([]))
+    with self.assertRaisesWithPredicateMatch(errors.InvalidArgumentError, r''):
+      np_math_ops.average(np.ones([2, 3]), axis=0, weights=np.ones([5]))
+
+  def testClip(self):
+
+    def run_test(arr, *args, **kwargs):
+      check_dtype = kwargs.pop('check_dtype', True)
+      for fn in self.array_transforms:
+        arr = fn(arr)
+        self.match(
+            np_math_ops.clip(arr, *args, **kwargs),
+            np.clip(arr, *args, **kwargs),
+            check_dtype=check_dtype)
+
+    # NumPy exhibits weird typing behavior when a/a_min/a_max are scalars v/s
+    # lists, e.g.,
+    #
+    # np.clip(np.array(0, dtype=np.int32), -5, 5).dtype == np.int64
+    # np.clip(np.array([0], dtype=np.int32), -5, 5).dtype == np.int32
+    # np.clip(np.array([0], dtype=np.int32), [-5], [5]).dtype == np.int64
+    #
+    # So we skip matching type. In tf-numpy the type of the output array is
+    # always the same as the input array.
+    run_test(0, -1, 5, check_dtype=False)
+    run_test(-1, -1, 5, check_dtype=False)
+    run_test(5, -1, 5, check_dtype=False)
+    run_test(-10, -1, 5, check_dtype=False)
+    run_test(10, -1, 5, check_dtype=False)
+    run_test(10, None, 5, check_dtype=False)
+    run_test(10, -1, None, check_dtype=False)
+    run_test([0, 20, -5, 4], -1, 5, check_dtype=False)
+    run_test([0, 20, -5, 4], None, 5, check_dtype=False)
+    run_test([0, 20, -5, 4], -1, None, check_dtype=False)
+    run_test([0.5, 20.2, -5.7, 4.4], -1.5, 5.1, check_dtype=False)
+
+    run_test([0, 20, -5, 4], [-5, 0, -5, 0], [0, 5, 0, 5], check_dtype=False)
+    run_test([[1, 2, 3], [4, 5, 6]], [2, 0, 2], 5, check_dtype=False)
+    run_test([[1, 2, 3], [4, 5, 6]], 0, [5, 3, 1], check_dtype=False)
+
+  def testPtp(self):
+
+    def run_test(arr, *args, **kwargs):
+      for fn in self.array_transforms:
+        arg = fn(arr)
+        self.match(
+            np_math_ops.ptp(arg, *args, **kwargs), np.ptp(arg, *args, **kwargs))
+
+    run_test([1, 2, 3])
+    run_test([1., 2., 3.])
+    run_test([[1, 2], [3, 4]], axis=1)
+    run_test([[1, 2], [3, 4]], axis=0)
+    run_test([[1, 2], [3, 4]], axis=-1)
+    run_test([[1, 2], [3, 4]], axis=-2)
+
+  def testLinSpace(self):
+    array_transforms = [
+        lambda x: x,  # Identity,
+        ops.convert_to_tensor,
+        np.array,
+        lambda x: np.array(x, dtype=np.float32),
+        lambda x: np.array(x, dtype=np.float64),
+        np_array_ops.array,
+        lambda x: np_array_ops.array(x, dtype=np.float32),
+        lambda x: np_array_ops.array(x, dtype=np.float64)
+    ]
+
+    def run_test(start, stop, **kwargs):
+      for fn1 in array_transforms:
+        for fn2 in array_transforms:
+          arg1 = fn1(start)
+          arg2 = fn2(stop)
+          self.match(
+              np_math_ops.linspace(arg1, arg2, **kwargs),
+              np.linspace(arg1, arg2, **kwargs),
+              msg='linspace({}, {})'.format(arg1, arg2))
+
+    run_test(0, 1)
+    run_test(0, 1, num=10)
+    run_test(0, 1, endpoint=False)
+    run_test(0, -1)
+    run_test(0, -1, num=10)
+    run_test(0, -1, endpoint=False)
+
+  def testLogSpace(self):
+    array_transforms = [
+        lambda x: x,  # Identity,
+        ops.convert_to_tensor,
+        np.array,
+        lambda x: np.array(x, dtype=np.float32),
+        lambda x: np.array(x, dtype=np.float64),
+        np_array_ops.array,
+        lambda x: np_array_ops.array(x, dtype=np.float32),
+        lambda x: np_array_ops.array(x, dtype=np.float64)
+    ]
+
+    def run_test(start, stop, **kwargs):
+      for fn1 in array_transforms:
+        for fn2 in array_transforms:
+          arg1 = fn1(start)
+          arg2 = fn2(stop)
+          self.match(
+              np_math_ops.logspace(arg1, arg2, **kwargs),
+              np.logspace(arg1, arg2, **kwargs),
+              msg='logspace({}, {})'.format(arg1, arg2))
+
+    run_test(0, 5)
+    run_test(0, 5, num=10)
+    run_test(0, 5, endpoint=False)
+    run_test(0, 5, base=2.0)
+    run_test(0, -5)
+    run_test(0, -5, num=10)
+    run_test(0, -5, endpoint=False)
+    run_test(0, -5, base=2.0)
+
+  def testLinSpaceDtype(self):
+    # An explicitly requested `dtype` must be honored, and must not be used as
+    # the type the samples are computed in: numpy computes the samples in a
+    # floating point type derived from `start` and `stop`, and only casts them
+    # to `dtype` as a final step.
+    dtypes = [
+        np.int32,
+        np.int64,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.complex64,
+        np.complex128,
+    ]
+
+    def run_test(start, stop, **kwargs):
+      for dtype in dtypes:
+        self.match(
+            np_math_ops.linspace(start, stop, dtype=dtype, **kwargs),
+            np.linspace(start, stop, dtype=dtype, **kwargs),
+            msg='linspace({}, {}, dtype={})'.format(start, stop, dtype),
+        )
+
+    run_test(0, 10)
+    run_test(0, 10, num=0)
+    run_test(0, 10, num=1)
+    run_test(0, 10, num=5)
+    run_test(0, 10, num=5, endpoint=False)
+    run_test(0, -10, num=5)
+    run_test(0, -10, num=5, endpoint=False)
+    run_test(-5, 5, num=4)
+
+  def testLogSpaceDtype(self):
+    # As for `linspace`, `dtype` only determines the type of the result; the
+    # exponents are computed in a floating point type derived from `start` and
+    # `stop`.
+    dtypes = [
+        np.int32,
+        np.int64,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.complex64,
+        np.complex128,
+    ]
+
+    def run_test(start, stop, **kwargs):
+      for dtype in dtypes:
+        self.match(
+            np_math_ops.logspace(start, stop, dtype=dtype, **kwargs),
+            np.logspace(start, stop, dtype=dtype, **kwargs),
+            msg='logspace({}, {}, dtype={})'.format(start, stop, dtype),
+        )
+
+    run_test(0, 3, num=4)
+    run_test(0, 3, num=4, endpoint=False)
+    run_test(0, 3, num=4, base=2.0)
+    run_test(0, -3, num=4)
+    run_test(1, 3, num=5)
+
+  def testGeomSpace(self):
+
+    def run_test(start, stop, **kwargs):
+      arg1 = start
+      arg2 = stop
+      self.match(
+          np_math_ops.geomspace(arg1, arg2, **kwargs),
+          np.geomspace(arg1, arg2, **kwargs),
+          msg='geomspace({}, {})'.format(arg1, arg2))
+
+    run_test(1, 1000, num=5)
+    run_test(1, 1000, num=5, endpoint=False)
+    run_test(-1, -1000, num=5)
+    run_test(-1, -1000, num=5, endpoint=False)
+
+  @parameterized.parameters([
+      'T', 'ndim', 'size', 'data', '__pos__', '__round__', 'tolist', 'flatten',
+      'transpose', 'reshape', 'ravel', 'clip', 'astype', 'max', 'mean', 'min'])
+  def testNumpyMethodsOnTensor(self, np_method):
+    a = ops.convert_to_tensor([1, 2])
+    self.assertTrue(hasattr(a, np_method))
+
+  def testFlatten(self):
+    a1 = np.array([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+    a2 = ops.convert_to_tensor(a1)
+    self.assertAllEqual(a1.flatten('C'), a2.flatten('C'))
+    self.assertAllEqual(a1.flatten('F'), a2.flatten('F'))
+    self.assertAllEqual(a1.flatten('C'), a2.flatten('A'))
+    self.assertAllEqual(a1.flatten('C'), a2.flatten('K'))
+    with self.assertRaises(ValueError):
+      a2.flatten('invalid')
+
+  def testIsInf(self):
+    x1 = ops.convert_to_tensor(-2147483648)
+    x2 = ops.convert_to_tensor(2147483647)
+    self.assertFalse(np_math_ops.isinf(x1))
+    self.assertFalse(np_math_ops.isinf(x2))
+    self.assertFalse(np_math_ops.isposinf(x1))
+    self.assertFalse(np_math_ops.isposinf(x2))
+    self.assertFalse(np_math_ops.isneginf(x1))
+    self.assertFalse(np_math_ops.isneginf(x2))
+
+if __name__ == '__main__':
+  tensor.enable_tensor_equality()
+  ops.enable_eager_execution()
+  ops.set_dtype_conversion_mode('legacy')
+  np_math_ops.enable_numpy_methods_on_tensor()
+  test.main()

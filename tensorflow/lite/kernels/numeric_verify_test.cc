@@ -12,17 +12,22 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <string.h>
+
 #include <cstdint>
 #include <initializer_list>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "absl/memory/memory.h"
-#include "third_party/eigen3/Eigen/Core"
-#include "tensorflow/lite/interpreter.h"
+#include "Eigen/Core"  // from @eigen_archive
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/core/interpreter.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/internal/types.h"
-#include "tensorflow/lite/kernels/register.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/kernels/test_util.h"
-#include "tensorflow/lite/model.h"
+#include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
 
@@ -40,15 +45,23 @@ class NumericVerifyOpModel : public SingleOpModel {
  public:
   NumericVerifyOpModel(TensorType type, std::initializer_list<int> shape,
                        float scale, int32_t zero_point, int version,
-                       float tolerance = 1e-5) {
+                       float tolerance = 5.0, bool log_if_failed = true) {
     const TensorData input_tensor_data = {type, shape, 0, 0, scale, zero_point};
     input_ = AddInput(input_tensor_data);
     ref_ = AddInput({TensorType_FLOAT32, shape});
+    // The output tensor has the same shape with that of the input tensor.
+    output_ = AddOutput({TensorType_FLOAT32, shape});
 
     std::vector<uint8_t> custom_options(sizeof(float));
-    memcpy(custom_options.data(), &tolerance, sizeof(float));
 
-    SetCustomOp("NUMERIC_VERIFY", custom_options,
+    flexbuffers::Builder fbb;
+    fbb.Map([&]() {
+      fbb.Float("tolerance", tolerance);
+      fbb.Bool("log_if_failed", log_if_failed);
+    });
+    fbb.Finish();
+
+    SetCustomOp("NUMERIC_VERIFY", fbb.GetBuffer(),
                 ops::custom::Register_NUMERIC_VERIFY);
 
     BuildInterpreter({GetShape(input_), GetShape(ref_)});
@@ -61,9 +74,12 @@ class NumericVerifyOpModel : public SingleOpModel {
     PopulateTensor(ref_, ref_data);
   }
 
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
  private:
   int input_;
   int ref_;
+  int output_;
 };
 
 TEST(NumericVerifyOpTest, Uint8) {
@@ -72,7 +88,7 @@ TEST(NumericVerifyOpTest, Uint8) {
 
   m.SetInputs<uint8_t>({0, 1, 2, 3, 4, 251, 252, 253, 254, 255},
                        {-63.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 64});
-  EXPECT_EQ(m.InvokeUnchecked(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 }
 
 TEST(NumericVerifyOpTest, Int8) {
@@ -81,7 +97,7 @@ TEST(NumericVerifyOpTest, Int8) {
 
   m.SetInputs<int8_t>({-128, -127, -126, -125, -124, 123, 124, 125, 126, 127},
                       {-63.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 64});
-  EXPECT_EQ(m.InvokeUnchecked(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 }
 
 TEST(NumericVerifyOpTest, Float16) {
@@ -94,7 +110,7 @@ TEST(NumericVerifyOpTest, Float16) {
   m.PopulateTensor(0, 0, reinterpret_cast<TfLiteFloat16*>(half.data()),
                    reinterpret_cast<TfLiteFloat16*>(half.data()) + half.size());
   m.PopulateTensor(1, {-535.54f, -100.0f, -1.0f, 0.f, 1.0f, 100.32f});
-  EXPECT_EQ(m.InvokeUnchecked(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 }
 
 TEST(NumericVerifyOpTest, Int16) {
@@ -102,7 +118,7 @@ TEST(NumericVerifyOpTest, Int16) {
   m.SetInputs<int16_t>(
       {-130, -127, -126, -125, -124, 123, 124, 125, 126, 130},
       {-64.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 65.5});
-  EXPECT_EQ(m.InvokeUnchecked(), kTfLiteOk);
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
 }
 
 TEST(NumericVerifyOpFailedTest, Int8) {
@@ -112,8 +128,21 @@ TEST(NumericVerifyOpFailedTest, Int8) {
   // The 5th element is set to 0.
   m.SetInputs<int8_t>({-128, -127, -126, -125, -124, 0, 124, 125, 126, 127},
                       {-63.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 64});
-  EXPECT_EQ(m.InvokeUnchecked(), kTfLiteError);
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
 }
 
+TEST(NumericVerifyOpDebugModeTest, Int8) {
+  // [-63.5, 64] -> scale=0.5, zero_point=1 for INT8
+  NumericVerifyOpModel m(TensorType_INT8, {2, 5}, 0.5, -1, 2, 5.0, false);
+
+  // The 5th element is set to 0.
+  m.SetInputs<int8_t>({-128, -127, -126, -125, -124, 0, 124, 125, 126, 127},
+                      {-63.5, -63, -62.5, -62, -61.5, 62, 62.5, 63, 63.5, 64});
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+  // The 5th element has discrepancy -61.5 (=dequantized - reference=0-(61.5)).
+  EXPECT_THAT(
+      m.GetOutput(),
+      ElementsAreArray(ArrayFloatNear({0, 0, 0, 0, 0, -61.5, 0, 0, 0, 0})));
+}
 }  // namespace
 }  // namespace tflite

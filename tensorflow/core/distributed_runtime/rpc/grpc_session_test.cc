@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "tensorflow/core/distributed_runtime/rpc/grpc_session.h"
 
+#include <string>
+
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_testlib.h"
 #include "tensorflow/core/framework/graph.pb.h"
@@ -41,7 +44,7 @@ static SessionOptions Devices(int num_cpus, int num_gpus) {
   return result;
 }
 
-void CreateGraphDef(GraphDef* graph_def, string node_names[3]) {
+void CreateGraphDef(GraphDef* graph_def, std::string node_names[3]) {
   Graph graph(OpRegistry::Global());
 
   Tensor a_tensor(DT_FLOAT, TensorShape({1, 2}));
@@ -68,11 +71,10 @@ static void IsSingleFloatValue(const Tensor& val, float expected_val) {
   ASSERT_EQ(val.flat<float>()(0), expected_val);
 }
 
-static SessionOptions Options(const string& target, int placement_period) {
+static SessionOptions Options(const std::string& target, int placement_period) {
   SessionOptions options;
-  // NOTE(mrry): GrpcSession requires a grpc:// scheme prefix in the target
-  // string.
-  options.target = strings::StrCat("grpc://", target);
+  options.target = absl::StrCat("grpc://", target);
+  options.config.set_isolate_session_state(false);
   options.config.set_placement_period(placement_period);
   options.config.mutable_graph_options()
       ->mutable_optimizer_options()
@@ -81,68 +83,79 @@ static SessionOptions Options(const string& target, int placement_period) {
 }
 
 static Session* NewRemote(const SessionOptions& options) {
+  LOG(INFO) << "Connecting to " << options.target;
   return CHECK_NOTNULL(NewSession(options));
 }
 
+using test::TestClusterConfig;
+using test::TestJob;
+
 TEST(GrpcSessionTest, BasicNonProtoAPI) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   // c = a * b
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
-
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
   ASSERT_TRUE(session != nullptr);
 
   for (int iters = 0; iters < 25; ++iters) {
-    TF_CHECK_OK(session->Create(graph));
+    TF_ASSERT_OK(session->Create(graph));
     {
       // Just run to target node
-      std::vector<std::pair<string, Tensor>> inputs;
-      std::vector<string> targets = {node_names[2]};
-      TF_CHECK_OK(session->Run(inputs, {}, targets, nullptr));
+      std::vector<std::pair<std::string, Tensor>> inputs;
+      std::vector<std::string> targets = {node_names[2]};
+      TF_ASSERT_OK(session->Run(inputs, {}, targets, nullptr));
     }
     {
       // Run to a target node and a real tensor
-      std::vector<std::pair<string, Tensor>> inputs;
-      std::vector<string> names = {node_names[2] + ":0"};
-      std::vector<string> targets = {node_names[1]};
+      std::vector<std::pair<std::string, Tensor>> inputs;
+      std::vector<std::string> names = {node_names[2] + ":0"};
+      std::vector<std::string> targets = {node_names[1]};
       std::vector<Tensor> outputs;
-      TF_CHECK_OK(session->Run(inputs, names, targets, &outputs));
+      TF_ASSERT_OK(session->Run(inputs, names, targets, &outputs));
       ASSERT_TRUE(outputs[0].IsInitialized());
       ASSERT_EQ(4.0, outputs[0].flat<float>()(0));
     }
 
-    TF_CHECK_OK(session->Close());
+    TF_ASSERT_OK(session->Close());
   }
 }
 
 TEST(GrpcSessionTest, BasicCallable) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   // c = a * b
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
   ASSERT_TRUE(session != nullptr);
 
   for (int iters = 0; iters < 25; ++iters) {
-    TF_CHECK_OK(session->Create(graph));
+    TF_ASSERT_OK(session->Create(graph));
     {
       // Just run to target node
       CallableOptions opts;
       opts.add_target(node_names[2]);
       Session::CallableHandle handle;
-      TF_CHECK_OK(session->MakeCallable(opts, &handle));
-      TF_CHECK_OK(session->RunCallable(handle, {}, nullptr, nullptr));
-      TF_CHECK_OK(session->ReleaseCallable(handle));
+      TF_ASSERT_OK(session->MakeCallable(opts, &handle));
+      TF_ASSERT_OK(session->RunCallable(handle, {}, nullptr, nullptr));
+      TF_ASSERT_OK(session->ReleaseCallable(handle));
     }
     {
       // Run to a target node and a real tensor
@@ -150,16 +163,16 @@ TEST(GrpcSessionTest, BasicCallable) {
       opts.add_target(node_names[1]);
       opts.add_fetch(node_names[2] + ":0");
       Session::CallableHandle handle;
-      TF_CHECK_OK(session->MakeCallable(opts, &handle));
+      TF_ASSERT_OK(session->MakeCallable(opts, &handle));
       std::vector<Tensor> outputs;
-      TF_CHECK_OK(session->RunCallable(handle, {}, &outputs, nullptr));
+      TF_ASSERT_OK(session->RunCallable(handle, {}, &outputs, nullptr));
       ASSERT_EQ(1, outputs.size());
       ASSERT_TRUE(outputs[0].IsInitialized());
       ASSERT_EQ(4.0, outputs[0].flat<float>()(0));
-      TF_CHECK_OK(session->ReleaseCallable(handle));
+      TF_ASSERT_OK(session->ReleaseCallable(handle));
     }
 
-    TF_CHECK_OK(session->Close());
+    TF_ASSERT_OK(session->Close());
   }
 }
 
@@ -167,43 +180,51 @@ TEST(GrpcSessionTest, CallableWithOnDeviceFeedsAndFetches) {
   // Specifying feeds/fetch devices for remote sessions is not yet defined.
   // Ensure that the error is graceful.
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   // c = a * b
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(graph));
+  TF_ASSERT_OK(session->Create(graph));
 
   std::vector<DeviceAttributes> devices;
-  TF_CHECK_OK(session->ListDevices(&devices));
+  TF_ASSERT_OK(session->ListDevices(&devices));
   ASSERT_GT(devices.size(), 0);
-  const string device_name = devices.back().name();
+  const std::string device_name = devices.back().name();
 
   CallableOptions opts;
-  const string fetch = node_names[2] + ":0";
+  const std::string fetch = node_names[2] + ":0";
   opts.add_fetch(fetch);
   opts.mutable_fetch_devices()->insert({fetch, device_name});
 
   Session::CallableHandle handle;
-  Status status = session->MakeCallable(opts, &handle);
+  absl::Status status = session->MakeCallable(opts, &handle);
   EXPECT_EQ(error::UNIMPLEMENTED, status.code());
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 }
 
 TEST(GrpcSessionTest, BasicNonProtoAPIConsistentOrder) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   // c = a * b
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
@@ -212,11 +233,11 @@ TEST(GrpcSessionTest, BasicNonProtoAPIConsistentOrder) {
 
   // Test that the order of the output names matches the order of the
   // returned Tensors.
-  std::vector<std::pair<string, Tensor>> inputs;
-  std::vector<string> names = {node_names[2] + ":0", node_names[0] + ":0",
-                               node_names[1] + ":0"};
+  std::vector<std::pair<std::string, Tensor>> inputs;
+  std::vector<std::string> names = {node_names[2] + ":0", node_names[0] + ":0",
+                                    node_names[1] + ":0"};
 
-  std::vector<string> target_ops = {node_names[1]};
+  std::vector<std::string> target_ops = {node_names[1]};
   std::vector<Tensor> outputs;
   ASSERT_TRUE(session->Run(inputs, names, target_ops, &outputs).ok());
   ASSERT_TRUE(outputs[0].IsInitialized());
@@ -230,15 +251,19 @@ TEST(GrpcSessionTest, BasicNonProtoAPIConsistentOrder) {
 
 TEST(GrpcSessionTest, NonLocalWithFilters) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   // c = a * b
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   SessionOptions options;
-  options.target = strings::StrCat("grpc://", cluster->targets()[0]);
+  options.target = absl::StrCat("grpc://", cluster->targets()[0]);
   options.config.add_device_filters(cluster->devices()[0].name());
 
   std::unique_ptr<Session> session(NewRemote(options));
@@ -247,52 +272,60 @@ TEST(GrpcSessionTest, NonLocalWithFilters) {
   {
     GraphDef graph_copy(graph);
     graph::SetDefaultDevice(cluster->devices()[0].name(), &graph_copy);
-    TF_CHECK_OK(session->Create(graph_copy));
-    TF_CHECK_OK(session->Run({}, {}, {node_names[2]}, nullptr));
-    TF_CHECK_OK(session->Close());
+    TF_ASSERT_OK(session->Create(graph_copy));
+    TF_ASSERT_OK(session->Run({}, {}, {node_names[2]}, nullptr));
+    TF_ASSERT_OK(session->Close());
   }
   {
     GraphDef graph_copy(graph);
     graph::SetDefaultDevice(cluster->devices()[1].name(), &graph_copy);
     auto status = session->Create(graph_copy);
-    EXPECT_EQ(tensorflow::error::INVALID_ARGUMENT, status.code());
+    EXPECT_EQ(absl::StatusCode::kInvalidArgument, status.code());
   }
 }
 
 TEST(GrpcSessionTest, FetchMultipleTimes) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(graph));
-  const std::vector<std::pair<string, Tensor>> inputs;
+  TF_ASSERT_OK(session->Create(graph));
+  const std::vector<std::pair<std::string, Tensor>> inputs;
   std::vector<Tensor> outputs;
 
-  const string node = node_names[2] + ":0";
-  TF_CHECK_OK(session->Run(inputs, {node, node}, {}, &outputs));
+  const std::string node = node_names[2] + ":0";
+  TF_ASSERT_OK(session->Run(inputs, {node, node}, {}, &outputs));
   EXPECT_EQ(2, outputs.size());
   for (int i = 0; i < outputs.size(); ++i) {
     const Tensor& t = outputs[i];
     ASSERT_TRUE(t.IsInitialized()) << i;
     ASSERT_EQ(4.0, t.flat<float>()(0)) << i;
   }
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 }
 
 TEST(GrpcSessionTest, DisableOutputPartitionGraphs) {
   GraphDef graph;
-  string node_names[3];
+  std::string node_names[3];
   CreateGraphDef(&graph, node_names);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   SessionOptions options = Options(cluster->targets()[0], 1);
   options.config.mutable_experimental()->set_disable_output_partition_graphs(
@@ -301,31 +334,31 @@ TEST(GrpcSessionTest, DisableOutputPartitionGraphs) {
   std::unique_ptr<Session> session(NewRemote(options));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(graph));
+  TF_ASSERT_OK(session->Create(graph));
   {
     // Just run to target node.
-    TF_CHECK_OK(session->Run({}, {}, {node_names[2]}, nullptr));
+    TF_ASSERT_OK(session->Run({}, {}, {node_names[2]}, nullptr));
   }
   {
     // Attempting to get the partition graphs should fail.
     RunOptions run_options;
     run_options.set_output_partition_graphs(true);
     RunMetadata run_metadata;
-    Status s = session->Run(run_options, {}, {}, {node_names[2]}, nullptr,
-                            &run_metadata);
-    EXPECT_TRUE(errors::IsInvalidArgument(s));
-    EXPECT_TRUE(absl::StrContains(s.error_message(),
-                                  "disable_output_partition_graphs"));
+    absl::Status s = session->Run(run_options, {}, {}, {node_names[2]}, nullptr,
+                                  &run_metadata);
+    EXPECT_TRUE(absl::IsInvalidArgument(s));
+    EXPECT_TRUE(
+        absl::StrContains(s.message(), "disable_output_partition_graphs"));
   }
 
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 }
 
 // A = [3 2; -1 0]; x = rand(2, 1); We want to compute the largest
 // eigenvalue for A, which is 2.0. Iteratively, we do
 //   repeat x = y / y.norm(); y = A * x; end
 // At the end, we expect "lambda" converges to 2.0.
-void FindMaxEigen(const string& target) {
+void FindMaxEigen(const std::string& target) {
   Graph graph(OpRegistry::Global());
 
   Tensor a_tensor(DT_FLOAT, TensorShape({2, 2}));
@@ -346,7 +379,7 @@ void FindMaxEigen(const string& target) {
 
   // const tensor for reduction
   Tensor rdim_tensor(DT_INT32, TensorShape({}));
-  rdim_tensor.scalar<int32>()() = 0;
+  rdim_tensor.scalar<int32_t>()() = 0;
   Node* rdim = test::graph::Constant(&graph, rdim_tensor);
 
   // y2_sum = sum(y2)
@@ -363,7 +396,7 @@ void FindMaxEigen(const string& target) {
 
   std::unique_ptr<Session> session(NewRemote(Options(target, 1)));
   ASSERT_TRUE(session != nullptr);
-  TF_CHECK_OK(session->Create(def));
+  TF_ASSERT_OK(session->Create(def));
 
   // Setup feeds and fetches.
   float lambda;
@@ -373,8 +406,8 @@ void FindMaxEigen(const string& target) {
 
   for (int i = 0; i < 25; ++i) {
     std::vector<Tensor> outputs;
-    TF_CHECK_OK(session->Run({{x->name(), feed_value}},
-                             {y->name(), y_normalized->name()}, {}, &outputs));
+    TF_ASSERT_OK(session->Run({{x->name(), feed_value}},
+                              {y->name(), y_normalized->name()}, {}, &outputs));
     const Tensor& y = outputs[0];
     const Tensor& y_normalized = outputs[1];
     // Print out lambda, x, and y.
@@ -392,11 +425,16 @@ void FindMaxEigen(const string& target) {
 
 TEST(FindMaxEigenTest, RemoteDevice) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
   FindMaxEigen(cluster->targets()[0]);
 }
 
-void SetDevice(GraphDef* graph, const string& name, const string& dev) {
+void SetDevice(GraphDef* graph, const std::string& name,
+               const std::string& dev) {
   for (int i = 0; i < graph->node_size(); ++i) {
     if (graph->node(i).name() == name) {
       graph->mutable_node(i)->set_device(dev);
@@ -410,7 +448,11 @@ void SetDevice(GraphDef* graph, const string& name, const string& dev) {
 // figure out why.
 TEST(GrpcSessionTest, DISABLED_MultiDevices) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   Graph graph(OpRegistry::Global());
   const int kSize = 1048576;
@@ -444,13 +486,13 @@ TEST(GrpcSessionTest, DISABLED_MultiDevices) {
         std::unique_ptr<Session> session(
             NewRemote(Options(cluster->targets()[0], 1000)));
         ASSERT_TRUE(session != nullptr);
-        TF_CHECK_OK(session->Create(def));
+        TF_ASSERT_OK(session->Create(def));
         {
           std::vector<Tensor> outputs;
           RunOptions options;
           options.set_trace_level(RunOptions::FULL_TRACE);
           RunMetadata metadata;
-          TF_CHECK_OK(
+          TF_ASSERT_OK(
               session->Run(options, {}, {c->name()}, {}, &outputs, &metadata));
           ASSERT_EQ(1, outputs.size());
           IsSingleFloatValue(outputs[0], 6.0 * kSize);
@@ -471,7 +513,7 @@ TEST(GrpcSessionTest, DISABLED_MultiDevices) {
           }
           ASSERT_TRUE(c_placed_correctly);
         }
-        TF_CHECK_OK(session->Close());
+        TF_ASSERT_OK(session->Close());
       }
     }
   }
@@ -479,16 +521,20 @@ TEST(GrpcSessionTest, DISABLED_MultiDevices) {
 
 TEST(GrpcSessionTest, LargeTensorSend) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   Graph graph(OpRegistry::Global());
 
   // Define a 3 GB fill result.
   Tensor fill_shape_tensor(DT_INT32, TensorShape({4}));
-  fill_shape_tensor.vec<int32>()(0) = 1;
-  fill_shape_tensor.vec<int32>()(1) = 256;
-  fill_shape_tensor.vec<int32>()(2) = 1024;
-  fill_shape_tensor.vec<int32>()(3) = 1024;
+  fill_shape_tensor.vec<int32_t>()(0) = 1;
+  fill_shape_tensor.vec<int32_t>()(1) = 256;
+  fill_shape_tensor.vec<int32_t>()(2) = 1024;
+  fill_shape_tensor.vec<int32_t>()(3) = 1024;
   Node* fill_shape_node = test::graph::Constant(&graph, fill_shape_tensor);
 
   Tensor fill_val_tensor(DT_FLOAT, TensorShape({}));
@@ -499,10 +545,10 @@ TEST(GrpcSessionTest, LargeTensorSend) {
       test::graph::Binary(&graph, "Fill", fill_shape_node, fill_val_node);
 
   Tensor max_axes_tensor(DT_INT32, TensorShape({4}));
-  max_axes_tensor.vec<int32>()(0) = 0;
-  max_axes_tensor.vec<int32>()(1) = 1;
-  max_axes_tensor.vec<int32>()(2) = 2;
-  max_axes_tensor.vec<int32>()(3) = 3;
+  max_axes_tensor.vec<int32_t>()(0) = 0;
+  max_axes_tensor.vec<int32_t>()(1) = 1;
+  max_axes_tensor.vec<int32_t>()(2) = 2;
+  max_axes_tensor.vec<int32_t>()(3) = 3;
   Node* max_axes_node = test::graph::Constant(&graph, max_axes_tensor);
   Node* max_node = test::graph::Reduce(&graph, "Max", fill_node, max_axes_node);
 
@@ -515,19 +561,23 @@ TEST(GrpcSessionTest, LargeTensorSend) {
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1000)));
   ASSERT_TRUE(session != nullptr);
-  TF_CHECK_OK(session->Create(def));
+  TF_ASSERT_OK(session->Create(def));
   {
     std::vector<Tensor> outputs;
-    TF_CHECK_OK(session->Run({}, {max_node->name()}, {}, &outputs));
+    TF_ASSERT_OK(session->Run({}, {max_node->name()}, {}, &outputs));
     ASSERT_EQ(1, outputs.size());
     IsSingleFloatValue(outputs[0], 1.0);
   }
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 }
 
 TEST(GrpcSessionTest, MultiDevices_String) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 1), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 1))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1000)));
   ASSERT_TRUE(session != nullptr);
@@ -552,17 +602,17 @@ TEST(GrpcSessionTest, MultiDevices_String) {
       SetDevice(&def, a->name(), a_dev.name());
       SetDevice(&def, b->name(), b_dev.name());
 
-      Status s = session->Create(def);
+      absl::Status s = session->Create(def);
       if (s.ok()) {
         std::vector<Tensor> outputs;
-        TF_CHECK_OK(session->Run({}, {b->name()}, {}, &outputs));
+        TF_ASSERT_OK(session->Run({}, {b->name()}, {}, &outputs));
         ASSERT_EQ(1, outputs.size());
         ASSERT_EQ(outputs[0].dtype(), DT_STRING);
         ASSERT_EQ(outputs[0].NumElements(), 4);
         for (int i = 0; i < outputs[0].NumElements(); ++i) {
           EXPECT_EQ(outputs[0].flat<tstring>()(i), "hello, world");
         }
-        TF_CHECK_OK(session->Close());
+        TF_ASSERT_OK(session->Close());
       } else {
         LOG(ERROR) << "Error: " << s;
         ASSERT_TRUE((a_dev.device_type() == DEVICE_GPU) ||
@@ -575,7 +625,11 @@ TEST(GrpcSessionTest, MultiDevices_String) {
 
 TEST(GrpcSessionTest, SendRecv_Node_Naming) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 3, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/3}}),
+      &cluster));
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
   ASSERT_TRUE(session != nullptr);
@@ -605,12 +659,12 @@ TEST(GrpcSessionTest, SendRecv_Node_Naming) {
   SetDevice(&def, a->name(), src.name());
   SetDevice(&def, b->name(), dst0.name());
   SetDevice(&def, c->name(), dst1.name());
-  TF_CHECK_OK(session->Create(def));
+  TF_ASSERT_OK(session->Create(def));
 
   // Run subgraph a -> b, and fetch b.
   {
     std::vector<Tensor> outputs;
-    TF_CHECK_OK(session->Run({}, {b->name()}, {}, &outputs));
+    TF_ASSERT_OK(session->Run({}, {b->name()}, {}, &outputs));
     ASSERT_EQ(1, outputs.size());
     IsSingleFloatValue(outputs[0], 100);
   }
@@ -618,23 +672,27 @@ TEST(GrpcSessionTest, SendRecv_Node_Naming) {
   // Run subgraph a -> c, and fetch c.
   {
     std::vector<Tensor> outputs;
-    TF_CHECK_OK(session->Run({}, {c->name()}, {}, &outputs));
+    TF_ASSERT_OK(session->Run({}, {c->name()}, {}, &outputs));
     ASSERT_EQ(1, outputs.size());
     IsSingleFloatValue(outputs[0], 100);
   }
 
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 }
 
 TEST(GrpcSessionTest, Error) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
-  const string& master = cluster->targets()[0];
-  const string& dev_a = cluster->devices()[0].name();
-  const string& dev_b = cluster->devices()[1].name();
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
+  auto master = cluster->targets()[0];
+  const std::string& dev_a = cluster->devices()[0].name();
+  const std::string& dev_b = cluster->devices()[1].name();
   LOG(INFO) << "master " << master << "dev_a " << dev_a << "dev_b " << dev_b;
   GraphDef gdef;
-  std::vector<string> fetches;
+  std::vector<std::string> fetches;
   {
     Graph g(OpRegistry::Global());
 
@@ -668,15 +726,15 @@ TEST(GrpcSessionTest, Error) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
-    Status status = session->Run({}, fetches, {}, nullptr);
+    absl::Status status = session->Run({}, fetches, {}, nullptr);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -685,13 +743,17 @@ TEST(GrpcSessionTest, Error) {
 
 TEST(GrpcSessionTest, ErrorStatusLog) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
-  const string& master = cluster->targets()[0];
-  const string& dev_a = cluster->devices()[0].name();
-  const string& dev_b = cluster->devices()[1].name();
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
+  auto master = cluster->targets()[0];
+  const std::string& dev_a = cluster->devices()[0].name();
+  const std::string& dev_b = cluster->devices()[1].name();
   LOG(INFO) << "master " << master << "dev_a " << dev_a << "dev_b " << dev_b;
   GraphDef gdef;
-  std::vector<string> fetches;
+  std::vector<std::string> fetches;
   {
     Graph g(OpRegistry::Global());
 
@@ -725,17 +787,17 @@ TEST(GrpcSessionTest, ErrorStatusLog) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
-    Status status = session->Run({}, fetches, {}, nullptr);
+    absl::Status status = session->Run({}, fetches, {}, nullptr);
     EXPECT_FALSE(status.ok());
     std::cerr << status << "\n";
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
-    EXPECT_NE(status.ToString().find("ErrorOp: fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
+    EXPECT_NE(status.ToString().find("ErrorOp: fantasia!"), std::string::npos);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -744,13 +806,17 @@ TEST(GrpcSessionTest, ErrorStatusLog) {
 
 TEST(GrpcSessionTest, LongErrorMessage) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
-  const string& master = cluster->targets()[0];
-  const string& dev_a = cluster->devices()[0].name();
-  const string& dev_b = cluster->devices()[1].name();
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
+  auto master = cluster->targets()[0];
+  const std::string& dev_a = cluster->devices()[0].name();
+  const std::string& dev_b = cluster->devices()[1].name();
   LOG(INFO) << "master " << master << "dev_a " << dev_a << "dev_b " << dev_b;
   GraphDef gdef;
-  std::vector<string> fetches;
+  std::vector<std::string> fetches;
   {
     Graph g(OpRegistry::Global());
 
@@ -761,8 +827,8 @@ TEST(GrpcSessionTest, LongErrorMessage) {
     auto a = test::graph::Constant(&g, Tensor());
     a->set_assigned_device_name(dev_a);
     std::vector<char> long_string_buffer(1024 * 1024, 'x');
-    StringPiece long_string(long_string_buffer.data(), 1024 * 1024);
-    string name = strings::StrCat(long_string, "fantasia!");
+    absl::string_view long_string(long_string_buffer.data(), 1024 * 1024);
+    std::string name = absl::StrCat(long_string, "fantasia!");
     auto a_err = test::graph::Error(&g, a, name);
     a_err->set_assigned_device_name(dev_a);
     auto a2 = test::graph::Add(&g, a, a_err);
@@ -787,15 +853,15 @@ TEST(GrpcSessionTest, LongErrorMessage) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
-    Status status = session->Run({}, fetches, {}, nullptr);
+    absl::Status status = session->Run({}, fetches, {}, nullptr);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -804,14 +870,18 @@ TEST(GrpcSessionTest, LongErrorMessage) {
 
 TEST(SessionTest, SharedVar) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 1, &cluster));
-  const string master = cluster->targets()[0];
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/1}}),
+      &cluster));
+  const std::string master = cluster->targets()[0];
   CHECK_EQ(cluster->devices().size(), 1);
 
   GraphDef gdef;
-  string init_name;
-  string inc_name;
-  string get_name;
+  std::string init_name;
+  std::string inc_name;
+  std::string get_name;
   {
     Graph g(OpRegistry::Global());
     Tensor one(DT_FLOAT, TensorShape({}));
@@ -829,10 +899,10 @@ TEST(SessionTest, SharedVar) {
   // Init a variable
   {
     Session* sess = NewRemote(Options(master, 1));
-    TF_CHECK_OK(sess->Create(gdef));
-    std::vector<std::pair<string, Tensor>> inp;
-    TF_CHECK_OK(sess->Run(inp, {}, {init_name}, nullptr));
-    TF_CHECK_OK(sess->Close());
+    TF_ASSERT_OK(sess->Create(gdef));
+    std::vector<std::pair<std::string, Tensor>> inp;
+    TF_ASSERT_OK(sess->Run(inp, {}, {init_name}, nullptr));
+    TF_ASSERT_OK(sess->Close());
     delete sess;
   }
 
@@ -840,42 +910,124 @@ TEST(SessionTest, SharedVar) {
     // Update a variable
     {
       Session* sess = NewRemote(Options(master, 1));
-      TF_CHECK_OK(sess->Create(gdef));
-      std::vector<std::pair<string, Tensor>> inp;
-      TF_CHECK_OK(sess->Run(inp, {}, {inc_name}, nullptr));
-      TF_CHECK_OK(sess->Close());
+      TF_ASSERT_OK(sess->Create(gdef));
+      std::vector<std::pair<std::string, Tensor>> inp;
+      TF_ASSERT_OK(sess->Run(inp, {}, {inc_name}, nullptr));
+      TF_ASSERT_OK(sess->Close());
       delete sess;
     }
 
     // Gets the variable's value.
     {
       Session* sess = NewRemote(Options(master, 1));
-      TF_CHECK_OK(sess->Create(gdef));
-      std::vector<std::pair<string, Tensor>> inp;
+      TF_ASSERT_OK(sess->Create(gdef));
+      std::vector<std::pair<std::string, Tensor>> inp;
       std::vector<Tensor> ret;
-      TF_CHECK_OK(sess->Run(inp, {get_name}, {}, &ret));
+      TF_ASSERT_OK(sess->Run(inp, {get_name}, {}, &ret));
       ASSERT_EQ(ret.size(), 1);
       EXPECT_EQ(ret[0].scalar<float>()(), 1.0 * (1 + rep));
-      TF_CHECK_OK(sess->Close());
+      TF_ASSERT_OK(sess->Close());
       delete sess;
     }
   }
 }
 
-void CreateInvalidGraph(const string& graph_def_ascii,
-                        const string& error_substring) {
+TEST(SessionTest, SharedVarWithMultipleLearnerReplicas) {
+  std::unique_ptr<test::TestCluster> cluster;
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"variable_server", /*num_tasks=*/1},
+                 TestJob{"learner", /*num_tasks=*/2, /*num_replicas=*/2}}),
+      &cluster));
+  for (const auto& device : cluster->devices()) {
+    LOG(INFO) << device.DebugString();
+  }
+
+  ASSERT_EQ(cluster->devices().size(), 3);
+
+  GraphDef gdef;
+  std::string init_name;
+  std::string inc_name;
+  std::string get_name;
+
+  std::string var_server_device = "/job:variable_server/replica:0/task:0";
+  std::string learner_0_device = "/job:learner/replica:0/task:0";
+  std::string learner_1_device = "/job:learner/replica:1/task:0";
+
+  LOG(INFO) << "Learners: " << absl::StrJoin(cluster->targets("learner"), "; ");
+  {
+    Graph g(OpRegistry::Global());
+    Tensor one(DT_FLOAT, TensorShape({}));
+    one.scalar<float>()() = 1.0;
+    Node* var = test::graph::Var(&g, DT_FLOAT, one.shape());
+    var->mutable_def()->set_device(var_server_device);
+    Node* init = test::graph::Assign(&g, var, test::graph::Constant(&g, one));
+    init_name = init->name();
+    Node* update = test::graph::Assign(
+        &g, var, test::graph::Add(&g, var, test::graph::Constant(&g, one)));
+    inc_name = update->name();
+    get_name = var->name();
+    test::graph::ToGraphDef(&g, &gdef);
+  }
+
+  // Initialize using learner 0, then learner 1. Each session should remain
+  // valid.
+  Session* learner0 = NewRemote(Options(cluster->targets("learner")[0], 1));
+
+  {
+    TF_ASSERT_OK(learner0->Create(gdef));
+    std::vector<std::pair<std::string, Tensor>> inp;
+    TF_ASSERT_OK(learner0->Run(inp, {}, {init_name}, nullptr));
+  }
+
+  // Increment with learner 0
+  for (int rep = 1; rep < 10; ++rep) {
+    std::vector<std::pair<std::string, Tensor>> inp;
+    TF_ASSERT_OK(learner0->Run(inp, {}, {inc_name}, nullptr));
+  }
+
+  Session* learner1 = NewRemote(Options(cluster->targets("learner")[1], 1));
+  TF_ASSERT_OK(learner1->Create(gdef));
+  // Increment with learner 1
+  for (int rep = 1; rep < 10; ++rep) {
+    std::vector<std::pair<std::string, Tensor>> inp;
+    TF_ASSERT_OK(learner1->Run(inp, {}, {inc_name}, nullptr));
+  }
+
+  // Fetch results with both and validate they are the same.
+  std::vector<std::pair<std::string, Tensor>> inp;
+  std::vector<Tensor> ret;
+  TF_ASSERT_OK(learner0->Run(inp, {get_name}, {}, &ret));
+  ASSERT_EQ(ret.size(), 1);
+  EXPECT_EQ(ret[0].scalar<float>()(), 1.0 * 19);
+
+  TF_ASSERT_OK(learner1->Run(inp, {get_name}, {}, &ret));
+  ASSERT_EQ(ret.size(), 1);
+  EXPECT_EQ(ret[0].scalar<float>()(), 1.0 * 19);
+
+  TF_ASSERT_OK(learner0->Close());
+  TF_ASSERT_OK(learner1->Close());
+}
+
+void CreateInvalidGraph(const std::string& graph_def_ascii,
+                        const std::string& error_substring) {
   GraphDef graph;
   CHECK(protobuf::TextFormat::ParseFromString(graph_def_ascii, &graph));
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
-  Status s = session->Create(graph);
+  absl::Status s = session->Create(graph);
 
   ASSERT_FALSE(s.ok());
-  EXPECT_NE(s.error_message().find(error_substring), string::npos);
+  EXPECT_NE(s.message().find(error_substring), std::string::npos);
 }
 
 TEST(SessionTest, InvalidOpName) {
@@ -931,7 +1083,6 @@ TEST(SessionTest, InvalidOpInputName) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                      "Illegal op input name");
@@ -950,7 +1101,6 @@ TEST(SessionTest, InvalidOpInputName) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                      "Illegal op input name");
@@ -969,7 +1119,6 @@ TEST(SessionTest, InvalidOpInputName) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                      "Illegal op input name");
@@ -988,7 +1137,6 @@ TEST(SessionTest, InvalidOpInputName) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                      "Illegal op input name");
@@ -1012,11 +1160,15 @@ TEST(SessionTest, ExtendValidation) {
   ASSERT_TRUE(success);
 
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
 
   std::unique_ptr<Session> session(
       NewRemote(Options(cluster->targets()[0], 1)));
-  TF_CHECK_OK(session->Create(graph));
+  TF_ASSERT_OK(session->Create(graph));
 
   // 1. Fail with an unknown input name.
   GraphDef extension;
@@ -1026,15 +1178,14 @@ TEST(SessionTest, ExtendValidation) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                                                   &extension);
   ASSERT_TRUE(success);
 
-  Status s = session->Extend(extension);
+  absl::Status s = session->Extend(extension);
   ASSERT_FALSE(s.ok());
-  EXPECT_NE(s.error_message().find("Illegal op input name"), string::npos);
+  EXPECT_NE(s.message().find("Illegal op input name"), std::string::npos);
 
   // 2. Succeed with a valid node.
   success = protobuf::TextFormat::ParseFromString(R"(
@@ -1043,12 +1194,11 @@ TEST(SessionTest, ExtendValidation) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                                                   &extension);
   ASSERT_TRUE(success);
-  TF_CHECK_OK(session->Extend(extension));
+  TF_ASSERT_OK(session->Extend(extension));
 
   // 2. Fail with a duplicate node.
   success = protobuf::TextFormat::ParseFromString(R"(
@@ -1057,15 +1207,14 @@ TEST(SessionTest, ExtendValidation) {
       attr { key: 'T' value { type: DT_FLOAT } }
       attr { key: 'transpose_a' value { b: false } }
       attr { key: 'transpose_b' value { b: false } }
-      attr { key: '_kernel' value { s: 'eigen' } }
     }
   )",
                                                   &extension);
   ASSERT_TRUE(success);
   s = session->Extend(extension);
   ASSERT_FALSE(s.ok());
-  EXPECT_NE(s.error_message().find("'b', which was created by a previous call"),
-            string::npos);
+  EXPECT_NE(s.message().find("'b', which was created by a previous call"),
+            std::string::npos);
 }
 // Tests that Create() with "operation_timeout_in_ms" set times out.
 TEST(SessionTest, CreateTimeoutWithSessionOptions) {
@@ -1080,7 +1229,7 @@ TEST(SessionTest, CreateTimeoutWithSessionOptions) {
   test::graph::Delay(&graph, b, Microseconds(1000000));
   GraphDef gdef;
   test::graph::ToGraphDef(&graph, &gdef);
-  Status status = session->Create(gdef);
+  absl::Status status = session->Create(gdef);
   // Either error is possible, depending on the environment.
   EXPECT_TRUE(error::DEADLINE_EXCEEDED == status.code() ||
               error::UNAVAILABLE == status.code());
@@ -1100,7 +1249,7 @@ TEST(SessionTest, CreateTimeoutWithRunOptions) {
   RunOptions run_options;
   // Sets RunOption timeout_in_ms to 20.
   run_options.set_timeout_in_ms(20);
-  Status status = session->Create(run_options, gdef);
+  absl::Status status = session->Create(run_options, gdef);
   // Either error is possible, depending on the environment.
   EXPECT_TRUE(error::DEADLINE_EXCEEDED == status.code() ||
               error::UNAVAILABLE == status.code());
@@ -1110,7 +1259,11 @@ TEST(SessionTest, CreateTimeoutWithRunOptions) {
 TEST(SessionTest, RunTimeoutWithSessionOptions) {
   // Creates a RemoteSession with "operation_timeout_in_ms" set to 100.
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 1, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/1}}),
+      &cluster));
   SessionOptions options = Options(cluster->targets()[0], 100);
   options.config.set_operation_timeout_in_ms(1);
   std::unique_ptr<Session> session(NewRemote(options));
@@ -1122,11 +1275,11 @@ TEST(SessionTest, RunTimeoutWithSessionOptions) {
   GraphDef gdef;
   test::graph::ToGraphDef(&graph, &gdef);
   RunOptions run_options;
-  TF_CHECK_OK(session->Create(run_options, gdef));
+  TF_ASSERT_OK(session->Create(run_options, gdef));
 
   // Verifies that Run() times out, and the error code is DEADLINE_EXCEEDED.
-  std::vector<std::pair<string, Tensor>> inputs;
-  Status status = session->Run(inputs, {}, {b_delay->name()}, nullptr);
+  std::vector<std::pair<std::string, Tensor>> inputs;
+  absl::Status status = session->Run(inputs, {}, {b_delay->name()}, nullptr);
   // TODO(sherrym): Due to potentially a GRPC bug, we sometimes get
   // GRPC_CHTTP2_INTERNAL_ERROR which is mapped to error::INTERNAL.
   EXPECT_TRUE(error::DEADLINE_EXCEEDED == status.code() ||
@@ -1136,7 +1289,11 @@ TEST(SessionTest, RunTimeoutWithSessionOptions) {
 // Tests that Run() with "timeout_in_ms" set times out.
 TEST(SessionTest, RunTimeoutWithRunOptions) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 1, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/1}}),
+      &cluster));
   SessionOptions options = Options(cluster->targets()[0], 1);
   std::unique_ptr<Session> session(NewRemote(options));
 
@@ -1146,14 +1303,14 @@ TEST(SessionTest, RunTimeoutWithRunOptions) {
   Node* b_delay = test::graph::Delay(&graph, b, Microseconds(1000000));
   GraphDef gdef;
   test::graph::ToGraphDef(&graph, &gdef);
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
 
   // Verifies that Run() times out, and the error code is DEADLINE_EXCEEDED.
-  std::vector<std::pair<string, Tensor>> inputs;
+  std::vector<std::pair<std::string, Tensor>> inputs;
   RunOptions run_options;
   run_options.set_timeout_in_ms(100);
-  Status status = session->Run(run_options, inputs, {}, {b_delay->name()},
-                               nullptr, nullptr);
+  absl::Status status = session->Run(run_options, inputs, {}, {b_delay->name()},
+                                     nullptr, nullptr);
   // TODO(sherrym): Due to potentially a GRPC bug, we sometimes get
   // GRPC_CHTTP2_INTERNAL_ERROR which is mapped to error::INTERNAL.
   EXPECT_TRUE(error::DEADLINE_EXCEEDED == status.code() ||
@@ -1162,7 +1319,11 @@ TEST(SessionTest, RunTimeoutWithRunOptions) {
 
 TEST(SessionTest, TestCompression) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 1, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/1}}),
+      &cluster));
   SessionOptions options = Options(cluster->targets()[0], 100);
   RPCOptions* rpc_options = options.config.mutable_rpc_options();
   rpc_options->set_compression_algorithm("deflate");
@@ -1178,29 +1339,33 @@ TEST(SessionTest, TestCompression) {
   GraphDef gdef;
   graph.ToGraphDef(&gdef);
   RunOptions run_options;
-  TF_CHECK_OK(session->Create(run_options, gdef));
+  TF_ASSERT_OK(session->Create(run_options, gdef));
 
-  std::vector<std::pair<string, Tensor>> inputs;
+  std::vector<std::pair<std::string, Tensor>> inputs;
   std::vector<Tensor> outputs;
-  TF_CHECK_OK(session->Run(inputs, {b->name()}, {}, &outputs));
+  TF_ASSERT_OK(session->Run(inputs, {b->name()}, {}, &outputs));
   ASSERT_EQ(1, outputs.size());
   IsSingleFloatValue(outputs[0], kTestValue);
 }
 
 TEST(GrpcSessionTest, ErrorAggregationTwoWorkersTwoErrors) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(1, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(1, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
   auto& devs = cluster->devices();
-  const string& master = cluster->targets()[0];
+  auto master = cluster->targets()[0];
   // worker 1
-  const string w1_dev1 = devs[0].name();
+  const std::string w1_dev1 = devs[0].name();
   // worker 2
-  const string w2_dev1 = devs[1].name();
+  const std::string w2_dev1 = devs[1].name();
 
   LOG(INFO) << "master " << master << "w1_dev1 " << w1_dev1 << " w2_dev1 "
             << w2_dev1;
   GraphDef gdef;
-  std::vector<string> fetches;
+  std::vector<std::string> fetches;
   {
     // Set up a graph to test the error handling when two workers both reports
     // original errors. The expected behavior is:
@@ -1238,19 +1403,19 @@ TEST(GrpcSessionTest, ErrorAggregationTwoWorkersTwoErrors) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
     std::vector<Tensor> outputs;
-    Status status = session->Run({}, fetches, {}, &outputs);
+    absl::Status status = session->Run({}, fetches, {}, &outputs);
     LOG(INFO) << status;
     EXPECT_FALSE(status.ok());
     // Status contains the error either worker1 or worker2.
-    EXPECT_NE(status.ToString().find("fantasia"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia"), std::string::npos);
     EXPECT_EQ(status.code(), error::Code::INTERNAL);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -1259,20 +1424,24 @@ TEST(GrpcSessionTest, ErrorAggregationTwoWorkersTwoErrors) {
 
 TEST(GrpcSessionTest, ErrorAggregationTwoWorkerRace) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(2, 0), 2, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(2, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/2}}),
+      &cluster));
   auto& devs = cluster->devices();
-  const string& master = cluster->targets()[0];
+  auto master = cluster->targets()[0];
   // worker 1
-  const string w1_dev1 = devs[0].name();
-  const string w1_dev2 = devs[1].name();
+  const std::string w1_dev1 = devs[0].name();
+  const std::string w1_dev2 = devs[1].name();
   // worker 2
-  const string w2_dev1 = devs[2].name();
+  const std::string w2_dev1 = devs[2].name();
 
   LOG(INFO) << "master " << master << "w1_dev1 " << w1_dev1 << " w1_dev2 "
             << w1_dev2 << " w2_dev1 " << w2_dev1;
   GraphDef gdef;
-  std::vector<string> fetches;
-  std::vector<string> targets;
+  std::vector<std::string> fetches;
+  std::vector<std::string> targets;
   {
     // Set up a graph to test the error handling when a derived error is
     // reported to master before the original error. The expected behavior is:
@@ -1317,21 +1486,21 @@ TEST(GrpcSessionTest, ErrorAggregationTwoWorkerRace) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
     std::vector<Tensor> outputs;
-    Status status = session->Run({}, fetches, targets, &outputs);
+    absl::Status status = session->Run({}, fetches, targets, &outputs);
     LOG(INFO) << status;
     EXPECT_FALSE(status.ok());
     // assert status contains the root error
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
     // assert status does not contain cancelled error.
-    EXPECT_EQ(status.ToString().find("Cancelled"), string::npos);
+    EXPECT_EQ(status.ToString().find("Cancelled"), std::string::npos);
     EXPECT_EQ(status.code(), error::Code::INTERNAL);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -1340,22 +1509,26 @@ TEST(GrpcSessionTest, ErrorAggregationTwoWorkerRace) {
 
 TEST(GrpcSessionTest, ErrorAggregationThreeWorkerRaceVariant1) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(2, 0), 3, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(2, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/3}}),
+      &cluster));
   auto& devs = cluster->devices();
-  const string& master = cluster->targets()[0];
+  auto master = cluster->targets()[0];
   // worker 1
-  const string w1_dev1 = devs[0].name();
-  const string w1_dev2 = devs[1].name();
+  const std::string w1_dev1 = devs[0].name();
+  const std::string w1_dev2 = devs[1].name();
   // worker 2
-  const string w2_dev1 = devs[2].name();
+  const std::string w2_dev1 = devs[2].name();
   // worker 3
-  const string w3_dev1 = devs[4].name();
+  const std::string w3_dev1 = devs[4].name();
 
   LOG(INFO) << "master " << master << "w1_dev1 " << w1_dev1 << " w1_dev2 "
             << w1_dev2 << " w2_dev1 " << w2_dev1 << " w3_dev1 " << w3_dev1;
   GraphDef gdef;
-  std::vector<string> fetches;
-  std::vector<string> targets;
+  std::vector<std::string> fetches;
+  std::vector<std::string> targets;
   {
     // Set up a graph to test the error handling when a derived error is
     // reported to master before the original error and a third worker is
@@ -1412,22 +1585,22 @@ TEST(GrpcSessionTest, ErrorAggregationThreeWorkerRaceVariant1) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
     std::vector<Tensor> outputs;
-    Status status = session->Run({}, fetches, targets, &outputs);
+    absl::Status status = session->Run({}, fetches, targets, &outputs);
     LOG(INFO) << status;
     EXPECT_FALSE(status.ok());
     // assert status contains the root error
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
     // assert status does not contain cancelled or aborted error.
-    EXPECT_EQ(status.ToString().find("Cancelled"), string::npos);
-    EXPECT_EQ(status.ToString().find("Aborted"), string::npos);
+    EXPECT_EQ(status.ToString().find("Cancelled"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("Aborted"), std::string::npos);
     EXPECT_EQ(status.code(), error::Code::INTERNAL);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.
@@ -1436,22 +1609,26 @@ TEST(GrpcSessionTest, ErrorAggregationThreeWorkerRaceVariant1) {
 
 TEST(GrpcSessionTest, ErrorAggregationThreeWorkerRaceVariant2) {
   std::unique_ptr<test::TestCluster> cluster;
-  TF_CHECK_OK(test::TestCluster::MakeTestCluster(Devices(2, 0), 3, &cluster));
+  TF_ASSERT_OK(test::TestCluster::MakeTestCluster(
+      TestClusterConfig()
+          .Options(Devices(2, 0))
+          .Jobs({TestJob{"localhost", /*num_tasks=*/3}}),
+      &cluster));
   auto& devs = cluster->devices();
-  const string& master = cluster->targets()[0];
+  auto master = cluster->targets()[0];
   // worker 1
-  const string w1_dev1 = devs[0].name();
-  const string w1_dev2 = devs[1].name();
+  const std::string w1_dev1 = devs[0].name();
+  const std::string w1_dev2 = devs[1].name();
   // worker 2
-  const string w2_dev1 = devs[2].name();
+  const std::string w2_dev1 = devs[2].name();
   // worker 3
-  const string w3_dev1 = devs[4].name();
+  const std::string w3_dev1 = devs[4].name();
 
   LOG(INFO) << "master " << master << "w1_dev1 " << w1_dev1 << " w1_dev2 "
             << w1_dev2 << " w2_dev1 " << w2_dev1 << " w3_dev1 " << w3_dev1;
   GraphDef gdef;
-  std::vector<string> fetches;
-  std::vector<string> targets;
+  std::vector<std::string> fetches;
+  std::vector<std::string> targets;
   {
     // Set up a graph to test the error handling when a derived error is
     // reported to master before the original error and a third worker is
@@ -1509,22 +1686,22 @@ TEST(GrpcSessionTest, ErrorAggregationThreeWorkerRaceVariant2) {
   std::unique_ptr<Session> session(NewRemote(Options(master, 1)));
   ASSERT_TRUE(session != nullptr);
 
-  TF_CHECK_OK(session->Create(gdef));
+  TF_ASSERT_OK(session->Create(gdef));
   {
     std::vector<Tensor> outputs;
-    Status status = session->Run({}, fetches, targets, &outputs);
+    absl::Status status = session->Run({}, fetches, targets, &outputs);
     LOG(INFO) << status;
     EXPECT_FALSE(status.ok());
     // assert status contains the root error
-    EXPECT_NE(status.ToString().find("fantasia!"), string::npos);
+    EXPECT_NE(status.ToString().find("fantasia!"), std::string::npos);
     // assert status does not contain cancelled or aborted error.
-    EXPECT_EQ(status.ToString().find("Cancelled"), string::npos);
-    EXPECT_EQ(status.ToString().find("Aborted"), string::npos);
+    EXPECT_EQ(status.ToString().find("Cancelled"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("Aborted"), std::string::npos);
     EXPECT_EQ(status.code(), error::Code::INTERNAL);
   }
   // session->Close() shall clean up all states related to the session->
   // E.g., deregisters subgraph with workers, etc.
-  TF_CHECK_OK(session->Close());
+  TF_ASSERT_OK(session->Close());
 
   // Sleep a bit so that most of asynchronous works finishes before
   // the test process finishes.

@@ -10,7 +10,11 @@ tf_module {
   }
   member {
     name: "GRAPHVIZ_DOT"
-    mtype: "<type \'int\'>"
+    mtype: "<class \'int\'>"
+  }
+  member {
+    name: "INT16"
+    mtype: "<class \'tensorflow.python.framework.dtypes.DType\'>"
   }
   member {
     name: "INT32"
@@ -34,6 +38,6 @@ tf_module {
   }
   member {
     name: "TFLITE"
-    mtype: "<type \'int\'>"
+    mtype: "<class \'int\'>"
   }
 }

@@ -13,19 +13,25 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "tensorflow/cc/framework/gradients.h"
+
 #include <deque>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "tensorflow/cc/framework/grad_op_registry.h"
-#include "tensorflow/cc/framework/gradients.h"
 #include "tensorflow/cc/framework/while_gradients.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/graph/algorithm.h"
-#include "tensorflow/core/graph/graph_constructor.h"
 #include "tensorflow/core/graph/while_context.h"
 #include "tensorflow/core/lib/gtl/map_util.h"
 #include "tensorflow/core/platform/macros.h"
@@ -34,9 +40,7 @@ namespace tensorflow {
 namespace {
 
 struct OutputHash {
-  uint64 operator()(const Output& x) const {
-    return x.hash();
-  }
+  uint64_t operator()(const Output& x) const { return x.hash(); }
 };
 
 struct OutputEq {
@@ -54,31 +58,31 @@ class SymbolicGradientBuilder {
                           const std::vector<Output>& grad_inputs,
                           std::vector<Output>* grad_outputs);
 
-  Status AddGradients();
+  absl::Status AddGradients();
 
   static Output NoGradient() { return Output(nullptr, -1); }
 
  private:
-  Status Initialize();
+  absl::Status Initialize();
 
   // For each forward edge from `src` to `dst` in the initial/forward graph:
   // propagates gradients `dst_grad` backwards along the edge from `src`
   // to `dst` in the graph. This will add `dst_grad` to the list of pending
   // gradients for the node associated with `src`.
-  Status BackpropAlongEdge(const Output& dst_grad, const Output& src);
+  absl::Status BackpropAlongEdge(const Output& dst_grad, const Output& src);
 
   // Adds a node to the graph (returned in `grad`) that sums the in-bound
   // gradients to `src` (if there are more than one).
-  Status SumGradients(const Output& src, Output* grad);
+  absl::Status SumGradients(const Output& src, Output* grad);
 
   // Returns true if `opname` is registered in `registry_` with no gradient
   // function, false otherwise.
-  bool IsPrimitiveOpWithNoGrad(const string& opname);
+  bool IsPrimitiveOpWithNoGrad(const std::string& opname);
 
   // Call the gradient function for `op`, storing the result in `grad_outputs`.
-  Status CallGradFunction(const Operation& op,
-                          const std::vector<Output>& grad_inputs,
-                          std::vector<Output>* grad_outputs);
+  absl::Status CallGradFunction(const Operation& op,
+                                const std::vector<Output>& grad_inputs,
+                                std::vector<Output>* grad_outputs);
 
   // Returns a list mapping whether each node in the graph is reachable
   // from outputs_. Keyed by node id.
@@ -89,7 +93,7 @@ class SymbolicGradientBuilder {
   // nodes (which are the first nodes of a loop encountered in the backwards
   // pass) are passed to this function rather than processed normally.
   // `summed_grads` is the sum of `exit_node`s gradients.
-  Status ProcessWhileLoop(Node* exit_node, const Output& summed_grads);
+  absl::Status ProcessWhileLoop(Node* exit_node, const Output& summed_grads);
 
   // Gets the set of node ids at which to stop backprop. These are all elements
   // of `outputs_` that do not get transitively consumed by other `outputs_`.
@@ -134,7 +138,8 @@ class SymbolicGradientBuilder {
   // multiple incoming gradients, but we only store the combined Output here).
   std::map<WhileContext*, std::map<Node*, Output>> while_backprops_;
 
-  TF_DISALLOW_COPY_AND_ASSIGN(SymbolicGradientBuilder);
+  SymbolicGradientBuilder(const SymbolicGradientBuilder&) = delete;
+  void operator=(const SymbolicGradientBuilder&) = delete;
 };
 
 SymbolicGradientBuilder::SymbolicGradientBuilder(
@@ -148,10 +153,10 @@ SymbolicGradientBuilder::SymbolicGradientBuilder(
       grad_inputs_(grad_inputs),
       grad_outputs_(grad_outputs) {}
 
-Status SymbolicGradientBuilder::BackpropAlongEdge(const Output& dst_grad,
-                                                  const Output& src) {
+absl::Status SymbolicGradientBuilder::BackpropAlongEdge(const Output& dst_grad,
+                                                        const Output& src) {
   if (src.node() == nullptr) {
-    return errors::Internal("Attempted to backprop along an invalid edge.");
+    return absl::InternalError("Attempted to backprop along an invalid edge.");
   }
   auto iter = backprops_.find(src);
   if (iter != backprops_.end()) {
@@ -161,7 +166,7 @@ Status SymbolicGradientBuilder::BackpropAlongEdge(const Output& dst_grad,
       ready_.push_back(src.node());
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 std::vector<bool> SymbolicGradientBuilder::GetReachableNodes() {
@@ -246,18 +251,18 @@ std::unordered_set<int> SymbolicGradientBuilder::GetStopBackpropNodes(
   return stop_backprop_nodes;
 }
 
-Status SymbolicGradientBuilder::Initialize() {
+absl::Status SymbolicGradientBuilder::Initialize() {
   if (outputs_.size() != grad_inputs_.size()) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(
         "Must specify a gradient input for each output.");
   }
   std::vector<bool> reachable_nodes = GetReachableNodes();
   for (const Output& input : inputs_) {
     if (!reachable_nodes[input.node()->id()]) {
-      return errors::InvalidArgument(
-          "Cannot compute the partial derivative for node '",
-          input.node()->name(),
-          "' as it's unreachable from the output node(s).");
+      return absl::InvalidArgumentError(
+          absl::StrCat("Cannot compute the partial derivative for node '",
+                       input.node()->name(),
+                       "' as it's unreachable from the output node(s)."));
     }
   }
   grad_outputs_->clear();
@@ -336,14 +341,15 @@ Status SymbolicGradientBuilder::Initialize() {
       TF_RETURN_IF_ERROR(BackpropAlongEdge(grad_inputs_[i], outputs_[i]));
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status SymbolicGradientBuilder::SumGradients(const Output& src, Output* grad) {
+absl::Status SymbolicGradientBuilder::SumGradients(const Output& src,
+                                                   Output* grad) {
   auto iter = backprops_.find(src);
   if (iter == backprops_.end()) {
-    return errors::Internal(
-        "Unable to find backprop list for node.id ", src.node()->name());
+    return absl::InternalError(absl::StrCat(
+        "Unable to find backprop list for node.id ", src.node()->name()));
   }
   const auto& grads = iter->second;
   // Filter any backpropped 'NoGradient' Outputs from 'grads' (if needed).
@@ -367,34 +373,34 @@ Status SymbolicGradientBuilder::SumGradients(const Output& src, Output* grad) {
     *grad = ops::AddN(scope_, grads_to_keep);
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-bool SymbolicGradientBuilder::IsPrimitiveOpWithNoGrad(const string& opname) {
+bool SymbolicGradientBuilder::IsPrimitiveOpWithNoGrad(
+    const std::string& opname) {
   ops::GradFunc grad_fn;
-  Status s = registry_->Lookup(opname, &grad_fn);
+  absl::Status s = registry_->Lookup(opname, &grad_fn);
   return s.ok() && (grad_fn == nullptr);
 }
 
-Status SymbolicGradientBuilder::CallGradFunction(
-    const Operation& op,
-    const std::vector<Output>& grad_inputs,
+absl::Status SymbolicGradientBuilder::CallGradFunction(
+    const Operation& op, const std::vector<Output>& grad_inputs,
     std::vector<Output>* grad_outputs) {
   ops::GradFunc grad_fn;
   TF_RETURN_IF_ERROR(registry_->Lookup(op.node()->type_string(), &grad_fn));
   TF_RETURN_IF_ERROR(grad_fn(scope_, op, grad_inputs, grad_outputs));
   TF_RETURN_IF_ERROR(scope_.status());
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status SymbolicGradientBuilder::ProcessWhileLoop(Node* exit_node,
-                                                 const Output& summed_grads) {
+absl::Status SymbolicGradientBuilder::ProcessWhileLoop(
+    Node* exit_node, const Output& summed_grads) {
   // TODO(skyewm): detect second-order gradient and return bad status
   // TODO(skyewm): handle (or at least detect) nested while loops
 
   // TODO(skyewm): handle NoGradient in while loop
   if (summed_grads == NoGradient()) {
-    return errors::Unimplemented(
+    return absl::UnimplementedError(
         "Missing gradient into while loop not yet implemented");
   }
 
@@ -410,12 +416,13 @@ Status SymbolicGradientBuilder::ProcessWhileLoop(Node* exit_node,
   // Wait until we have all exit nodes' backprops collected before processing
   // the while loop.
   // TODO(skyewm): what if not all the exit nodes are reachable?
-  if (backprops.size() < while_ctx->exit_nodes().size()) return Status::OK();
+  if (backprops.size() < while_ctx->exit_nodes().size())
+    return absl::OkStatus();
 
   // We've seen all the exit nodes for this loop and have collected all the
   // backprops. Create the gradient graph for the while loop.
   Scope while_scope =
-      scope_.NewSubScope(strings::StrCat(while_ctx->frame_name(), "_grad"));
+      scope_.NewSubScope(absl::StrCat(while_ctx->frame_name(), "_grad"));
   std::vector<Output> dy;
   for (Node* n : while_ctx->exit_nodes()) dy.push_back(backprops[n]);
   std::vector<Output> dx;
@@ -424,17 +431,17 @@ Status SymbolicGradientBuilder::ProcessWhileLoop(Node* exit_node,
   // Backprop along the in edges to the while loop (i.e. the inputs to the enter
   // nodes)
   DCHECK_EQ(dx.size(), while_ctx->enter_nodes().size());
-  for (int i = 0; i < dx.size(); ++i) {
+  for (int i = 0, end = dx.size(); i < end; ++i) {
     Node* enter_node = while_ctx->enter_nodes()[i];
     for (const Edge* e : enter_node->in_edges()) {
       if (e->IsControlEdge()) continue;
       TF_RETURN_IF_ERROR(BackpropAlongEdge(dx[i], {e->src(), e->src_output()}));
     }
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
-Status SymbolicGradientBuilder::AddGradients() {
+absl::Status SymbolicGradientBuilder::AddGradients() {
   // Initialize backprops.
   TF_RETURN_IF_ERROR(Initialize());
 
@@ -488,7 +495,7 @@ Status SymbolicGradientBuilder::AddGradients() {
     // All loop-specific control flow ops should have been handled above
     DCHECK(!n->IsEnter() && !n->IsNextIteration()) << n->DebugString();
 
-    const size_t num_no_grad = no_grad_dy_indices.size();
+    const int num_no_grad = no_grad_dy_indices.size();
     if (IsPrimitiveOpWithNoGrad(n->type_string()) || num_no_grad == num_y) {
       // No grad defined for this op, or all outputs returned 'NoGradient':
       // Backprop 'NoGradient' along the in edges.
@@ -521,15 +528,15 @@ Status SymbolicGradientBuilder::AddGradients() {
     // gradient function to the src node/output to which it should be
     // backpropped. Maybe grad functions can return a vector of Output pairs to
     // make this association explicit.
-    size_t dx_index = 0;
     for (const Edge* e : n->in_edges()) {
       if (e->IsControlEdge()) continue;
-      if (dx_index == dx.size()) {
-        return errors::Internal(
-            "Invalid gradient output index: ", dx_index, " size: ", dx.size());
+      size_t dx_index = e->dst_input();
+      if (dx_index >= dx.size()) {
+        return absl::InternalError(absl::StrCat(
+            "Invalid gradient output index: ", dx_index, " size: ", dx.size()));
       }
       TF_RETURN_IF_ERROR(
-          BackpropAlongEdge(dx[dx_index++], {e->src(), e->src_output()}));
+          BackpropAlongEdge(dx[dx_index], {e->src(), e->src_output()}));
     }
   }
 
@@ -549,25 +556,25 @@ Status SymbolicGradientBuilder::AddGradients() {
     int num_requested_inputs = p.first->num_outputs() - pending_[p.first->id()];
     CHECK_EQ(num_requested_inputs, p.second);
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 }  // namespace
 
-Status AddSymbolicGradients(const Scope& scope,
-                            const std::vector<Output>& outputs,
-                            const std::vector<Output>& inputs,
-                            const std::vector<Output>& grad_inputs,
-                            std::vector<Output>* grad_outputs) {
+absl::Status AddSymbolicGradients(const Scope& scope,
+                                  const std::vector<Output>& outputs,
+                                  const std::vector<Output>& inputs,
+                                  const std::vector<Output>& grad_inputs,
+                                  std::vector<Output>* grad_outputs) {
   SymbolicGradientBuilder builder(scope, ops::GradOpRegistry::Global(), outputs,
                                   inputs, grad_inputs, grad_outputs);
   return builder.AddGradients();
 }
 
-Status AddSymbolicGradients(const Scope& scope,
-                            const std::vector<Output>& outputs,
-                            const std::vector<Output>& inputs,
-                            std::vector<Output>* grad_outputs) {
+absl::Status AddSymbolicGradients(const Scope& scope,
+                                  const std::vector<Output>& outputs,
+                                  const std::vector<Output>& inputs,
+                                  std::vector<Output>* grad_outputs) {
   std::vector<Output> grad_inputs;
   grad_inputs.reserve(outputs.size());
   for (const Output& output : outputs) {

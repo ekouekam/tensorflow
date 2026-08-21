@@ -6,7 +6,7 @@ tf.distribute.Strategy is a TensorFlow API to distribute training across
 multiple GPUs, multiple machines or TPUs. Using this API, users can distribute
 their existing models and training code with minimal code changes.
 
-It can be used with TensorFlow's high level APIs, tf.keras and tf.estimator,
+It can be used with TensorFlow's high level APIs, like tf.keras,
 with just a couple of lines of code change. It does so by changing the
 underlying components of TensorFlow to become strategy-aware.
 This includes variables, layers, models, optimizers, metrics, summaries,
@@ -21,8 +21,6 @@ and checkpoints.
 [Distributed Training With Custom Training Loops Tutorial](https://www.tensorflow.org/tutorials/distribute/custom_training)
 
 [Multiworker Training With Keras Tutorial](https://www.tensorflow.org/tutorials/distribute/multi_worker_with_keras)
-
-[Multiworker Training With Estimator Tutorial](https://www.tensorflow.org/tutorials/distribute/multi_worker_with_estimator)
 
 [Save and Load with Distribution Strategy](https://www.tensorflow.org/tutorials/distribute/save_and_load)
 
@@ -49,7 +47,7 @@ model.evaluate(dataset)
 
 ```python
 # Create the strategy instance.
-tpu_strategy = tf.distribute.experimental.TPUStrategy(resolver)
+tpu_strategy = tf.distribute.TPUStrategy(resolver)
 
 
 # Create the keras model under strategy.scope()
@@ -67,7 +65,7 @@ def train_step(iterator):
     grads = tape.gradient(loss, model.variables)
     return grads
 
-  return tpu_strategy.experimental_run_v2(
+  return tpu_strategy.run(
       step_fn, args=(next(iterator),))
 
 # Run the loop body once on at dataset.

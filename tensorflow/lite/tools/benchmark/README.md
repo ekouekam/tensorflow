@@ -1,4 +1,4 @@
-# TFLite Model Benchmark Tool
+# TFLite Model Benchmark Tool with C++ Binary
 
 ## Description
 
@@ -25,72 +25,281 @@ The binary takes the following required parameters:
 
 and the following optional parameters:
 
-*   `num_threads`: `int` (default=1) \
-    The number of threads to use for running TFLite interpreter.
+*   `signature_to_run_for`: `string` (default="") \
+    If the model contains multiple signatures, use this flag to specify the
+    signature to benchmark.
+    - If multiple signatures are present and this flag is not specified, the
+    benchmark will throw an error.
+    - If only one signature is present and this flag is not specified, the
+    default signature will be used.
+*   `num_threads`: `int` (default=-1) \
+    The number of threads to use for running TFLite interpreter. By default,
+    this is set to the platform default value -1.
 *   `warmup_runs`: `int` (default=1) \
     The number of warmup runs to do before starting the benchmark.
 *   `num_runs`: `int` (default=50) \
     The number of runs. Increase this to reduce variance.
+*   `max_secs` : float (default=150.0) \
+    The maximum number of seconds the benchmark will run before being
+    terminated.
 *   `run_delay`: `float` (default=-1.0) \
     The delay in seconds between subsequent benchmark runs. Non-positive values
     mean use no delay.
-*   `use_xnnpack`: `bool` (default=false) \
-    Whether to use the XNNPack delegate.
-*   `use_hexagon`: `bool` (default=false) \
-    Whether to use the Hexagon delegate. Not all devices may support the Hexagon
-    delegate, refer to the TensorFlow Lite documentation for more information
-    about which devices/chipsets are supported and about how to get the
-    required libraries. To use the Hexagon delegate also build the
-    hexagon_nn:libhexagon_interface.so target and copy the library to the
-    device. All libraries should be copied to /data/local/tmp on the device.
-*   `use_nnapi`: `bool` (default=false) \
-    Whether to use [Android NNAPI](https://developer.android.com/ndk/guides/neuralnetworks/).
-    This API is available on recent Android devices. Note that some Android P
-    devices will fail to use NNAPI for models in `/data/local/tmp/` and this
-    benchmark tool will not correctly use NNAPI. When on Android Q+, will also
-    print the names of NNAPI accelerators accessible through the
-    `nnapi_accelerator_name` flag.
-*   `nnapi_accelerator_name`: `str` (default="") \
-    The name of the NNAPI accelerator to use (requires Android Q+). If left
-    blank, NNAPI will automatically select which of the available accelerators
-    to use.
-*   `nnapi_execution_preference`: `string` (default="") \
-    Which [NNAPI execution preference](https://developer.android.com/ndk/reference/group/neural-networks.html#group___neural_networks_1gga034380829226e2d980b2a7e63c992f18af727c25f1e2d8dcc693c477aef4ea5f5)
-    to use when executing using NNAPI. Should be one of the
-    following: fast_single_answer, sustained_speed, low_power, undefined.
-*   `use_legacy_nnapi`: `bool` (default=false) \
-    Whether to use the legacy
-    [Android NNAPI](https://developer.android.com/ndk/guides/neuralnetworks/)
-    TFLite path, which requires the graph to be fully compatible with NNAPI.
-    This is available on recent Android devices. Note that some Android P
-    devices will fail to use NNAPI for models in `/data/local/tmp/` and this
-    benchmark tool will not correctly use NNAPI.
-*   `use_gpu`: `bool` (default=false) \
-    Whether to use the [GPU accelerator delegate](https://github.com/tensorflow/tensorflow/tree/master/tensorflow/lite/delegates/gpu).
-    This option is currently only available on Android and iOS devices.
-*   `gpu_wait_type`: `str` (default="") \
-    Which GPU wait_type option to use, when using GPU delegate on iOS. Should be
-    one of the following: passive, active, do_not_wait, aggressive. When left
-    blank, passive mode is used by default.
+*   `run_frequency`: `float` (default=-1.0) \
+    The frequency of running a benchmark run as the number of prorated runs per
+    second. If the targeted rate per second cannot be reached, the benchmark
+    would start the next run immediately, trying its best to catch up. If set,
+    this will override the `run_delay` parameter. A non-positive value means
+    there is no delay between subsequent runs.
 *   `enable_op_profiling`: `bool` (default=false) \
     Whether to enable per-operator profiling measurement.
-*   `hexagon_profiling`: `bool` (default=false) \
-    Whether to profile ops running on hexagon. Needs to be combined with
-    `enable_op_profiling`. When this is set to true the profile of ops
-    on hexagon DSP will be added to the profile table.
-    Note that, the reported data on hexagon is in cycles, not in ms like on cpu.
+*   `max_profiling_buffer_entries`: `int` (default=1024) \
+    The initial max number of profiling events that will be stored during each
+    inference run. It is only meaningful when `enable_op_profiling` is set to
+    `true`. Note, the actual value of this parameter will be adjusted if the
+    model has more nodes than the specified value of this parameter. Also, when
+    `allow_dynamic_profiling_buffer_increase` is set to `true`, the number of
+    profiling buffer entries will be increased dynamically.
+*   `allow_dynamic_profiling_buffer_increase`: `bool` (default=false) \
+    Whether allowing dynamic increase on the number of profiling buffer entries.
+    It is only meaningful when `enable_op_profiling` is set to `true`. Note,
+    allowing dynamic buffer size increase may cause more profiling overhead,
+    thus it is preferred to set `max_profiling_buffer_entries` to a large-enough
+    value.
+
+*  `op_profiling_output_mode`: `str` (default="stdout") \
+    The output mode for the profiling information generated. Requires
+    `enable_op_profiling` to be `true`. Takes one of the following 3 values:
+     - `stdout` : Print profiling information to STDOUT.
+     - `csv` : Print the profiling information in a CSV format.
+     - `proto` : Print the profiling information in a proto format as specified
+     in `tensorflow/lite/profiling/proto/profiling_info.proto`.
+*  `op_profiling_output_file`: `str` (default="") \
+    File path to export profile data to. The results are printed to
+    `stdout` if option is not set. Requires `enable_op_profiling` to be `true`
+    and the path to include the name of the output file; otherwise results are
+    printed to `stdout`.
+
+*  `export_model_runtime_info`: `bool` (default="false") \
+    Exports the model runtime information in a proto format as specified
+     in `tensorflow/lite/profiling/proto/model_runtime_info.proto`.
+*  `model_runtime_info_output_file`: `str` (default="") \
+    File path to export model runtime data to. The results are printed to
+    `stdout` if option is not set. Requires `export_model_runtime_info` to be
+    `true` and the path to include the name of the output file; otherwise
+    results are printed to `stdout`.
+
+*   `profiling_output_csv_file`: `str` (default="") \
+
+    WARNING: Deprecated, prefer using `op_profiling_output_mode` and
+    `op_profiling_output_file` instead.
+
+    File path to export profile data to as CSV. The results are printed to
+    `stdout` if option is not set. Requires `enable_op_profiling` to be `true`
+    and the path to include the name of the output CSV; otherwise results are
+    printed to `stdout`.
+
+*  `output_filepath`: `str` (default="") \
+    File path to save output tensor data to. If specified, the output tensor
+    values are saved as binary data in the file.
+
+*  `output_proto_filepath`: `str` (default="") \
+    File path to save output tensor data as tensorflow example proto. If
+    specified, the output tensor values are saved in tensorflow example and then
+    serialized to the file.
+
+*   `print_preinvoke_state`: `bool` (default=false) \
+    Whether to print out the TfLite interpreter internals just before calling
+    tflite::Interpreter::Invoke. The internals will include allocated memory
+    size of each tensor etc. Enabling this could help understand TfLite graph
+    and memory usage.
+
+*   `print_postinvoke_state`: `bool` (default=false) \
+    Whether to print out the TfLite interpreter internals just before benchmark
+    completes (i.e. after all repeated Invoke calls complete). The internals
+    will include allocated memory size of each tensor etc. Enabling this could
+    help understand TfLite graph and memory usage, particularly when there are
+    dynamic-shaped tensors in the graph.
+
+*   `report_peak_memory_footprint`: `bool` (default=false) \
+    Whether to report the peak memory footprint by periodically checking the
+    memory footprint. Internally, a separate thread will be spawned for this
+    periodic check. Therefore, the performance benchmark result could be
+    affected.
+
+*   `memory_footprint_check_interval_ms`: `int` (default=50) \
+    The interval in millisecond between two consecutive memory footprint checks.
+    This is only used when --report_peak_memory_footprint is set to true.
+
+*   `dry_run`: `bool` (default=false) \
+    Whether to run the tool just with simply loading the model, allocating
+    tensors etc. but without actually invoking any op kernels.
+
+*   `verbose`: `bool` (default=false) \
+    Whether to log parameters whose values are not set. By default, only log
+    those parameters that are set by parsing their values from the commandline
+    flags.
+
+*   `release_dynamic_tensors`: `bool` (default=false) \
+    Whether to configure the Interpreter to immediately release the memory of
+    dynamic tensors in the graph once they are not used.
+
+*   `optimize_memory_for_large_tensors`: `int` (default=0) \
+    Whether to optimize memory usage for large tensors with sacrificing latency.
+    When the feature is enabled, `release_dynamic_tensors` is also enabled.
+
+*   `enable_builtin_cast_constant_cache`: `bool` (default=false) \
+    Configure the builtin TFLite CAST operation to cache its output if its input
+    is a constant tensor.
+
+    WARNING: This is an experimental option that may be removed at any time.
+
+This list of parameters is not exhaustive. See
+[here](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/tools/benchmark/benchmark_model.cc)
+and
+[here](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/tools/benchmark/benchmark_tflite_model.cc)
+for all parameters that the binary takes.
+
+### Model input parameters
+By default, the tool will use randomized data for model inputs. The following
+parameters allow users to specify customized input values to the model when
+running the benchmark tool:
+
+*   `input_layer`: `string` \
+    A comma-separated list of input layer names, e.g. 'input1,input2'. Note all
+    inputs of the model graph need to be specified. However, the input name
+    does not need to match that encoded in the model. Additionally, the order
+    of input layer names specified here is assumed to be same with that is seen
+    by the Tensorflow Lite interpreter. This is a bit inconvenient but the
+    [visualization tool](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/tools/visualize.py)
+    should help to find this order.
+*   `input_layer_shape`: `string` \
+    A colon-separated list of input layer shapes, where each shape is a
+    comma-separated list, e.g. '1,30:1,10'. Similar to `input_layer`, this
+    parameter also requires shapes of all inputs be specified, and the order of
+    inputs be same with that is seen by the interpreter.
+*   `input_layer_value_range`: `string` \
+    A map-like string representing value range for *integer* input layers. Each
+    item is separated by ':', and the item value consists of input layer name
+    and integer-only range values (both low and high are inclusive) separated by
+    ',', e.g. 'input1,1,2:input2,0,254'. Note that the input layer name must
+    exist in the list of names specified by `input_layer`.
+*   `input_layer_value_files`: `string` \
+    A map-like string representing files that contain input values. Each
+    item is separated by ',', and the item value consists of input layer name
+    and the file path separated by ':',
+    e.g. 'input1:file_path1,input2:file_path2'. In case the input layer name
+    contains ':' e.g. "input:0", escape it with "::" literal,
+    e.g. `input::0:file_path1`. If a input name appears in both
+    `input_layer_value_range` and `input_layer_value_files`, the corresponding
+    input value range specified by`input_layer_value_range` will be ignored.
+    The file format is binary, and the content should be either a byte array or
+    null-separated strings. Note that the input layer name must also exist in
+    the list of names specified by `input_layer`.
+
+### TFLite delegate parameters
+The tool supports all runtime/delegate parameters introduced by
+[the delegate registrar](https://github.com/tensorflow/tensorflow/tree/master/tensorflow/lite/tools/delegates).
+The following simply lists the names of these parameters and additional notes
+where applicable. For details about each parameter, please refer to
+[this page](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/tools/delegates/README.md#tflite-delegate-registrar).
+#### Common parameters
+* `max_delegated_partitions`: `int` (default=0)
+* `min_nodes_per_partition`:`int` (default=0)
+* `delegate_serialize_dir`: `str` (default="")
+* `delegate_serialize_token`: `str` (default="")
+
+#### GPU delegate
+* `use_gpu`: `bool` (default=false)
+* `gpu_precision_loss_allowed`: `bool` (default=true)
+* `gpu_experimental_enable_quant`: `bool` (default=true)
+* `gpu_inference_for_sustained_speed`: `bool` (default=false)
+* `gpu_backend`: `string` (default="")
+* `gpu_wait_type`: `str` (default="")
+
+#### NNAPI delegate
+
+*   `use_nnapi`: `bool` (default=false) \
+    Note some Android P devices will fail to use NNAPI for models in
+    `/data/local/tmp/` and this benchmark tool will not correctly use NNAPI.
+*   `nnapi_execution_preference`: `str` (default="") \
+    Should be one of: `fast_single_answer`, `sustained_speed`, `low_power`,
+    `undefined`.
+*   `nnapi_execution_priority`: `str` (default="") \
+    Note this requires Android 11+.
+*   `nnapi_accelerator_name`: `str` (default="") \
+    Note this requires Android 10+.
+*   `disable_nnapi_cpu`: `bool` (default=true)
+*   `nnapi_allow_fp16`: `bool` (default=false)
+*   `nnapi_allow_dynamic_dimensions`:`bool` (default=false)
+*   `nnapi_use_burst_mode`:`bool` (default=false)
+
+#### Hexagon delegate
+* `use_hexagon`: `bool` (default=false)
+* `hexagon_profiling`: `bool` (default=false) \
+Note enabling this option will not produce profiling results outputs unless
+`enable_op_profiling` is also turned on. When both parameters are set to true,
+the profile of ops on hexagon DSP will be added to the profile table. Note that,
+the reported data on hexagon is in cycles, not in ms like on cpu.
+* `hexagon_lib_path`: `string` (default="/data/local/tmp/") \
+The library path for the underlying Hexagon libraries.
+This is where libhexagon_nn_skel*.so files should be.
+For libhexagon_interface.so it needs to be on a path that can be loaded from
+example: put it in LD_LIBRARY_PATH.
+
+#### XNNPACK delegate
+
+*   `use_xnnpack`: `bool` (default=false) \
+    Note if this option is explicitly set to `false`, the TfLite runtime will
+    use its original CPU kernels for model execution. In other words, after
+    enabling the feature that the XNNPACK delegate is applied by default in
+    TfLite runtime, explicitly setting this flag to `false` will cause the
+    benchmark tool to disable the feature at runtime, and to use the original
+    non-delegated CPU execution path for model benchmarking.
+*   `xnnpack_force_fp16`: `bool` (default=false) \
+    Enforce float16 inference.
+
+#### CoreML delegate
+*   `use_coreml`: `bool` (default=false)
+*   `coreml_version`: `int` (default=0)
+
+#### External delegate
+*   `external_delegate_path`: `string` (default="")
+*   `external_delegate_options`: `string` (default="")
+
+#### Stable delegate [Experimental]
+*   `stable_delegate_loader_settings`: `string` (default="") A path to the
+    JSON-encoded delegate [`TFLiteSettings`](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/lite/acceleration/configuration/configuration.proto#L488) file, which is defined in `configuration.proto`.
+
+As some delegates are only available on certain platforms, when running the
+benchmark tool on a particular platform, specifying `--help` will print out all
+supported parameters.
+
+### Use multiple delegates
+When multiple delegates are specified to be used in the commandline flags, the
+order of delegates applied to the TfLite runtime will be same as their enabling
+commandline flag is specified. For example, "--use_xnnpack=true --use_gpu=true"
+means applying the XNNPACK delegate first, and then the GPU delegate secondly.
+In comparison, "--use_gpu=true --use_xnnpack=true" means applying the GPU
+delegate first, and then the XNNPACK delegate secondly.
 
 ## To build/install/run
 
+Note: The benchmarking tool must be compiled with a TFLite runtime that
+supports the ops found in the model to be tested.<br/>
+If Tensorflow Ops ("flex ops")
+or other custom ops are used in the model, please see the section [below](#build-the-benchmark-tool-with-tensorflow-ops-support).
+
 ### On Android:
 
-(0) Refer to https://github.com/tensorflow/tensorflow/tree/master/tensorflow/examples/android to edit the `WORKSPACE` to configure the android NDK/SDK.
+(0) Refer to https://www.tensorflow.org/lite/guide/build_android to edit the
+`WORKSPACE` to configure the android NDK/SDK.
 
 (1) Build for your specific platform, e.g.:
 
 ```
 bazel build -c opt \
-  --config=android_arm \
+  --config=android_arm64 \
   tensorflow/lite/tools/benchmark:benchmark_model
 ```
 
@@ -118,9 +327,9 @@ adb push mobilenet_quant_v1_224.tflite /data/local/tmp
 That step is only needed when using the Hexagon delegate.
 
 ```
-bazel build --config=android_arm \
-  tensorflow/lite/experimental/delegates/hexagon/hexagon_nn:libhexagon_interface.so
-adb push bazel-bin/tensorflow/lite/experimental/delegates/hexagon/hexagon_nn/libhexagon_interface.so /data/local/tmp
+bazel build --config=android_arm64 \
+  tensorflow/lite/delegates/hexagon/hexagon_nn:libhexagon_interface.so
+adb push bazel-bin/tensorflow/lite/delegates/hexagon/hexagon_nn/libhexagon_interface.so /data/local/tmp
 adb push libhexagon_nn_skel*.so /data/local/tmp
 ```
 
@@ -139,8 +348,8 @@ adb shell /data/local/tmp/benchmark_model \
 bazel build -c opt tensorflow/lite/tools/benchmark:benchmark_model
 ```
 
-(2) Run on your compute graph, similar to the Android case but without the need of adb shell.
-For example:
+(2) Run on your compute graph, similar to the Android case but without the need
+of adb shell. For example:
 
 ```
 bazel-bin/tensorflow/lite/tools/benchmark/benchmark_model \
@@ -270,3 +479,76 @@ some additional parameters as detailed below.
 *   `random_shuffle_benchmark_runs`: `bool` (default=true) \
     Whether to perform all benchmark runs, each of which has different
     performance options, in a random order.
+
+## Build the benchmark tool with Tensorflow ops support
+
+If you see an error that says: `ERROR: Select TensorFlow op(s), included in the
+given model, is(are) not supported by this interpreter.` you will need to
+build with [Tensorflow operators support](https://www.tensorflow.org/lite/guide/ops_select).
+
+Having Tensorflow ops in the TFLite file works when the benchmark tool is built
+with Tensorflow ops support. It doesn't require any additional option to use it.
+
+### How to build
+
+To build the tool, you need to use the `benchmark_model_plus_flex` target with
+the `--config=monolithic` flag.
+
+**Desktop**
+
+```
+bazel build -c opt \
+  --config=monolithic \
+  tensorflow/lite/tools/benchmark:benchmark_model_plus_flex
+```
+
+**Android**
+
+```
+bazel build -c opt \
+  --config=monolithic --config=android_arm64 \
+  tensorflow/lite/tools/benchmark:benchmark_model_plus_flex
+```
+
+### How to benchmark tflite model with Tensorflow ops
+
+Follow the further instructions [above](#to-buildinstallrun) replacing
+`benchmark_model` with the `benchmark_model_plus_flex` file created here.
+
+For example, on desktop it's very easy:
+
+```
+bazel-bin/tensorflow/lite/tools/benchmark/benchmark_model_plus_flex \
+  --graph=model_converted_with_TF_ops.tflite \
+```
+
+## Build the benchmark tool with Custom ops support
+
+If you see an error that says `ERROR: Op type not registered 'XXXXXXXX'
+in binary running on localhost.` for custom ops running in your TFLite model,
+you will need to manually build the tool to include your libraries providing
+the custom ops.
+
+### How to build
+
+While possible, this is not necessarily supported.
+
+However, you should be able to create a new `cc_binary` rule that depends on
+`tensorflow/lite/tools/benchmark:benchmark_model_main` along with your custom op
+rules.
+
+```
+cc_binary(
+    name = "benchmark_model_plus_custom_ops",
+    deps = [
+        ":my_custom_ops_provider",
+        "//tensorflow/lite/tools/benchmark:benchmark_model_main",
+    ],
+)
+```
+
+### How to benchmark tflite model with Custom ops
+
+Use the `benchmark_model_plus_custom_ops` (or whatever) file created by your
+custom rule instead of the `benchmark_model` file in the instructions,
+[above](#to-buildinstallrun).

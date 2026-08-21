@@ -16,13 +16,16 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_KERNELS_DEBUG_OPS_H_
 #define TENSORFLOW_CORE_KERNELS_DEBUG_OPS_H_
 
+#include <cstdint>
+#include <memory>
 #include <numeric>
 
-#include "tensorflow/core/lib/bfloat16/bfloat16.h"
+#include "tensorflow/core/platform/bfloat16.h"
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 #include "tensorflow/core/common_runtime/gpu/gpu_event_mgr.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_util.h"
+#include "tensorflow/core/util/determinism.h"
 #endif
 
 #if GOOGLE_CUDA
@@ -31,14 +34,11 @@ limitations under the License.
 #include "tensorflow/core/platform/rocm.h"
 #endif
 
-#ifdef TENSORFLOW_USE_SYCL
-#include "tensorflow/core/common_runtime/sycl/sycl_util.h"
-#endif  // TENSORFLOW_USE_SYCL
+#include "absl/synchronization/notification.h"
 #include "tensorflow/core/debug/debug_io_utils.h"
 #include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_util.h"
-#include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
 #include "tensorflow/core/util/debug_events_writer.h"
 
@@ -52,21 +52,22 @@ class CopyOp : public OpKernel {
   explicit CopyOp(OpKernelConstruction* context) : OpKernel(context) {
     OP_REQUIRES_OK(context, context->GetAttr("tensor_name", &tensor_name_));
 
-    std::vector<string> debug_ops_spec;
+    std::vector<std::string> debug_ops_spec;
     OP_REQUIRES_OK(context,
                    context->GetAttr("debug_ops_spec", &debug_ops_spec));
-    for (const string& debug_op_spec : debug_ops_spec) {
+    for (const std::string& debug_op_spec : debug_ops_spec) {
       // Assume debug_op_spec has the format
       // <debug_op>;<debug_url>;<gated_grpc>, e.g.,
       // DebugIdentity;grpc://localhost:3333;1
-      const std::vector<string> items = str_util::Split(debug_op_spec, ";");
+      const std::vector<std::string> items =
+          str_util::Split(debug_op_spec, ";");
       OP_REQUIRES(
           context, items.size() == 3,
-          errors::Internal(
+          absl::InternalError(absl::StrCat(
               "Unexpected number of semicolons in debug_ops_spec element: ",
-              debug_op_spec));
+              debug_op_spec)));
       debug_op_and_url_specs_.push_back(
-          DebugWatchAndURLSpec(strings::StrCat(tensor_name_, ":", items[0]),
+          DebugWatchAndURLSpec(absl::StrCat(tensor_name_, ":", items[0]),
                                items[1], items[2] == "1"));
     }
   }
@@ -91,24 +92,13 @@ class CopyOp : public OpKernel {
       if (off_host_input) {
         DeviceContext* device_ctxt = context->op_device_context();
         // Input is not on host: deep-copy it from GPU to the same GPU.
-        Notification done_copy;
+        absl::Notification done_copy;
         GPUUtil::CopyGPUTensorToSameGPU(
             device, device_ctxt, &src_tensor, copied_tensor,
-            [&done_copy](const Status& s) { done_copy.Notify(); });
+            [&done_copy](const absl::Status& s) { done_copy.Notify(); });
         done_copy.WaitForNotification();
       } else {
         // The input tensor is on the host (CPU): deep-copy from CPU to CPU.
-        *copied_tensor = tensor::DeepCopy(src_tensor);
-      }
-#elif defined(TENSORFLOW_USE_SYCL)
-      Device* device = static_cast<Device*>(context->device());
-      // Determine if the input tensor is not on CPU (e.g., on GPU).
-      const bool off_host_input = device->device_type() == DEVICE_SYCL &&
-                                  !context->input_alloc_attr(0).on_host();
-
-      if (off_host_input) {
-        SYCLmemcpy(context->eigen_sycl_device(), src_tensor, copied_tensor);
-      } else {
         *copied_tensor = tensor::DeepCopy(src_tensor);
       }
 #else
@@ -124,36 +114,36 @@ class CopyOp : public OpKernel {
   bool IsExpensive() override { return false; }
 
  private:
-  string tensor_name_;
+  std::string tensor_name_;
   std::vector<DebugWatchAndURLSpec> debug_op_and_url_specs_;
 };
 
 // Base class of all debug ops.
 class BaseDebugOp : public OpKernel {
  public:
-  explicit BaseDebugOp(const string& debug_op_name,
+  explicit BaseDebugOp(const std::string& debug_op_name,
                        OpKernelConstruction* context)
       : OpKernel(context), debug_op_name_(debug_op_name) {
     OP_REQUIRES_OK(context, context->GetAttr("debug_urls", &debug_urls_));
     OP_REQUIRES_OK(context, context->GetAttr("gated_grpc", &gated_grpc_));
 
-    string device_name;
-    string tensor_name;
+    std::string device_name;
+    std::string tensor_name;
     OP_REQUIRES_OK(context, context->GetAttr("device_name", &device_name));
     OP_REQUIRES_OK(context, context->GetAttr("tensor_name", &tensor_name));
 
-    std::vector<string> name_items = str_util::Split(tensor_name, ':');
-    string node_name;
-    int32 output_slot = 0;
+    std::vector<std::string> name_items = str_util::Split(tensor_name, ':');
+    std::string node_name;
+    int32_t output_slot = 0;
     OP_REQUIRES(context, name_items.size() == 1 || name_items.size() == 2,
-                errors::InvalidArgument("Failed to parse tensor name: \"",
-                                        tensor_name, "\""));
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Failed to parse tensor name: \"", tensor_name, "\"")));
     if (name_items.size() == 2) {
       node_name = name_items[0];
-      OP_REQUIRES(
-          context, strings::safe_strto32(name_items[1], &output_slot),
-          errors::InvalidArgument("Invalid string value for output_slot: \"",
-                                  name_items[1], "\""));
+      OP_REQUIRES(context, absl::SimpleAtoi(name_items[1], &output_slot),
+                  absl::InvalidArgumentError(
+                      absl::StrCat("Invalid string value for output_slot: \"",
+                                   name_items[1], "\"")));
     } else if (name_items.size() == 1) {
       node_name = name_items[0];
     }
@@ -190,28 +180,36 @@ class BaseDebugOp : public OpKernel {
 
   // Publish a tensor to all debug URLs of the debug op.
   // Log an error if the publishing failed.
-  Status PublishTensor(const Tensor& tensor) {
+  absl::Status PublishTensor(const Tensor& tensor, int64_t step_id = -1) {
     if (debug_urls_.empty()) {
-      return Status::OK();
+      return absl::OkStatus();
     } else {
-      Status status = DebugIO::PublishDebugTensor(*debug_watch_key_, tensor,
-                                                  Env::Default()->NowMicros(),
-                                                  debug_urls_, gated_grpc_);
+      absl::Status status = DebugIO::PublishDebugTensor(
+          *debug_watch_key_, tensor, Env::Default()->NowMicros(), debug_urls_,
+          gated_grpc_, step_id);
       if (!status.ok()) {
         LOG(ERROR) << "Debug node of watch key "
                    << debug_watch_key_->debug_node_name
                    << " failed to publish debug tensor data to all URLs "
-                   << str_util::Join(debug_urls_, ", ")
-                   << ", due to: " << status.error_message();
+                   << absl::StrJoin(debug_urls_, ", ")
+                   << ", due to: " << status.message();
       }
       return status;
     }
   }
 
+  void CompleteDebugNodeKey(const std::string& io_of_node, bool is_input,
+                            int io_index) {
+    debug_watch_key_ = std::make_unique<DebugNodeKey>(
+        debug_watch_key_->device_name, debug_watch_key_->node_name,
+        debug_watch_key_->output_slot, debug_op_name_, io_of_node, is_input,
+        io_index);
+  }
+
  private:
-  const string debug_op_name_;
+  const std::string debug_op_name_;
   std::unique_ptr<DebugNodeKey> debug_watch_key_;
-  std::vector<string> debug_urls_;
+  std::vector<std::string> debug_urls_;
   bool gated_grpc_;
 };
 
@@ -234,6 +232,36 @@ class DebugIdentityOp : public BaseDebugOp {
   }
 };
 
+// Identity op for debugging.
+//   Output slot 0 carries the debug signal and is always allocated on the
+//   host (CPU) as a non-Ref tensor. In the case of DebugIdentityOp,
+//   the debug signal is equal to the input tensor.
+class DebugIdentityV3Op : public BaseDebugOp {
+ public:
+  explicit DebugIdentityV3Op(OpKernelConstruction* context)
+      : BaseDebugOp("DebugIdentityV3", context) {
+    std::string io_of_node;
+    bool is_input;
+    int io_index;
+    OP_REQUIRES_OK(context, context->GetAttr("io_of_node", &io_of_node));
+    OP_REQUIRES_OK(context, context->GetAttr("is_input", &is_input));
+    OP_REQUIRES_OK(context, context->GetAttr("io_index", &io_index));
+    if (!io_of_node.empty()) {
+      CompleteDebugNodeKey(io_of_node, is_input, io_index);
+    }
+  }
+
+  void Compute(OpKernelContext* context) override {
+    if (!ApplyGrpcGating(context)) {
+      return;
+    }
+
+    OP_REQUIRES_OK(context,
+                   PublishTensor(context->input(0), context->step_id()));
+    context->set_output(0, context->input(0));
+  }
+};
+
 // NaN-counter op for debugging.
 template <typename T>
 class DebugNanCountOp : public BaseDebugOp {
@@ -250,7 +278,7 @@ class DebugNanCountOp : public BaseDebugOp {
     const Tensor& input = context->input(0);
 
     // Use DT_INT64/int64 to be consistent with TensorShape::num_elements().
-    int64 nan_count = 0;
+    int64_t nan_count = 0;
 
     // If the input is an uninitialized tensor, let nan_count be 0.
     if (input.IsInitialized()) {
@@ -258,7 +286,7 @@ class DebugNanCountOp : public BaseDebugOp {
       const TensorShape& input_shape = input.shape();
       const T* input_flat = input.template flat<T>().data();
 
-      for (int64 i = 0; i < input_shape.num_elements(); ++i) {
+      for (int64_t i = 0; i < input_shape.num_elements(); ++i) {
         if (Eigen::numext::isnan(static_cast<double>(input_flat[i]))) {
           nan_count++;
         }
@@ -267,7 +295,7 @@ class DebugNanCountOp : public BaseDebugOp {
 
     TensorShape shape({1});
     OP_REQUIRES_OK(context, context->allocate_output(0, shape, &output_tensor));
-    output_tensor->vec<int64>()(0) = nan_count;
+    output_tensor->vec<int64_t>()(0) = nan_count;
     OP_REQUIRES_OK(context, PublishTensor(*output_tensor));
   }
 };
@@ -292,14 +320,14 @@ class DebugNumericSummaryOp : public BaseDebugOp {
     Tensor* output_tensor;
     const Tensor& input = context->input(0);
 
-    int64 is_initialized = 0;
-    int64 element_count = 0;
-    int64 negative_inf_count = 0;
-    int64 negative_count = 0;
-    int64 zero_count = 0;
-    int64 positive_count = 0;
-    int64 positive_inf_count = 0;
-    int64 nan_count = 0;
+    int64_t is_initialized = 0;
+    int64_t element_count = 0;
+    int64_t negative_inf_count = 0;
+    int64_t negative_count = 0;
+    int64_t zero_count = 0;
+    int64_t positive_count = 0;
+    int64_t positive_inf_count = 0;
+    int64_t nan_count = 0;
     double min = std::numeric_limits<double>::infinity();
     double max = -std::numeric_limits<double>::infinity();
     double sum = 0.0;
@@ -307,7 +335,7 @@ class DebugNumericSummaryOp : public BaseDebugOp {
     double variance = std::numeric_limits<double>::quiet_NaN();
 
     // Equal to negative_count + zero_count + positive_count.
-    int64 non_inf_nan_count = 0;
+    int64_t non_inf_nan_count = 0;
 
     const TensorShape& input_shape = input.shape();
     if (input.IsInitialized()) {
@@ -318,7 +346,7 @@ class DebugNumericSummaryOp : public BaseDebugOp {
       const bool is_lower_bound_custom = !Eigen::numext::isinf(lower_bound_);
       const bool is_upper_bound_custom = !Eigen::numext::isinf(upper_bound_);
 
-      for (int64 i = 0; i < element_count; ++i) {
+      for (int64_t i = 0; i < element_count; ++i) {
         const double x = static_cast<double>(input_flat[i]);
         if (Eigen::numext::isnan(x)) {
           nan_count++;
@@ -358,7 +386,7 @@ class DebugNumericSummaryOp : public BaseDebugOp {
 
         // Do a second pass to compute variance.
         variance = 0.0;
-        for (int64 i = 0; i < element_count; ++i) {
+        for (int64_t i = 0; i < element_count; ++i) {
           const double x = static_cast<double>(input_flat[i]);
           if (!Eigen::numext::isnan(x) && !Eigen::numext::isinf(x)) {
             variance += (x - mean) * (x - mean);
@@ -410,16 +438,17 @@ class DebugIdentityV2Op : public OpKernel {
       : OpKernel(context),
         device_name_(context->device()->name()),
         output_slot_(-1),
-        tensor_debug_mode_(0) {
-    std::vector<string> debug_urls;
+        tensor_debug_mode_(0),
+        tfdbg_run_id_() {
+    std::vector<std::string> debug_urls;
     OP_REQUIRES_OK(context, context->GetAttr("debug_urls", &debug_urls));
-    for (const string& debug_url : debug_urls) {
+    for (const std::string& debug_url : debug_urls) {
       if (absl::StartsWith(debug_url, DebugIO::kFileURLScheme)) {
         dump_roots_.emplace_back(
             debug_url.substr(strlen(DebugIO::kFileURLScheme)));
       } else {
-        context->SetStatus(
-            errors::Internal("Unsupported debug URL schema in: ", debug_url));
+        context->SetStatus(absl::InternalError(
+            absl::StrCat("Unsupported debug URL schema in: ", debug_url)));
       }
     }
     OP_REQUIRES_OK(context,
@@ -428,27 +457,40 @@ class DebugIdentityV2Op : public OpKernel {
     OP_REQUIRES_OK(context, context->GetAttr("output_slot", &output_slot_));
     OP_REQUIRES_OK(context,
                    context->GetAttr("tensor_debug_mode", &tensor_debug_mode_));
+    if (context->HasAttr("circular_buffer_size")) {
+      OP_REQUIRES_OK(context, context->GetAttr("circular_buffer_size",
+                                               &circular_buffer_size_));
+    } else {
+      circular_buffer_size_ =
+          tfdbg::DebugEventsWriter::kDefaultCyclicBufferSize;
+    }
+    if (context->HasAttr("tfdbg_run_id")) {
+      OP_REQUIRES_OK(context, context->GetAttr("tfdbg_run_id", &tfdbg_run_id_));
+    }
   }
 
   void Compute(OpKernelContext* context) override {
     const Tensor& tensor = context->input(0);
-    for (const string& dump_root : dump_roots_) {
+    for (const std::string& dump_root : dump_roots_) {
       tfdbg::DebugEventsWriter* debug_events_writer =
-          tfdbg::DebugEventsWriter::GetDebugEventsWriter(dump_root);
-      debug_events_writer->WriteGraphExecutionTrace(
-          tfdbg_context_id_, device_name_, op_name_, output_slot_,
-          tensor_debug_mode_, tensor);
+          tfdbg::DebugEventsWriter::GetDebugEventsWriter(
+              dump_root, tfdbg_run_id_, circular_buffer_size_);
+      OP_REQUIRES_OK(context, debug_events_writer->WriteGraphExecutionTrace(
+                                  tfdbg_context_id_, device_name_, op_name_,
+                                  output_slot_, tensor_debug_mode_, tensor));
     }
     context->set_output(0, tensor);
   }
 
  private:
-  std::vector<string> dump_roots_;
-  string tfdbg_context_id_;
-  string device_name_;
-  string op_name_;
-  int32 output_slot_;
-  int32 tensor_debug_mode_;
+  std::vector<std::string> dump_roots_;
+  std::string tfdbg_context_id_;
+  std::string device_name_;
+  std::string op_name_;
+  int32_t output_slot_;
+  int32_t tensor_debug_mode_;
+  int64_t circular_buffer_size_;
+  std::string tfdbg_run_id_;
 };
 
 typedef Eigen::ThreadPoolDevice CPUDevice;
@@ -523,7 +565,7 @@ class DebugNumericSummaryV2Op<CPUDevice, Tin, Tout> : public OpKernel {
     const Tensor& tensor = context->input(0);
     auto in = tensor.flat<Tin>();
     const Tin* data = in.data();
-    const int64 size = in.size();
+    const int64_t size = in.size();
     Tensor* output_tensor;
     Tout tensor_id = static_cast<Tout>(tensor_id_);
     const Tout num_elem = static_cast<Tout>(context->input(0).NumElements());
@@ -559,7 +601,7 @@ class DebugNumericSummaryV2Op<CPUDevice, Tin, Tout> : public OpKernel {
       output_tensor->flat<Tout>()(0) = tensor_id;
       output_tensor->flat<Tout>()(1) = num_elem;
 
-      // Accumlator value [neg_inf_count, pos_inf_count, nan_count]
+      // Accumulator value [neg_inf_count, pos_inf_count, nan_count]
       Tout fp_props[3] = {0.0, 0.0, 0.0};
       std::for_each(data, data + size, [&fp_props](const Tin& y) {
         if (TF_PREDICT_TRUE(Eigen::numext::isfinite(y))) {
@@ -588,7 +630,7 @@ class DebugNumericSummaryV2Op<CPUDevice, Tin, Tout> : public OpKernel {
       output_tensor->flat<Tout>()(3) = static_cast<Tout>(num_dims);
       output_tensor->flat<Tout>()(4) = num_elem;
 
-      // Accumlator value [neg_inf_count, pos_inf_count, nan_count, neg_count,
+      // Accumulator value [neg_inf_count, pos_inf_count, nan_count, neg_count,
       //                   zero_count, pos_count]
       Tout fp_props[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
       std::for_each(data, data + size, [&fp_props](const Tin& y) {
@@ -674,20 +716,20 @@ class DebugNumericSummaryV2Op<CPUDevice, Tin, Tout> : public OpKernel {
       }
     } else {
       // TODO(cais): Implement other tensor debug modes in debug_event.proto.
-      context->SetStatus(errors::Unimplemented(
-          "Unimplemented tensor debug mode: ", tensor_debug_mode_));
+      context->SetStatus(absl::UnimplementedError(absl::StrCat(
+          "Unimplemented tensor debug mode: ", tensor_debug_mode_)));
     }
   }
 
  private:
   int tensor_debug_mode_;
-  int64 tensor_id_;
+  int64_t tensor_id_;
   static constexpr int kShapeDims = 6;
   static constexpr int kNegInfBit = 0x01;
   static constexpr int kPosInfBit = 0x02;
   static constexpr int kNaNBit = 0x04;
-  static constexpr int64 kMaxTensorId = 1LL
-                                        << std::numeric_limits<Tout>::digits;
+  static constexpr int64_t kMaxTensorId = 1LL
+                                          << std::numeric_limits<Tout>::digits;
 };
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -732,14 +774,16 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
 
       auto* stream = context->op_device_context()->stream();
       OP_REQUIRES_ASYNC(context, stream != nullptr,
-                        errors::Internal("No GPU stream available."), done);
+                        absl::InternalError("No GPU stream available."), done);
 
-      se::DeviceMemoryBase output_tensor_ptr(
+      stream_executor::DeviceAddressBase output_tensor_ptr(
           output_tensor->flat<Tout>().data(),
           output_tensor->flat<Tout>().size());
-      stream->ThenMemZero(&output_tensor_ptr, 2 * sizeof(Tout));
+      OP_REQUIRES_OK(context,
+                     stream->MemZero(&output_tensor_ptr, 2 * sizeof(Tout)));
       // Copy tensor_id to slot zero
-      stream->ThenMemcpy(&output_tensor_ptr, &tensor_id, sizeof(Tout));
+      OP_REQUIRES_OK(context, stream->Memcpy(&output_tensor_ptr, &tensor_id,
+                                             sizeof(Tout)));
       if (num_elem == 0) {
         done();
         return;
@@ -750,23 +794,32 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
       CurtHealthLaunch<Tin, Tout>().Run(d, input.data(), input.size(),
                                         output_tensor->flat<Tout>().data() + 1);
 
-      context->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
-          stream, std::move(check_cb));
+      context->device()
+          ->tensorflow_accelerator_device_info()
+          ->event_mgr->ThenExecute(stream, std::move(check_cb));
     } else if (tensor_debug_mode_ == 3) {  // CONCISE_HEALTH.
       TensorShape shape({5});
       OP_REQUIRES_OK(context,
                      context->allocate_output(0, shape, &output_tensor));
+      OP_REQUIRES_ASYNC(context, !tensorflow::OpDeterminismRequired(),
+                        absl::UnimplementedError(
+                            "Determinism is not yet supported for "
+                            "DebugNumericSummaryV2 when tensor_debug_mode is "
+                            "CONCISE_HEALTH."),
+                        done);
 
       auto* stream = context->op_device_context()->stream();
       OP_REQUIRES_ASYNC(context, stream != nullptr,
-                        errors::Internal("No GPU stream available."), done);
+                        absl::InternalError("No GPU stream available."), done);
 
-      se::DeviceMemoryBase output_tensor_ptr(
+      stream_executor::DeviceAddressBase output_tensor_ptr(
           output_tensor->flat<Tout>().data(),
           output_tensor->flat<Tout>().size());
-      stream->ThenMemset32(&output_tensor_ptr, 0, 5 * sizeof(Tout));
+      OP_REQUIRES_OK(context,
+                     stream->Memset32(&output_tensor_ptr, 0, 5 * sizeof(Tout)));
       const Tout static_output[] = {tensor_id, num_elem};
-      stream->ThenMemcpy(&output_tensor_ptr, &static_output, 2 * sizeof(Tout));
+      OP_REQUIRES_OK(context, stream->Memcpy(&output_tensor_ptr, &static_output,
+                                             2 * sizeof(Tout)));
       if (num_elem == 0) {
         done();
         return;
@@ -777,8 +830,9 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
           d, input.data(), input.size(),
           output_tensor->flat<Tout>().data() + 2);
 
-      context->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
-          stream, std::move(check_cb));
+      context->device()
+          ->tensorflow_accelerator_device_info()
+          ->event_mgr->ThenExecute(stream, std::move(check_cb));
     } else if (tensor_debug_mode_ == 4) {  // FULL HEALTH
       TensorShape shape({11});
       OP_REQUIRES_OK(context,
@@ -786,19 +840,27 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
 
       auto* stream = context->op_device_context()->stream();
       OP_REQUIRES_ASYNC(context, stream != nullptr,
-                        errors::Internal("No GPU stream available."), done);
+                        absl::InternalError("No GPU stream available."), done);
+      OP_REQUIRES_ASYNC(context, !tensorflow::OpDeterminismRequired(),
+                        absl::UnimplementedError(
+                            "Determinism is not yet supported for "
+                            "DebugNumericSummaryV2 when tensor_debug_mode is "
+                            "FULL_HEALTH."),
+                        done);
 
-      se::DeviceMemoryBase output_tensor_ptr(
+      stream_executor::DeviceAddressBase output_tensor_ptr(
           output_tensor->flat<Tout>().data(),
           output_tensor->flat<Tout>().size());
-      stream->ThenMemset32(&output_tensor_ptr, 0, 11 * sizeof(Tout));
+      OP_REQUIRES_OK(
+          context, stream->Memset32(&output_tensor_ptr, 0, 11 * sizeof(Tout)));
 
       int num_dims = tensor.dims();
       const Tout static_output[] = {tensor_id,
                                     -1.0,  // TODO(144919262): Device ID
                                     static_cast<Tout>(tensor.dtype()),
                                     static_cast<Tout>(num_dims), num_elem};
-      stream->ThenMemcpy(&output_tensor_ptr, &static_output, 5 * sizeof(Tout));
+      OP_REQUIRES_OK(context, stream->Memcpy(&output_tensor_ptr, &static_output,
+                                             5 * sizeof(Tout)));
       if (num_elem == 0) {
         done();
         return;
@@ -809,8 +871,9 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
       FullHealthLaunch<Tin, Tout>().Run(d, input.data(), input.size(),
                                         output_tensor->flat<Tout>().data() + 5);
 
-      context->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
-          stream, std::move(check_cb));
+      context->device()
+          ->tensorflow_accelerator_device_info()
+          ->event_mgr->ThenExecute(stream, std::move(check_cb));
     } else if (tensor_debug_mode_ == 5) {  // SHAPE
       TensorShape shape({10});
       OP_REQUIRES_OK(context,
@@ -818,9 +881,9 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
 
       auto* stream = context->op_device_context()->stream();
       OP_REQUIRES_ASYNC(context, stream != nullptr,
-                        errors::Internal("No GPU stream available."), done);
+                        absl::InternalError("No GPU stream available."), done);
 
-      se::DeviceMemoryBase output_tensor_ptr(
+      stream_executor::DeviceAddressBase output_tensor_ptr(
           output_tensor->flat<Tout>().data(),
           output_tensor->flat<Tout>().size());
 
@@ -841,9 +904,11 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
         static_output[dim_idx++] = static_cast<Tout>(tensor.dim_size(i));
       }
       // Write to device stream
-      stream->ThenMemcpy(&output_tensor_ptr, &static_output, sizeof(Tout) * 10);
-      context->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
-          stream, std::move(check_cb));
+      OP_REQUIRES_OK(context, stream->Memcpy(&output_tensor_ptr, &static_output,
+                                             sizeof(Tout) * 10));
+      context->device()
+          ->tensorflow_accelerator_device_info()
+          ->event_mgr->ThenExecute(stream, std::move(check_cb));
     } else if (tensor_debug_mode_ == 8) {  // REDUCE_INF_NAN_THREE_SLOTS.
       TensorShape shape({3});
       OP_REQUIRES_OK(context,
@@ -851,13 +916,15 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
 
       auto* stream = context->op_device_context()->stream();
       OP_REQUIRES_ASYNC(context, stream != nullptr,
-                        errors::Internal("No GPU stream available."), done);
+                        absl::InternalError("No GPU stream available."), done);
 
-      se::DeviceMemoryBase output_tensor_ptr(
+      stream_executor::DeviceAddressBase output_tensor_ptr(
           output_tensor->flat<Tout>().data(),
           output_tensor->flat<Tout>().size());
-      stream->ThenMemset32(&output_tensor_ptr, 0,
-                           output_tensor->flat<Tout>().size() * sizeof(Tout));
+      OP_REQUIRES_OK(
+          context,
+          stream->Memset32(&output_tensor_ptr, 0,
+                           output_tensor->flat<Tout>().size() * sizeof(Tout)));
       if (num_elem == 0) {
         done();
         return;
@@ -868,20 +935,22 @@ class DebugNumericSummaryV2Op<GPUDevice, Tin, Tout> : public AsyncOpKernel {
       ReduceInfNanThreeSlotsLaunch<Tin, Tout>().Run(
           d, input.data(), input.size(), output_tensor->flat<Tout>().data());
 
-      context->device()->tensorflow_gpu_device_info()->event_mgr->ThenExecute(
-          stream, std::move(check_cb));
+      context->device()
+          ->tensorflow_accelerator_device_info()
+          ->event_mgr->ThenExecute(stream, std::move(check_cb));
     } else {
       // TODO(cais): Implement other tensor debug modes in debug_event.proto.
-      context->SetStatus(errors::Unimplemented(
-          "Unimplemented tensor debug mode: ", tensor_debug_mode_));
+      context->SetStatus(absl::UnimplementedError(absl::StrCat(
+          "Unimplemented tensor debug mode: ", tensor_debug_mode_)));
       done();
     }
   }
 
  private:
   int tensor_debug_mode_;
-  int64 tensor_id_;
-  static constexpr int64 kMaxTensorId = 1L << std::numeric_limits<Tout>::digits;
+  int64_t tensor_id_;
+  static constexpr int64_t kMaxTensorId = 1L
+                                          << std::numeric_limits<Tout>::digits;
 };
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM

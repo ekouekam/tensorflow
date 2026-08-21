@@ -14,8 +14,20 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/kernels/data/experimental/unique_dataset_op.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/hash/hash.h"
 
 namespace tensorflow {
@@ -37,9 +49,9 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
   ~Dataset() override { input_->Unref(); }
 
   std::unique_ptr<IteratorBase> MakeIteratorInternal(
-      const string& prefix) const override {
-    return absl::make_unique<Iterator>(
-        Iterator::Params{this, strings::StrCat(prefix, "::Unique")});
+      const std::string& prefix) const override {
+    return std::make_unique<Iterator>(
+        Iterator::Params{this, absl::StrCat(prefix, "::Unique")});
   }
 
   const DataTypeVector& output_dtypes() const override {
@@ -50,22 +62,28 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
     return input_->output_shapes();
   }
 
-  string DebugString() const override {
-    return strings::StrCat("UniqueDatasetOp::Dataset");
+  std::string DebugString() const override {
+    return absl::StrCat("UniqueDatasetOp::Dataset");
   }
 
-  Status CheckExternalState() const override {
+  absl::Status InputDatasets(
+      std::vector<const DatasetBase*>* inputs) const override {
+    inputs->push_back(input_);
+    return absl::OkStatus();
+  }
+
+  absl::Status CheckExternalState() const override {
     return input_->CheckExternalState();
   }
 
  protected:
-  Status AsGraphDefInternal(SerializationContext* ctx,
-                            DatasetGraphDefBuilder* b,
-                            Node** output) const override {
+  absl::Status AsGraphDefInternal(SerializationContext* ctx,
+                                  DatasetGraphDefBuilder* b,
+                                  Node** output) const override {
     Node* input_graph_node = nullptr;
     TF_RETURN_IF_ERROR(b->AddInputDataset(ctx, input_, &input_graph_node));
     TF_RETURN_IF_ERROR(b->AddDataset(this, {input_graph_node}, output));
-    return Status::OK();
+    return absl::OkStatus();
   }
 
  private:
@@ -74,13 +92,13 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
     explicit Iterator(const typename Iterator::Params& params)
         : DatasetIterator<Dataset>(params) {}
 
-    Status Initialize(IteratorContext* ctx) override {
+    absl::Status Initialize(IteratorContext* ctx) override {
       return dataset()->input_->MakeIterator(ctx, this, prefix(), &input_impl_);
     }
 
-    Status GetNextInternal(IteratorContext* ctx,
-                           std::vector<Tensor>* out_tensors,
-                           bool* end_of_sequence) override {
+    absl::Status GetNextInternal(IteratorContext* ctx,
+                                 std::vector<Tensor>* out_tensors,
+                                 bool* end_of_sequence) override {
       mutex_lock l(mu_);
       bool saw_new_value;
       do {
@@ -94,7 +112,7 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
         DCHECK_EQ(1, out_tensors->size());
         saw_new_value = unique_elements_.insert((*out_tensors)[0]).second;
       } while (!saw_new_value);
-      return Status::OK();
+      return absl::OkStatus();
     }
 
    protected:
@@ -103,10 +121,11 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
       return model::MakeUnknownRatioNode(std::move(args));
     }
 
-    Status SaveInternal(IteratorStateWriter* writer) override {
+    absl::Status SaveInternal(SerializationContext* ctx,
+                              IteratorStateWriter* writer) override {
       mutex_lock l(mu_);
       if (input_impl_) {
-        TF_RETURN_IF_ERROR(SaveInput(writer, input_impl_));
+        TF_RETURN_IF_ERROR(SaveInput(ctx, writer, input_impl_));
       } else {
         TF_RETURN_IF_ERROR(
             writer->WriteScalar(full_name("input_impl_empty"), ""));
@@ -116,36 +135,36 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
       size_t i = 0;
       for (const Tensor& t : unique_elements_) {
         TF_RETURN_IF_ERROR(writer->WriteTensor(
-            full_name(strings::StrCat("unique_elements[", i++, "]")), t));
+            full_name(absl::StrCat("unique_elements[", i++, "]")), t));
       }
-      return Status::OK();
+      return absl::OkStatus();
     }
 
-    Status RestoreInternal(IteratorContext* ctx,
-                           IteratorStateReader* reader) override {
+    absl::Status RestoreInternal(IteratorContext* ctx,
+                                 IteratorStateReader* reader) override {
       mutex_lock l(mu_);
       if (!reader->Contains(full_name("input_impl_empty"))) {
         TF_RETURN_IF_ERROR(RestoreInput(ctx, reader, input_impl_));
       } else {
         input_impl_.reset();
       }
-      int64 num_unique_elements;
+      int64_t num_unique_elements;
       unique_elements_.clear();
       TF_RETURN_IF_ERROR(reader->ReadScalar(full_name("unique_elements_size"),
                                             &num_unique_elements));
-      for (int64 i = 0; i < num_unique_elements; ++i) {
+      for (int64_t i = 0; i < num_unique_elements; ++i) {
         Tensor unique_element;
         TF_RETURN_IF_ERROR(reader->ReadTensor(
-            full_name(strings::StrCat("unique_elements[", i, "]")),
+            ctx->flr(), full_name(absl::StrCat("unique_elements[", i, "]")),
             &unique_element));
         auto insert_result = unique_elements_.insert(unique_element);
         if (!insert_result.second) {
-          return errors::InvalidArgument(
+          return absl::InvalidArgumentError(
               "Checkpoint contained two unique elements with the same "
               "value.");
         }
       }
-      return Status::OK();
+      return absl::OkStatus();
     }
 
    private:
@@ -156,8 +175,8 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
         } else {
           DCHECK_EQ(DT_STRING, t.dtype());
           auto flat_t = t.flat<tstring>();
-          uint64 hash = 0;
-          for (int64 i = 0; i < t.NumElements(); ++i) {
+          uint64_t hash = 0;
+          for (int64_t i = 0; i < t.NumElements(); ++i) {
             hash = Hash64Combine(hash, Hash64(flat_t(i)));
           }
           return static_cast<size_t>(hash);
@@ -176,7 +195,7 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
     do {                                                   \
       auto lhs_flat = lhs.flat<EnumToDataType<T>::Type>(); \
       auto rhs_flat = rhs.flat<EnumToDataType<T>::Type>(); \
-      for (int64 i = 0; i < lhs.NumElements(); ++i) {      \
+      for (int64_t i = 0; i < lhs.NumElements(); ++i) {    \
         if (lhs_flat(i) != rhs_flat(i)) {                  \
           return false;                                    \
         }                                                  \
@@ -184,21 +203,21 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
       return true;                                         \
     } while (0)
 
-            HANDLE_TYPE(DT_INT32);
-            HANDLE_TYPE(DT_INT64);
-            HANDLE_TYPE(DT_STRING);
-            default:
-              DCHECK(false) << "UniqueDataset unhandled data type: "
-                            << DataTypeString(lhs.dtype());
-              return false;
+          HANDLE_TYPE(DT_INT32);
+          HANDLE_TYPE(DT_INT64);
+          HANDLE_TYPE(DT_STRING);
+          default:
+            DCHECK(false) << "UniqueDataset unhandled data type: "
+                          << DataTypeString(lhs.dtype());
+            return false;
         }
       }
     };
 
       mutex mu_;
-      std::unique_ptr<IteratorBase> input_impl_ GUARDED_BY(mu_);
+      std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(mu_);
       std::unordered_set<Tensor, TensorHash, TensorKeyEqual> unique_elements_
-          GUARDED_BY(mu_);
+          TF_GUARDED_BY(mu_);
   };
 
     const DatasetBase* const input_;
@@ -207,14 +226,14 @@ class UniqueDatasetOp::Dataset : public DatasetBase {
 void UniqueDatasetOp::MakeDataset(OpKernelContext* ctx, DatasetBase* input,
                                   DatasetBase** output) {
   OP_REQUIRES(ctx, input->output_dtypes().size() == 1,
-              errors::InvalidArgument("UniqueDataset only supports "
-                                      "inputs with a single component."));
+              absl::InvalidArgumentError("UniqueDataset only supports "
+                                         "inputs with a single component."));
 
   DataType input_dtype = input->output_dtypes()[0];
   OP_REQUIRES(ctx,
               input_dtype == DT_INT32 || input_dtype == DT_INT64 ||
                   input_dtype == DT_STRING,
-              errors::InvalidArgument(
+              absl::InvalidArgumentError(
                   "UniqueDataset only supports inputs with a single "
                   "`tf.int32`, `tf.int64`, or `tf.string` component."));
 

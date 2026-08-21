@@ -31,11 +31,11 @@ limitations under the License.
 
 namespace tensorflow {
 
-class FIFOQueue : public TypedQueue<std::deque<PersistentTensor> > {
+class FIFOQueue : public TypedQueue<std::deque<Tensor> > {
  public:
-  FIFOQueue(int32 capacity, const DataTypeVector& component_dtypes,
+  FIFOQueue(int32_t capacity, const DataTypeVector& component_dtypes,
             const std::vector<TensorShape>& component_shapes,
-            const string& name);
+            const std::string& name);
 
   // Implementations of QueueInterface methods --------------------------------
 
@@ -47,9 +47,9 @@ class FIFOQueue : public TypedQueue<std::deque<PersistentTensor> > {
   void TryDequeueMany(int num_elements, OpKernelContext* ctx,
                       bool allow_small_batch,
                       CallbackWithTuple callback) override;
-  Status MatchesNodeDef(const NodeDef& node_def) override;
+  absl::Status MatchesNodeDef(const NodeDef& node_def) override;
 
-  int32 size() const override {
+  int32_t size() const override {
     mutex_lock lock(mu_);
     return queues_[0].size();
   }
@@ -59,15 +59,16 @@ class FIFOQueue : public TypedQueue<std::deque<PersistentTensor> > {
 
   // Helper for dequeuing a single element from queues_.
   void DequeueLocked(OpKernelContext* ctx, Tuple* tuple)
-      EXCLUSIVE_LOCKS_REQUIRED(mu_);
+      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  static Status GetElementComponentFromBatch(const Tuple& tuple, int64 index,
-                                             int component,
-                                             OpKernelContext* ctx,
-                                             PersistentTensor* out_element);
+  static absl::Status GetElementComponentFromBatch(const Tuple& tuple,
+                                                   int64_t index, int component,
+                                                   OpKernelContext* ctx,
+                                                   Tensor* out_tensor);
 
  private:
-  TF_DISALLOW_COPY_AND_ASSIGN(FIFOQueue);
+  FIFOQueue(const FIFOQueue&) = delete;
+  void operator=(const FIFOQueue&) = delete;
 };
 
 // Defines a FIFOQueueOp, which produces a Queue (specifically, one
@@ -79,11 +80,12 @@ class FIFOQueueOp : public TypedQueueOp {
   explicit FIFOQueueOp(OpKernelConstruction* context);
 
  private:
-  Status CreateResource(QueueInterface** ret) override
-      EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  absl::Status CreateResource(QueueInterface** ret) override
+      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   std::vector<TensorShape> component_shapes_;
-  TF_DISALLOW_COPY_AND_ASSIGN(FIFOQueueOp);
+  FIFOQueueOp(const FIFOQueueOp&) = delete;
+  void operator=(const FIFOQueueOp&) = delete;
 };
 
 }  // namespace tensorflow

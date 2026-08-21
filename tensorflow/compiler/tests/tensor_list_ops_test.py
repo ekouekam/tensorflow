@@ -15,9 +15,6 @@
 """Tests for ops which manipulate lists of tensors via bridge."""
 
 # pylint: disable=g-bad-name
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
 import os
 
 from absl.testing import parameterized
@@ -103,8 +100,8 @@ class ListOpsTest(parameterized.TestCase, xla_test.XLATestCase):
       l = list_ops.tensor_list_push_back(
           l, constant_op.constant(1.0, shape=(7, 15)))
       _, e = list_ops.tensor_list_pop_back(l, element_dtype=dtypes.float32)
-      with self.assertRaisesRegexp(errors.InvalidArgumentError,
-                                   "Set the max number of elements"):
+      with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                  "Set the max number of elements"):
         self.assertAllEqual(sess.run(e), 1.0 * np.ones((7, 15)))
 
   def testEmptyTensorListMax(self):
@@ -168,13 +165,49 @@ class ListOpsTest(parameterized.TestCase, xla_test.XLATestCase):
       t = list_ops.tensor_list_stack(l, element_dtype=dtypes.float32)
       self.assertAllEqual(t, [[3.0, 4.0], [0., 0.]])
 
+  def testStackReservedMismatchedElementDtype(self):
+    # Regression test for GitHub issue 124872. A list reserved with an unknown
+    # element shape is uninitialized, so its buffer is built from the first
+    # element written to it. Writing an element whose dtype disagrees with the
+    # list's declared element_dtype produced a buffer of the element's dtype;
+    # reading it back as the declared, wider dtype reinterpreted the buffer's
+    # bytes and read past its end, returning uninitialized memory instead of
+    # raising the error the non-XLA kernels raise.
+    with self.session(), self.test_scope():
+      l = list_ops.tensor_list_reserve(
+          element_dtype=dtypes.int64, element_shape=None, num_elements=2
+      )
+      l = list_ops.tensor_list_set_item(
+          l, 0, constant_op.constant([1, 2], dtype=dtypes.int32)
+      )
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, "Invalid data types"
+      ):
+        self.evaluate(list_ops.tensor_list_stack(l, element_dtype=dtypes.int64))
+
+  def testGetItemReservedMismatchedElementDtype(self):
+    # Companion to the above for the TensorListGetItem read path.
+    with self.session(), self.test_scope():
+      l = list_ops.tensor_list_reserve(
+          element_dtype=dtypes.int64, element_shape=None, num_elements=2
+      )
+      l = list_ops.tensor_list_set_item(
+          l, 0, constant_op.constant([1, 2], dtype=dtypes.int32)
+      )
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, "Invalid data types"
+      ):
+        self.evaluate(
+            list_ops.tensor_list_get_item(l, 0, element_dtype=dtypes.int64)
+        )
+
   def testPushInEmptyListWithUnknownElementShape(self):
     with self.session(), self.test_scope():
       l = list_ops.empty_tensor_list(
           element_dtype=dtypes.float32, element_shape=None, max_num_elements=2)
       l = list_ops.tensor_list_push_back(l, [3.0, 4.0])
       # Pushing an element with a different shape should raise an error.
-      with self.assertRaisesRegexp(errors.InternalError, "shape"):
+      with self.assertRaisesRegex(errors.InternalError, "shape"):
         l = list_ops.tensor_list_push_back(l, 5.)
         self.evaluate(
             list_ops.tensor_list_stack(l, element_dtype=dtypes.float32))
@@ -238,6 +271,17 @@ class ListOpsTest(parameterized.TestCase, xla_test.XLATestCase):
       z = list_ops.tensor_list_stack(z, element_dtype=dtypes.float32)
       self.assertAllEqual(z.shape.as_list(), [None])
       self.assertAllEqual(z, [0.0, 0.0])
+
+  def testInvalidSplitLength(self):
+    with self.session(), self.test_scope():
+      tensor_list_split = list_ops.tensor_list_split(
+          tensor=[1], element_shape=[-1], lengths=[0]
+      )
+      with self.assertRaisesRegex(
+          errors.UnimplementedError, "All lengths must be positive"
+      ):
+        self.evaluate(tensor_list_split)
+
 
 if __name__ == "__main__":
   os.environ["TF_XLA_FLAGS"] = ("--tf_xla_min_cluster_size=2 " +

@@ -17,11 +17,13 @@ limitations under the License.
 #define TENSORFLOW_CORE_UTIL_BCAST_H_
 
 #include <algorithm>
+#include <vector>
 
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/lib/gtl/inlined_vector.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/util/overflow.h"
 
 namespace tensorflow {
 
@@ -31,25 +33,26 @@ namespace tensorflow {
 // (flattened) batch index of the input that must be used to compute the i'th
 // batch output.
 //
-inline void ComputeBatchIndices(const int64 output_batch_size,
-                                const gtl::InlinedVector<int64, 4>& reshape,
-                                const gtl::InlinedVector<int64, 4>& bcast,
-                                std::vector<int64>* out_indices) {
+inline void ComputeBatchIndices(
+    const int64_t output_batch_size,
+    const absl::InlinedVector<int64_t, 4UL>& reshape,
+    const absl::InlinedVector<int64_t, 4UL>& bcast,
+    std::vector<int64_t>* out_indices) {
   // Populates the mapping in out_indices. This algorithm is identical to
   // the following steps:
   //  - Reshape {0, 1, ..., input_batch_size - 1} to the input shape.
   //  - Broadcast to the output shape.
   //  - Reshape back to a flat 1D vector.
   out_indices->resize(output_batch_size);
-  int64 num_output_elements = 1;
-  int64 num_input_elements = 1;
-  for (int64 i = reshape.size() - 1; i >= 0; --i) {
+  int64_t num_output_elements = 1;
+  int64_t num_input_elements = 1;
+  for (int64_t i = reshape.size() - 1; i >= 0; --i) {
     // Replicate the already populated mapping an additional (dim - 1) times.
     // If we are broadcasting, just copy the existing mapping.
     // Otherwise, add another dimension from the input shape.
-    const int64 dim = std::max(reshape[i], bcast[i]);
-    const int64 incr = bcast[i] > 1 ? 0 : num_input_elements;
-    for (int64 k = 0; k < (dim - 1) * num_output_elements; ++k) {
+    const int64_t dim = std::max(reshape[i], bcast[i]);
+    const int64_t incr = bcast[i] > 1 ? 0 : num_input_elements;
+    for (int64_t k = 0; k < (dim - 1) * num_output_elements; ++k) {
       (*out_indices)[num_output_elements + k] = (*out_indices)[k] + incr;
     }
     num_output_elements *= dim;
@@ -64,7 +67,7 @@ class BCastList {
   // element is the outer-most dimension and the last element is the
   // inner-most dimension. Note that we do not use TensorShape since
   // it's more convenient to manipulate Vec directly for this module.
-  typedef gtl::InlinedVector<int64, 4> Vec;
+  typedef absl::InlinedVector<int64_t, 4UL> Vec;
 
   // Constructs all helper shapes, following the aforementioned rules.
   //
@@ -76,12 +79,11 @@ class BCastList {
   // the same number of dimensions as the larger of the two inputs.
   //
   // If return_flattened_batch_indices is true, the implementation will compute
-  // for each output member of the flattened output, which batch indicies of
+  // for each output member of the flattened output, which batch indices of
   // each input correspond to it. This is disabled by default.
-  explicit BCastList(const Vec (&x)[N],
-                     const bool fewer_dims_optimization = true,
-                     const bool return_flattened_batch_indices = false);
-  ~BCastList() {}
+  explicit BCastList(const Vec (&x)[N], bool fewer_dims_optimization = true,
+                     bool return_flattened_batch_indices = false);
+  ~BCastList() = default;
 
   // Returns true iff two operands are compatible according to the
   // broadcasting rule.
@@ -96,7 +98,7 @@ class BCastList {
   const Vec& result_shape() const { return result_; }
   const Vec& output_shape() const { return output_; }
   const Vec& grad_reduce_idx(int i) const { return grad_reduce_idx_[i]; }
-  const int64 output_batch_size() const { return output_batch_size_; }
+  int64_t output_batch_size() const { return output_batch_size_; }
 
   // Returns the mapping from the flattened output batch indices to x's
   // flattened batch indices. The result is a vector of length
@@ -104,7 +106,7 @@ class BCastList {
   // operation should use the `x_batch_indices()[i]`th batch index of `x`.
   // Note: Returns an empty vector if broadcasting is not required. Callers
   // should only use this when IsBroadcastingRequired() returns true.
-  const std::vector<int64>& batch_indices(int i) const {
+  const std::vector<int64_t>& batch_indices(int i) const {
     return batch_indices_[i];
   }
 
@@ -117,14 +119,15 @@ class BCastList {
   Vec output_;
   Vec grad_reduce_idx_[N];
 
-  int64 output_batch_size_;
-  std::vector<int64> batch_indices_[N];
+  int64_t output_batch_size_;
+  std::vector<int64_t> batch_indices_[N];
 
   static void Reverse(Vec* shape) {
     std::reverse(shape->begin(), shape->end());
   }
 
-  TF_DISALLOW_COPY_AND_ASSIGN(BCastList);
+  BCastList(const BCastList&) = delete;
+  void operator=(const BCastList&) = delete;
 };
 
 template <int N>
@@ -132,8 +135,16 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
                         const bool fewer_dims_optimization,
                         const bool return_flattened_batch_indices) {
   typedef BCastList::Vec Vec;
+
+  // Safely multiplies dimensions taking into account symbolic shapes.
+  auto mul_dims = [](int64_t dim1, int64_t dim2) -> int64_t {
+    if (dim1 == 0 || dim2 == 0) return 0;
+    int64_t res = MultiplyWithoutOverflow(dim1, dim2);
+    return res < 0 ? -1 : res;
+  };
+
   bool all_equal = true;
-  int largest_rank = 0;
+  size_t largest_rank = 0;
   output_batch_size_ = 1;
   for (int i = 0; i < N; ++i) {
     if (x[i] != x[0]) {
@@ -148,12 +159,12 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
   }
   if (all_equal && TF_PREDICT_TRUE(fewer_dims_optimization)) {
     // Fast path for common case of identical shapes.
-    int64 elements = 1;
+    int64_t elements = 1;
     const int rank = x[0].size();
     output_.resize(rank);
     for (int i = 0; i < rank; i++) {
-      const int64 dim = x[0][i];
-      elements *= dim;
+      const int64_t dim = x[0][i];
+      elements = mul_dims(elements, dim);
       output_[i] = dim;
     }
     result_.push_back(elements);
@@ -191,9 +202,8 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
     prev_is_one[i] = false;
     current_is_one[i] = false;
   }
-  Vec output;
   bool output_dim_set = false;
-  int output_dim = -1;
+  int64_t output_dim = -1;
   bool none_is_one = true;
   bool set_one = false;
   for (int j = 0; j < largest_rank; ++j) {
@@ -218,7 +228,7 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
       }
     }
     output_.push_back(output_dim_set ? output_dim : 1);
-    output_batch_size_ *= output_.back();
+    output_batch_size_ = mul_dims(output_batch_size_, output_.back());
     // All dimensions are 1.
     if (!output_dim_set) {
       if (!TF_PREDICT_TRUE(fewer_dims_optimization)) {
@@ -241,7 +251,7 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
       // When N != C, we'll continue as usual. However, we might trigger the
       // next block if N == P (because we didn't update the previous state).
       // We trigger the next block if `fewer_dims_optimization` is true.
-      // This means that we did not modify and broadcast / rehshapes in this
+      // This means that we did not modify and broadcast / reshapes in this
       // block (we skipped updating, since the one dimensions can be ignored).
       // In essence, we only need to check whether the previous non-one state is
       // equal to the current non-one state.
@@ -253,10 +263,11 @@ BCastList<N>::BCastList(const BCastList::Vec (&x)[N],
       // It is a run of the same broadcasting case as last time.
       // We can reshape the input so that fewer dimensions
       // are involved in the intermediate computation.
-      result_.back() *= output_dim;
+      result_.back() = mul_dims(result_.back(), output_dim);
       for (int i = 0; i < N; ++i) {
-        reshape_[i].back() *= copy[i][j];
-        bcast_[i].back() *= current_is_one[i] ? output_dim : 1;
+        reshape_[i].back() = mul_dims(reshape_[i].back(), copy[i][j]);
+        bcast_[i].back() =
+            mul_dims(bcast_[i].back(), current_is_one[i] ? output_dim : 1);
         if (current_is_one[i] && !none_is_one) {
           grad_reduce_idx_[i].push_back(largest_rank - 1 - j);
         }
@@ -352,14 +363,14 @@ class BCast : public BCastList<2> {
   //
   // If false, all intermediate shapes (except for grad_{x,y}_reduce_idx()) have
   // the same number of dimensions as the larger of the two inputs.
-  typedef gtl::InlinedVector<int64, 4> Vec;
+  typedef absl::InlinedVector<int64_t, 4UL> Vec;
 
   BCast(const Vec& x, const Vec& y, const bool fewer_dims_optimization = true,
         const bool return_flattened_batch_indices = false)
       : BCastList<2>({x, y}, fewer_dims_optimization,
                      return_flattened_batch_indices) {}
 
-  ~BCast() {}
+  ~BCast() = default;
 
   // If and only if IsValid(), the following fields can be used in
   // implementing a broadcasted binary tensor operation according to
@@ -379,14 +390,14 @@ class BCast : public BCastList<2> {
   // operation should use the `x_batch_indices()[i]`th batch index of `x`.
   // Note: Returns an empty vector if broadcasting is not required. Callers
   // should only use this when IsBroadcastingRequired() returns true.
-  const std::vector<int64>& x_batch_indices() const {
+  const std::vector<int64_t>& x_batch_indices() const {
     return batch_indices_[0];
   }
   // Returns the mapping from the flattened output batch indices to y's
   // flattened batch indices. Similar to x_batch_indices().
   // Note: Returns an empty vector if broadcasting is not required. Callers
   // should only use this when IsBroadcastingRequired() returns true.
-  const std::vector<int64>& y_batch_indices() const {
+  const std::vector<int64_t>& y_batch_indices() const {
     return batch_indices_[1];
   }
 
@@ -410,7 +421,8 @@ class BCast : public BCastList<2> {
   static TensorShape ToShape(const Vec& vec);
 
  private:
-  TF_DISALLOW_COPY_AND_ASSIGN(BCast);
+  BCast(const BCast&) = delete;
+  void operator=(const BCast&) = delete;
 };
 
 }  // end namespace tensorflow

@@ -52,19 +52,21 @@ class MasterSession : public core::RefCounted {
       std::unique_ptr<std::vector<std::unique_ptr<Device>>> remote_devs,
       std::unique_ptr<WorkerCacheInterface> worker_cache,
       std::unique_ptr<DeviceSet> device_set,
-      std::vector<string> filtered_worker_list,
+      std::vector<std::string> filtered_worker_list,
       StatsPublisherFactory stats_publisher_factory);
 
   // Initialize the MasterSession for "def".  Must be called before Extend(),
   // Run(), or Close().
-  Status Create(GraphDef&& def, const WorkerCacheFactoryOptions& options);
+  absl::Status Create(GraphDef&& def, const ClusterDef& cluster_def);
 
   // Returns the session handle.
-  const string& handle() const { return handle_; }
+  const std::string& handle() const { return handle_; }
 
   // Returns the last access time (the number of micro-seconds since
   // some fixed point in time) of this session.
-  uint64 last_access_time_usec() const { return last_access_time_usec_.load(); }
+  uint64_t last_access_time_usec() const {
+    return last_access_time_usec_.load();
+  }
 
   // Attempt to extend the graph according to the given "req".
   // (See master.proto for details of valid extensions.)
@@ -76,32 +78,33 @@ class MasterSession : public core::RefCounted {
   //   is "resp->new_graph_version".
   //
   // Extend() may block the caller thread for a long time.
-  Status Extend(const ExtendSessionRequest* req, ExtendSessionResponse* resp);
+  absl::Status Extend(const ExtendSessionRequest* req,
+                      ExtendSessionResponse* resp);
 
   // Setup a partial run call.
-  Status PartialRunSetup(const PartialRunSetupRequest* req,
-                         PartialRunSetupResponse* resp);
+  absl::Status PartialRunSetup(const PartialRunSetupRequest* req,
+                               PartialRunSetupResponse* resp);
 
   // Run one step.
-  Status Run(CallOptions* opts, const RunStepRequestWrapper& req,
-             MutableRunStepResponseWrapper* resp);
+  absl::Status Run(CallOptions* opts, const RunStepRequestWrapper& req,
+                   MutableRunStepResponseWrapper* resp);
 
-  Status ListDevices(ListDevicesResponse* resp) const;
+  absl::Status ListDevices(ListDevicesResponse* resp) const;
 
-  Status MakeCallable(const MakeCallableRequest& req,
-                      MakeCallableResponse* resp);
+  absl::Status MakeCallable(const MakeCallableRequest& req,
+                            MakeCallableResponse* resp);
 
-  Status RunCallable(CallOptions* opts, const RunCallableRequest& req,
-                     RunCallableResponse* resp);
+  absl::Status RunCallable(CallOptions* opts, const RunCallableRequest& req,
+                           RunCallableResponse* resp);
 
-  Status ReleaseCallable(const ReleaseCallableRequest& req,
-                         ReleaseCallableResponse* resp);
+  absl::Status ReleaseCallable(const ReleaseCallableRequest& req,
+                               ReleaseCallableResponse* resp);
 
   // Close this session and delete "*this". Returns OK if all known
   // states are cleanup successfully.
   //
   // Close() may block the caller thread for a long time.
-  Status Close();
+  absl::Status Close();
 
   // Close this session and release a reference on "*this".
   //
@@ -116,7 +119,7 @@ class MasterSession : public core::RefCounted {
   const MasterEnv* env_;
 
   // The opaque session handle.
-  const string handle_;
+  const std::string handle_;
 
   std::unique_ptr<std::vector<std::unique_ptr<Device>>> remote_devs_;
 
@@ -131,19 +134,19 @@ class MasterSession : public core::RefCounted {
 
   // The (partial device) names of remote worker tasks that this
   // session will contact.
-  const std::vector<string> filtered_worker_list_;
+  const std::vector<std::string> filtered_worker_list_;
 
   StatsPublisherFactory stats_publisher_factory_;
 
   std::atomic_ulong last_access_time_usec_;
 
-  std::atomic<int64> partial_run_handle_counter_ = {0};
+  std::atomic<int64_t> partial_run_handle_counter_ = {0};
 
-  uint64 NewStepId(int64 graph_key);
+  uint64_t NewStepId(int64_t graph_key);
 
   mutex mu_;
-  std::unique_ptr<GraphExecutionState> execution_state_ GUARDED_BY(mu_);
-  int64 graph_version_;
+  std::unique_ptr<GraphExecutionState> execution_state_ TF_GUARDED_BY(mu_);
+  int64_t graph_version_;
 
   // We keep a map from a signature of a run request to the
   // ReffedClientGraph the can execute it.  We keep up to one old copy
@@ -151,11 +154,11 @@ class MasterSession : public core::RefCounted {
   // before a new substitute has been created, Variables can go out of
   // scope and lose their state.
   class ReffedClientGraph;
-  typedef std::unordered_map<uint64, ReffedClientGraph*> RCGMap;
-  RCGMap run_graphs_ GUARDED_BY(mu_);
-  RCGMap partial_run_graphs_ GUARDED_BY(mu_);
-  int64 next_callable_handle_ GUARDED_BY(mu_) = 0;
-  RCGMap callables_ GUARDED_BY(mu_);
+  typedef std::unordered_map<uint64_t, ReffedClientGraph*> RCGMap;
+  RCGMap run_graphs_ TF_GUARDED_BY(mu_);
+  RCGMap partial_run_graphs_ TF_GUARDED_BY(mu_);
+  int64_t next_callable_handle_ TF_GUARDED_BY(mu_) = 0;
+  RCGMap callables_ TF_GUARDED_BY(mu_);
 
   struct PerStepState {
     bool collect_costs = false;
@@ -171,89 +174,93 @@ class MasterSession : public core::RefCounted {
   };
 
   struct RunState {
-    std::unordered_map<string, bool> pending_inputs;   // true if fed
-    std::unordered_map<string, bool> pending_outputs;  // true if fetched
+    std::unordered_map<std::string, bool> pending_inputs;   // true if fed
+    std::unordered_map<std::string, bool> pending_outputs;  // true if fetched
     ReffedClientGraph* rcg = nullptr;
-    uint64 step_id;
-    int64 collective_graph_key;
-    int64 count = 0;
+    uint64_t step_id;
+    int64_t collective_graph_key;
+    int64_t count = 0;
     PerStepState pss;
     std::unique_ptr<ProfileHandler> ph;
     bool step_started = false;
 
-    RunState(const std::vector<string>& input_names,
-             const std::vector<string>& output_names, ReffedClientGraph* rcg,
-             const uint64 step_id, const int64 count);
+    RunState(const std::vector<std::string>& input_names,
+             const std::vector<std::string>& output_names,
+             ReffedClientGraph* rcg, const uint64_t step_id,
+             const int64_t count);
 
     bool PendingDone() const;
 
     ~RunState();
   };
-  std::unordered_map<string, std::unique_ptr<RunState>> partial_runs_
-      GUARDED_BY(mu_);
+  std::unordered_map<std::string, std::unique_ptr<RunState>> partial_runs_
+      TF_GUARDED_BY(mu_);
 
   // Active RunStep calls.
   condition_variable num_running_is_zero_;
-  int32 num_running_ GUARDED_BY(mu_) = 0;
+  int32_t num_running_ TF_GUARDED_BY(mu_) = 0;
 
-  bool closed_ GUARDED_BY(mu_) = false;
-  bool garbage_collected_ GUARDED_BY(mu_) = false;
+  bool closed_ TF_GUARDED_BY(mu_) = false;
+  bool garbage_collected_ TF_GUARDED_BY(mu_) = false;
 
-  std::unordered_map<uint64, int64> subgraph_execution_counts_ GUARDED_BY(mu_);
+  std::unordered_map<uint64_t, int64_t> subgraph_execution_counts_
+      TF_GUARDED_BY(mu_);
 
   // We need to ensure that certain nodes added (e.g., send and recv
   // nodes) are unique across all sub-graphs within this session.
-  int64 next_node_id_ GUARDED_BY(mu_) = 0;
+  int64_t next_node_id_ TF_GUARDED_BY(mu_) = 0;
 
   // Used to cancel running steps on Close().
   CancellationManager cancellation_manager_;
 
   // Private dtor. The client must call Close().
-  virtual ~MasterSession();
+  ~MasterSession() override;
 
   // Creates sessions on all workers.
   //
   // If this session is operating using the new ClusterSpec propagation behavior
   // call this method in order to propagate the cluster membership to all
   // workers.
-  Status CreateWorkerSessions(const WorkerCacheFactoryOptions& server_def);
+  absl::Status CreateWorkerSessions(const ClusterDef& cluster_def);
 
   bool should_delete_worker_sessions_ = false;
-  Status DeleteWorkerSessions();
+  absl::Status DeleteWorkerSessions();
 
-  Status StartStep(const BuildGraphOptions& opts, bool is_partial,
-                   ReffedClientGraph** out_rcg, int64* out_count);
+  absl::Status StartStep(const BuildGraphOptions& opts, bool is_partial,
+                         ReffedClientGraph** out_rcg, int64_t* out_count);
   void ClearRunsTable(std::vector<ReffedClientGraph*>* to_unref,
-                      RCGMap* rcg_map) EXCLUSIVE_LOCKS_REQUIRED(mu_);
+                      RCGMap* rcg_map) TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void FillPerStepState(MasterSession::ReffedClientGraph* rcg,
-                        const RunOptions& run_options, uint64 step_id,
-                        int64 count, PerStepState* out_pss,
+                        const RunOptions& run_options, uint64_t step_id,
+                        int64_t count, PerStepState* out_pss,
                         std::unique_ptr<ProfileHandler>* out_ph);
-  Status DoRunWithLocalExecution(CallOptions* opts,
-                                 const RunStepRequestWrapper& req,
-                                 MutableRunStepResponseWrapper* resp);
-  Status DoPartialRun(CallOptions* opts, const RunStepRequestWrapper& req,
-                      MutableRunStepResponseWrapper* resp);
-  Status DoRunCallable(CallOptions* opts, ReffedClientGraph* rcg,
-                       const RunCallableRequest& req,
-                       RunCallableResponse* resp);
-  Status PostRunCleanup(MasterSession::ReffedClientGraph* rcg, uint64 step_id,
-                        const RunOptions& run_options, PerStepState* pss,
-                        const std::unique_ptr<ProfileHandler>& ph,
-                        const Status& run_status,
-                        RunMetadata* out_run_metadata);
+  absl::Status DoRunWithLocalExecution(CallOptions* opts,
+                                       const RunStepRequestWrapper& req,
+                                       MutableRunStepResponseWrapper* resp);
+  absl::Status DoPartialRun(CallOptions* opts, const RunStepRequestWrapper& req,
+                            MutableRunStepResponseWrapper* resp);
+  absl::Status DoRunCallable(CallOptions* opts, ReffedClientGraph* rcg,
+                             const RunCallableRequest& req,
+                             RunCallableResponse* resp);
+  absl::Status PostRunCleanup(MasterSession::ReffedClientGraph* rcg,
+                              uint64_t step_id, const RunOptions& run_options,
+                              PerStepState* pss,
+                              const std::unique_ptr<ProfileHandler>& ph,
+                              const absl::Status& run_status,
+                              RunMetadata* out_run_metadata);
 
   void MarkRunCompletion();
   void UpdateLastAccessTime();
 
-  Status BuildAndRegisterPartitions(ReffedClientGraph* rcg);
+  absl::Status BuildAndRegisterPartitions(ReffedClientGraph* rcg);
 
-  Status CreateDebuggerState(
+  absl::Status CreateDebuggerState(
       const DebugOptions& debug_options, const RunStepRequestWrapper& req,
-      int64 rcg_execution_count,
+      int64_t rcg_execution_count,
       std::unique_ptr<DebuggerStateInterface>* debugger_state);
 
-  TF_DISALLOW_COPY_AND_ASSIGN(MasterSession);
+  MasterSession(const MasterSession&) = delete;
+  void operator=(const MasterSession&) = delete;
 };
 
 }  // end namespace tensorflow

@@ -20,6 +20,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
 #include "tensorflow/core/common_runtime/base_collective_executor.h"
 #include "tensorflow/core/framework/collective.h"
 
@@ -30,27 +32,23 @@ class Device;
 // for specific collective functions.
 class RingAlg : public CollectiveImplementationInterface {
  public:
-  explicit RingAlg(CollectiveType type, const string& name);
+  explicit RingAlg(CollectiveType type, const std::string& name);
   ~RingAlg() override {}
 
   // Establishes the requested number of subdivision permutations based on the
   // ring order implicit in the device order.
-  Status InitializeCollectiveParams(CollectiveParams* col_params) override;
+  absl::Status InitializeCollectiveParams(
+      CollectiveParams* col_params) override;
 
   // Initializes members of CollectiveContext not yet initialized, i.e. device
   // and device_locality.  Also saves the CollectiveContext in this object.
-  Status InitializeCollectiveContext(CollectiveContext* col_ctx) override;
-
-  // No-op for ring alg.
-  Status InitializeCollectiveGroupRuntimeDetails(
-      CollGroupRuntimeDetails*) override {
-    return Status::OK();
-  }
+  absl::Status InitializeCollectiveContext(
+      std::shared_ptr<CollectiveContext> col_ctx) override;
 
  protected:
   // Called when a bad status is received that implies we should terminate
   // execution and return a bad status.
-  void StartAbort(const Status& s);
+  void StartAbort(const absl::Status& s);
   void Finish(bool ok);
 
   // Current status of a RingField
@@ -66,11 +64,11 @@ class RingAlg : public CollectiveImplementationInterface {
 
   // Tracks progress of actions on a single subfield of the entire tensor.
   struct RingField {
-    int16 chunk_idx;     // major division index
-    int16 subdiv_idx;    // minor division index
-    int16 sc_idx;        // subchunk index
-    int16 rank;          // rank within subdiv permutation
-    int16 recv_dev_idx;  // dev from which value should be recv'd
+    int16_t chunk_idx;     // major division index
+    int16_t subdiv_idx;    // minor division index
+    int16_t sc_idx;        // subchunk index
+    int16_t rank;          // rank within subdiv permutation
+    int16_t recv_dev_idx;  // dev from which value should be recv'd
     RingFieldAction action;
     bool second_pass;
     bool recv_is_remote = false;
@@ -80,8 +78,8 @@ class RingAlg : public CollectiveImplementationInterface {
     bool is_final = false;  // is the last field in the pass for this rank
     Tensor chunk;           // alias to field values
     Tensor tmp_chunk;
-    Status status;
-    string DebugString() const;
+    absl::Status status;
+    std::string DebugString() const;
   };
   virtual void InitRingField(RingField* rf, int chunk_idx, int subdiv_idx,
                              int field_idx);
@@ -90,8 +88,8 @@ class RingAlg : public CollectiveImplementationInterface {
   void DispatchRecv(RingField* rf, const StatusCallback& done);
 
   // For constructing log messages for debugging.
-  string FieldState();
-  string TensorDebugString(const Tensor& tensor);
+  std::string FieldState();
+  std::string TensorDebugString(const Tensor& tensor);
 
   // Producer/Consumer Queue of RingField structs.
   class PCQueue {
@@ -102,22 +100,22 @@ class RingAlg : public CollectiveImplementationInterface {
    private:
     mutex pcq_mu_;
     condition_variable cv_;
-    int waiter_count_ GUARDED_BY(pcq_mu_) = 0;
-    std::deque<RingField*> deque_ GUARDED_BY(pcq_mu_);
+    int waiter_count_ TF_GUARDED_BY(pcq_mu_) = 0;
+    std::deque<RingField*> deque_ TF_GUARDED_BY(pcq_mu_);
   };
 
   const CollectiveType type_;
-  const string name_;
-  CollectiveContext* col_ctx_;          // Not owned
+  const std::string name_;
+  std::shared_ptr<CollectiveContext> col_ctx_;
   const CollectiveParams* col_params_;  // Not owned
   StatusCallback done_;
   int group_size_;
   int num_subdivs_;
   Tensor group_size_tensor_;
-  Notification group_size_tensor_ready_;
+  absl::Notification group_size_tensor_ready_;
   std::unique_ptr<CollectiveAdapter> ca_;
   mutex status_mu_;
-  Status status_ GUARDED_BY(status_mu_);
+  absl::Status status_ TF_GUARDED_BY(status_mu_);
   std::vector<RingField> rfv_;
 };
 

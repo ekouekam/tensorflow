@@ -16,45 +16,65 @@ limitations under the License.
 // See docs in ../ops/state_ops.cc.
 #define EIGEN_USE_THREADS
 
+#include <string>
+#include <type_traits>
+
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 #define EIGEN_USE_GPU
+#include "tensorflow/core/platform/stream_executor.h"
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
-#include "tensorflow/core/kernels/scatter_nd_op.h"
-
+#include "absl/status/statusor.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
+#include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/register_types.h"
+#include "tensorflow/core/framework/resource_handle.h"
+#include "tensorflow/core/framework/resource_mgr.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/kernels/dense_update_functor.h"
 #include "tensorflow/core/kernels/fill_functor.h"
 #include "tensorflow/core/kernels/inplace_ops_functor.h"
+#include "tensorflow/core/kernels/scatter_nd_op.h"
+#include "tensorflow/core/kernels/scatter_nd_util.h"
 #include "tensorflow/core/kernels/training_op_helpers.h"
 #include "tensorflow/core/kernels/variable_ops.h"
 #include "tensorflow/core/lib/strings/str_util.h"
+#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/mutex.h"
+#include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/util/bad_indices_policy.h"
+#include "tensorflow/core/util/determinism.h"
 #include "tensorflow/core/util/util.h"
-
-#ifdef TENSORFLOW_USE_SYCL
-#include "tensorflow/core/common_runtime/sycl/sycl_util.h"
-#endif  // TENSORFLOW_USE_SYCL
 
 namespace tensorflow {
 
 typedef Eigen::ThreadPoolDevice CPUDevice;
 typedef Eigen::GpuDevice GPUDevice;
-#ifdef TENSORFLOW_USE_SYCL
-typedef Eigen::SyclDevice SYCLDevice;
-#endif  // TENSORFLOW_USE_SYCL
+
+namespace {
+constexpr char kBadIndicesPolicyAtrr[] = "bad_indices_policy";
+}  // namespace
+
+namespace functor {
+
+template <typename Device, typename T, typename Index,
+          scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
+                         const Tensor& updates, const TensorShape& shape,
+                         Tensor* out, bool allocate,
+                         BadIndicesPolicy bad_indices_policy);
+}  // namespace functor
 
 // Returns true if the three tensors have valid number of elements
 // If shape_input has 0 elements, then we need to have indices and updates with
 // exactly 0 elements too, otherwise we should error. If indices has 0 elements
 // then updates should also have 0 elements, otherwise we should error.
-bool ValidEmptyOutputShape(int64 num_inputs, int64 num_indices,
-                           int64 num_updates) {
+bool ValidEmptyOutputShape(int64_t num_inputs, int64_t num_indices,
+                           int64_t num_updates) {
   if (num_indices == 0 && num_updates == 0) {
     return true;  // regardless of num_inputs ?= 0, covers both cases
   }
@@ -62,10 +82,33 @@ bool ValidEmptyOutputShape(int64 num_inputs, int64 num_indices,
   return (num_inputs != 0 && num_indices != 0 && num_updates != 0);
 }
 
-template <typename Device, typename T, typename Index>
-class ScatterNdOp : public OpKernel {
+template <typename Device>
+class ScatterOpBase : public OpKernel {
  public:
-  explicit ScatterNdOp(OpKernelConstruction* c) : OpKernel(c) {
+  explicit ScatterOpBase(OpKernelConstruction* c) : OpKernel(c) {
+    std::string bad_indices_policy_str;
+    OP_REQUIRES_OK(c,
+                   c->GetAttr(kBadIndicesPolicyAtrr, &bad_indices_policy_str));
+    absl::StatusOr<BadIndicesPolicy> bad_indices_policy =
+        BadIndicesPolicyFromString(bad_indices_policy_str);
+    OP_REQUIRES_OK(c, bad_indices_policy.status());
+    bad_indices_policy_ = *bad_indices_policy;
+    if constexpr (std::is_same<Device, GPUDevice>::value) {
+      OP_REQUIRES(
+          c, bad_indices_policy_ != BadIndicesPolicy::kError,
+          absl::InvalidArgumentError(
+              "ERROR bad_indices_policy is not supported on GPU devices."));
+    }
+  }
+
+ protected:
+  BadIndicesPolicy bad_indices_policy_ = BadIndicesPolicy::kDefault;
+};
+
+template <typename Device, typename T, typename Index>
+class ScatterNdOp : public ScatterOpBase<Device> {
+ public:
+  explicit ScatterNdOp(OpKernelConstruction* c) : ScatterOpBase<Device>(c) {
     const DataType dt = DataTypeToEnum<T>::v();
     const DataType index_t = DataTypeToEnum<Index>::v();
     OP_REQUIRES_OK(c, c->MatchSignature({index_t, dt, index_t}, {dt}));
@@ -77,13 +120,13 @@ class ScatterNdOp : public OpKernel {
     const Tensor& shape_input = c->input(2);
 
     OP_REQUIRES(c, indices.shape().dims() >= 1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Indices shape must have rank at least one. Found:",
-                    indices.shape().DebugString()));
+                    indices.shape().DebugString())));
     OP_REQUIRES(c, updates.shape().dims() >= 1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Updates shape must have rank at least one. Found:",
-                    updates.shape().DebugString()));
+                    updates.shape().DebugString())));
 
     auto vec = shape_input.flat<Index>();
     TensorShape shape;
@@ -94,52 +137,55 @@ class ScatterNdOp : public OpKernel {
                 ValidEmptyOutputShape(shape_input.NumElements(),
                                       indices.shape().num_elements(),
                                       updates.shape().num_elements()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "Indices and updates specified for empty output shape"));
 
-    const int64 outer_dims = indices.shape().dims() - 1;
+    const int64_t outer_dims = indices.shape().dims() - 1;
 
     for (int i = 0; i < outer_dims; ++i) {
-      OP_REQUIRES(c, indices.shape().dim_size(i) == updates.shape().dim_size(i),
-                  errors::InvalidArgument(
-                      "Outer dimensions of indices and update must match. "
-                      "Indices shape: ",
-                      indices.shape().DebugString(),
-                      ", updates shape:", updates.shape().DebugString()));
+      OP_REQUIRES(
+          c, indices.shape().dim_size(i) == updates.shape().dim_size(i),
+          absl::InvalidArgumentError(absl::StrCat(
+              "Dimensions [0,", outer_dims,
+              ") of indices[shape=", indices.shape().DebugString(),
+              "] must match dimensions [0,", outer_dims,
+              ") of updates[shape=", updates.shape().DebugString(), "]")));
     }
 
-    const int64 ix = indices.shape().dim_size(outer_dims);
-    OP_REQUIRES(
-        c, updates.shape().dims() - outer_dims == shape.dims() - ix,
-        errors::InvalidArgument("Inner dimensions of output shape must match "
-                                "inner dimensions of updates shape. Output: ",
-                                shape.DebugString(),
-                                " updates: ", updates.shape().DebugString()));
+    const int64_t ix = indices.shape().dim_size(outer_dims);
+    OP_REQUIRES(c, updates.shape().dims() - outer_dims == shape.dims() - ix,
+                errors::InvalidArgument(
+                    "Dimensions [", ix, ",", shape.dims(), ") of input[shape=",
+                    shape.DebugString(), "] must match dimensions [",
+                    outer_dims, ",", updates.shape().dims(),
+                    ") of updates[shape=", updates.shape().DebugString(), "]"));
+
     for (int i = 0; i + outer_dims < updates.shape().dims(); ++i) {
       OP_REQUIRES(
           c, updates.shape().dim_size(i + outer_dims) == shape.dim_size(ix + i),
-          errors::InvalidArgument(
-              "The inner ", shape.dims() - ix,
-              " dimensions of output.shape=", shape.DebugString(),
-              " must match the inner ", updates.shape().dims() - outer_dims,
-              " dimensions of updates.shape=", updates.shape().DebugString()));
+          errors::InvalidArgument("Dimensions [", ix, ",", shape.dims(),
+                                  ") of input[shape=", shape.DebugString(),
+                                  "] must match dimensions [", outer_dims, ",",
+                                  updates.shape().dims(), ") of updates[shape=",
+                                  updates.shape().DebugString(), "]"));
     }
     OP_REQUIRES(c, shape_input.dims() == 1,
-                errors::InvalidArgument("Shape must be a vector"));
+                absl::InvalidArgumentError("Shape must be a vector"));
 
     Tensor out;
     OP_REQUIRES_OK(
         c, functor::DoScatterNd<Device, T, Index, scatter_nd_op::UpdateOp::ADD>(
-               c, indices, updates, shape, &out, true /*allocate*/));
+               c, indices, updates, shape, &out, true /*allocate*/,
+               this->bad_indices_policy_));
     c->set_output(0, out);
   }
 };
 
 template <typename Device, typename T, typename Index,
           scatter_nd_op::UpdateOp op>
-class TensorScatterOp : public OpKernel {
+class TensorScatterOp : public ScatterOpBase<Device> {
  public:
-  explicit TensorScatterOp(OpKernelConstruction* c) : OpKernel(c) {
+  explicit TensorScatterOp(OpKernelConstruction* c) : ScatterOpBase<Device>(c) {
     const DataType dt = DataTypeToEnum<T>::v();
     const DataType index_t = DataTypeToEnum<Index>::v();
     OP_REQUIRES_OK(c, c->MatchSignature({dt, index_t, dt}, {dt}));
@@ -151,13 +197,13 @@ class TensorScatterOp : public OpKernel {
     const Tensor& updates = c->input(2);
 
     OP_REQUIRES(c, indices.shape().dims() >= 1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Indices shape must have rank at least one. Found:",
-                    indices.shape().DebugString()));
+                    indices.shape().DebugString())));
     OP_REQUIRES(c, updates.shape().dims() >= 1,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "Updates shape must have rank at least one. Found:",
-                    updates.shape().DebugString()));
+                    updates.shape().DebugString())));
 
     TensorShape shape = input.shape();
 
@@ -165,39 +211,47 @@ class TensorScatterOp : public OpKernel {
                 ValidEmptyOutputShape(shape.num_elements(),
                                       indices.shape().num_elements(),
                                       updates.shape().num_elements()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(
                     "Indices and updates specified for empty output shape"));
 
-    const int64 outer_dims = indices.shape().dims() - 1;
+    const int64_t outer_dims = indices.shape().dims() - 1;
 
     for (int i = 0; i < outer_dims; ++i) {
       OP_REQUIRES(c, indices.shape().dim_size(i) == updates.shape().dim_size(i),
-                  errors::InvalidArgument(
+                  absl::InvalidArgumentError(absl::StrCat(
                       "Outer dimensions of indices and update must match. "
                       "Indices shape: ",
                       indices.shape().DebugString(),
-                      ", updates shape:", updates.shape().DebugString()));
+                      ", updates shape:", updates.shape().DebugString())));
     }
 
-    const int64 ix = indices.shape().dim_size(outer_dims);
+    const int64_t ix = indices.shape().dim_size(outer_dims);
     OP_REQUIRES(
         c, updates.shape().dims() - outer_dims == shape.dims() - ix,
-        errors::InvalidArgument("Inner dimensions of output shape must match "
-                                "inner dimensions of updates shape. Output: ",
-                                shape.DebugString(),
-                                " updates: ", updates.shape().DebugString()));
+        absl::InvalidArgumentError(absl::StrCat(
+            "Inner dimensions of output shape must match "
+            "inner dimensions of updates shape. Output: ",
+            shape.DebugString(), " updates: ", updates.shape().DebugString())));
     for (int i = 0; i + outer_dims < updates.shape().dims(); ++i) {
       OP_REQUIRES(
           c, updates.shape().dim_size(i + outer_dims) == shape.dim_size(ix + i),
-          errors::InvalidArgument(
+          absl::InvalidArgumentError(absl::StrCat(
               "The inner ", shape.dims() - ix,
               " dimensions of output.shape=", shape.DebugString(),
               " must match the inner ", updates.shape().dims() - outer_dims,
-              " dimensions of updates.shape=", updates.shape().DebugString()));
+              " dimensions of updates.shape=", updates.shape().DebugString())));
     }
 
-    std::unique_ptr<Tensor> forwarded_input = c->forward_input(
-        0, 0, input.dtype(), shape, DEVICE_MEMORY, AllocatorAttributes());
+    AllocatorAttributes alloc_attr;
+    MemoryType memory_type = DEVICE_MEMORY;
+    if (std::is_same<Device, CPUDevice>::value) {
+      alloc_attr.set_on_host(true);
+      memory_type = HOST_MEMORY;
+    } else {
+      memory_type = DEVICE_MEMORY;
+    }
+    std::unique_ptr<Tensor> forwarded_input =
+        c->forward_input(0, 0, input.dtype(), shape, memory_type, alloc_attr);
 
     if (forwarded_input == nullptr) {
       // We were not able to forward the input, so we deep copy the tensor and
@@ -207,14 +261,14 @@ class TensorScatterOp : public OpKernel {
 
       OP_REQUIRES_OK(c, tensorflow::functor::DoCopy(c->eigen_device<Device>(),
                                                     input, out));
-      OP_REQUIRES_OK(c,
-                     functor::DoScatterNd<Device, T, Index, op>(
-                         c, indices, updates, shape, out, false /*allocate*/));
+      OP_REQUIRES_OK(c, functor::DoScatterNd<Device, T, Index, op>(
+                            c, indices, updates, shape, out, false /*allocate*/,
+                            this->bad_indices_policy_));
     } else {
       // Output forwarded, so simply perform the scatter.
       OP_REQUIRES_OK(c, functor::DoScatterNd<Device, T, Index, op>(
                             c, indices, updates, shape, forwarded_input.get(),
-                            false /*allocate*/));
+                            false /*allocate*/, this->bad_indices_policy_));
 
       c->set_output(0, *forwarded_input);
     }
@@ -223,9 +277,10 @@ class TensorScatterOp : public OpKernel {
 
 template <typename Device, typename T, typename Index,
           scatter_nd_op::UpdateOp op>
-class ScatterNdUpdateOp : public OpKernel {
+class ScatterNdUpdateOp : public ScatterOpBase<Device> {
  public:
-  explicit ScatterNdUpdateOp(OpKernelConstruction* c) : OpKernel(c) {
+  explicit ScatterNdUpdateOp(OpKernelConstruction* c)
+      : ScatterOpBase<Device>(c) {
     const DataType dt = DataTypeToEnum<T>::v();
     const DataType dt_ref = DataTypeToEnum<T>::ref();
     const DataType index_t = DataTypeToEnum<Index>::v();
@@ -247,7 +302,9 @@ class ScatterNdUpdateOp : public OpKernel {
   void Compute(OpKernelContext* c) override {
     if (dtype_ == DT_RESOURCE) {
       core::RefCountPtr<Var> v;
-      OP_REQUIRES_OK(c, LookupResource(c, HandleFromInput(c, 0), &v));
+      ResourceHandle handle;
+      OP_REQUIRES_OK(c, HandleFromInput(c, 0, &handle));
+      OP_REQUIRES_OK(c, LookupResource(c, handle, &v));
       OP_REQUIRES_OK(c, EnsureSparseVariableAccess<Device, T>(c, v.get()));
       mutex_lock m(*v->mu());
       DoCompute(c);
@@ -274,7 +331,9 @@ class ScatterNdUpdateOp : public OpKernel {
 
     if (dtype_ == DT_RESOURCE) {
       core::RefCountPtr<Var> v;
-      OP_REQUIRES_OK(c, LookupResource(c, HandleFromInput(c, 0), &v));
+      ResourceHandle handle;
+      OP_REQUIRES_OK(c, HandleFromInput(c, 0, &handle));
+      OP_REQUIRES_OK(c, LookupResource(c, handle, &v));
       Tensor* t = v->tensor();
       params = *t;
       params_shape = params.shape();
@@ -283,7 +342,7 @@ class ScatterNdUpdateOp : public OpKernel {
       params_shape = params.shape();
       c->forward_ref_input_to_ref_output(0, 0);
       OP_REQUIRES(c, params.IsInitialized(),
-                  errors::FailedPrecondition("Null ref for params"));
+                  absl::FailedPreconditionError("Null ref for params"));
     } else {
       Tensor* params_ptr;
       params_shape = c->input(0).shape();
@@ -300,12 +359,30 @@ class ScatterNdUpdateOp : public OpKernel {
         params = *params_ptr;
       }
     }
-
-    OP_REQUIRES_OK(
-        c, functor::DoScatterNd<Device, T, Index, op>(
-               c, indices, updates, params_shape, &params, false /*allocate*/));
+    OP_REQUIRES_OK(c, functor::DoScatterNd<Device, T, Index, op>(
+                          c, indices, updates, params_shape, &params,
+                          false /*allocate*/, this->bad_indices_policy_));
   }
 };
+
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+#define REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU(type)                     \
+  template Status functor::DoScatterNd<GPUDevice, type, int64,            \
+                                       scatter_nd_op::UpdateOp::ASSIGN>(  \
+      OpKernelContext*, Tensor const&, Tensor const&, TensorShape const&, \
+      Tensor*, bool);
+
+// Explicitly instantiate DoScatterNd for template arguments which are used
+// by the CSRSparseMatrixToDense op.
+REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU(float)
+REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU(double)
+REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU(complex64)
+REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU(complex128)
+
+#undef REGISTER_SCATTER_ND_ASSIGN_FUNCTION_GPU
+
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 #define REGISTER_SCATTER_ND_KERNEL_INDEX(type, index_type, dev, name) \
   REGISTER_KERNEL_BUILDER(Name(name)                                  \
@@ -315,6 +392,17 @@ class ScatterNdUpdateOp : public OpKernel {
                               .HostMemory("shape"),                   \
                           ScatterNdOp<dev##Device, type, index_type>)
 
+#define REGISTER_SCATTER_ND_KERNEL_INDEX_INT32_GPU(index_type, name)  \
+  REGISTER_KERNEL_BUILDER(Name(name)                                  \
+                              .Device(DEVICE_DEFAULT)                 \
+                              .TypeConstraint<int32>("T")             \
+                              .TypeConstraint<index_type>("Tindices") \
+                              .HostMemory("indices")                  \
+                              .HostMemory("updates")                  \
+                              .HostMemory("shape")                    \
+                              .HostMemory("output"),                  \
+                          ScatterNdOp<CPUDevice, int32, index_type>)
+
 #define REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX(type, index_type, dev, name, \
                                                 op)                          \
   REGISTER_KERNEL_BUILDER(                                                   \
@@ -323,6 +411,30 @@ class ScatterNdUpdateOp : public OpKernel {
           .TypeConstraint<type>("T")                                         \
           .TypeConstraint<index_type>("Tindices"),                           \
       ScatterNdUpdateOp<dev##Device, type, index_type, op>)
+
+#define REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(index_type, name, \
+                                                          op)               \
+  REGISTER_KERNEL_BUILDER(Name(name)                                        \
+                              .Device(DEVICE_DEFAULT)                       \
+                              .TypeConstraint<int32>("T")                   \
+                              .TypeConstraint<index_type>("Tindices")       \
+                              .HostMemory("ref")                            \
+                              .HostMemory("indices")                        \
+                              .HostMemory("updates")                        \
+                              .HostMemory("output_ref"),                    \
+                          ScatterNdUpdateOp<CPUDevice, int32, index_type, op>)
+
+#define REGISTER_SCATTER_ND_NON_ALIASING_UPDATE_KERNEL_INDEX_INT32_GPU( \
+    index_type, name, op)                                               \
+  REGISTER_KERNEL_BUILDER(Name(name)                                    \
+                              .Device(DEVICE_DEFAULT)                   \
+                              .TypeConstraint<int32>("T")               \
+                              .TypeConstraint<index_type>("Tindices")   \
+                              .HostMemory("input")                      \
+                              .HostMemory("indices")                    \
+                              .HostMemory("updates")                    \
+                              .HostMemory("output"),                    \
+                          ScatterNdUpdateOp<CPUDevice, int32, index_type, op>)
 
 #define REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX(type, index_type, \
                                                          dev, name, op)    \
@@ -334,18 +446,47 @@ class ScatterNdUpdateOp : public OpKernel {
           .HostMemory("ref"),                                              \
       ScatterNdUpdateOp<dev##Device, type, index_type, op>)
 
+#define REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(index_type, \
+                                                                   name, op)   \
+  REGISTER_KERNEL_BUILDER(Name(name)                                           \
+                              .Device(DEVICE_DEFAULT)                          \
+                              .TypeConstraint<int32>("T")                      \
+                              .TypeConstraint<index_type>("Tindices")          \
+                              .HostMemory("ref")                               \
+                              .HostMemory("indices")                           \
+                              .HostMemory("updates"),                          \
+                          ScatterNdUpdateOp<CPUDevice, int32, index_type, op>)
+
 #define REGISTER_SCATTER_ND_KERNEL(type, dev, name)         \
   REGISTER_SCATTER_ND_KERNEL_INDEX(type, int32, dev, name); \
-  REGISTER_SCATTER_ND_KERNEL_INDEX(type, int64, dev, name)
+  REGISTER_SCATTER_ND_KERNEL_INDEX(type, int64_t, dev, name)
+
+#define REGISTER_SCATTER_ND_KERNEL_INT32_GPU(name)         \
+  REGISTER_SCATTER_ND_KERNEL_INDEX_INT32_GPU(int32, name); \
+  REGISTER_SCATTER_ND_KERNEL_INDEX_INT32_GPU(int64_t, name)
 
 #define REGISTER_SCATTER_ND_UPDATE_KERNEL(type, dev, name, op)         \
   REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int32, dev, name, op); \
-  REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int64, dev, name, op)
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int64_t, dev, name, op)
+
+#define REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(name, op)         \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(int32, name, op); \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(int64_t, name, op)
+
+#define REGISTER_SCATTER_ND_NON_ALIASING_UPDATE_KERNEL_INT32_GPU(name, op)    \
+  REGISTER_SCATTER_ND_NON_ALIASING_UPDATE_KERNEL_INDEX_INT32_GPU(int32, name, \
+                                                                 op);         \
+  REGISTER_SCATTER_ND_NON_ALIASING_UPDATE_KERNEL_INDEX_INT32_GPU(int64_t,     \
+                                                                 name, op)
 
 #define REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL(type, dev, name, op)    \
   REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int32, dev, name, \
                                                    op);                    \
-  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int64, dev, name, op)
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX(type, int64_t, dev, name, op)
+
+#define REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(name, op)         \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(int32, name, op); \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU(int64_t, name, op)
 
 #define REGISTER_SCATTER_ND_ADD_SUB(type, dev)                            \
   REGISTER_SCATTER_ND_UPDATE_KERNEL(type, dev, "ScatterNdAdd",            \
@@ -359,8 +500,23 @@ class ScatterNdUpdateOp : public OpKernel {
   REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL(                             \
       type, dev, "ResourceScatterNdSub", scatter_nd_op::UpdateOp::SUB);
 
+#define REGISTER_SCATTER_ND_ADD_SUB_INT32_GPU()                              \
+  REGISTER_SCATTER_ND_NON_ALIASING_UPDATE_KERNEL_INT32_GPU(                  \
+      "ScatterNdNonAliasingAdd", scatter_nd_op::UpdateOp::ADD);              \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU("ScatterNdAdd",                \
+                                              scatter_nd_op::UpdateOp::ADD); \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU("ScatterNdSub",                \
+                                              scatter_nd_op::UpdateOp::SUB); \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(                      \
+      "ResourceScatterNdAdd", scatter_nd_op::UpdateOp::ADD);                 \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(                      \
+      "ResourceScatterNdSub", scatter_nd_op::UpdateOp::SUB);
+
 #define REGISTER_SCATTER_ND(type, dev) \
   REGISTER_SCATTER_ND_KERNEL(type, dev, "ScatterNd");
+
+#define REGISTER_SCATTER_ND_INT32_GPU() \
+  REGISTER_SCATTER_ND_KERNEL_INT32_GPU("ScatterNd");
 
 #define REGISTER_SCATTER_ND_UPDATE(type, dev)                         \
   REGISTER_SCATTER_ND_UPDATE_KERNEL(type, dev, "ScatterNdUpdate",     \
@@ -368,12 +524,41 @@ class ScatterNdUpdateOp : public OpKernel {
   REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL(                         \
       type, dev, "ResourceScatterNdUpdate", scatter_nd_op::UpdateOp::ASSIGN);
 
+#define REGISTER_SCATTER_ND_UPDATE_INT32_GPU()             \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(             \
+      "ScatterNdUpdate", scatter_nd_op::UpdateOp::ASSIGN); \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(    \
+      "ResourceScatterNdUpdate", scatter_nd_op::UpdateOp::ASSIGN);
+
+#define REGISTER_SCATTER_ND_MIN_MAX(type, dev)                          \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL(type, dev, "ScatterNdMax",          \
+                                    scatter_nd_op::UpdateOp::MAX);      \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL(type, dev, "ScatterNdMin",          \
+                                    scatter_nd_op::UpdateOp::MIN);      \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL(                           \
+      type, dev, "ResourceScatterNdMin", scatter_nd_op::UpdateOp::MIN); \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL(                           \
+      type, dev, "ResourceScatterNdMax", scatter_nd_op::UpdateOp::MAX);
+
+#define REGISTER_SCATTER_ND_MIN_MAX_INT32_GPU()                              \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU("ScatterNdMax",                \
+                                              scatter_nd_op::UpdateOp::MAX); \
+  REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU("ScatterNdMin",                \
+                                              scatter_nd_op::UpdateOp::MIN); \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(                      \
+      "ResourceScatterNdMin", scatter_nd_op::UpdateOp::MIN);                 \
+  REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU(                      \
+      "ResourceScatterNdMax", scatter_nd_op::UpdateOp::MAX);
+
 // Registers CPU kernels.
 #define REGISTER_SCATTER_ND_ADD_SUB_CPU(type) \
   REGISTER_SCATTER_ND_ADD_SUB(type, CPU);
 
 #define REGISTER_SCATTER_ND_UPDATE_CPU(type) \
   REGISTER_SCATTER_ND_UPDATE(type, CPU);
+
+#define REGISTER_SCATTER_ND_MIN_MAX_CPU(type) \
+  REGISTER_SCATTER_ND_MIN_MAX(type, CPU);
 
 #define REGISTER_SCATTER_ND_CPU(type) REGISTER_SCATTER_ND(type, CPU);
 #define REGISTER_SCATTER_ND_GPU(type) REGISTER_SCATTER_ND(type, GPU);
@@ -386,6 +571,7 @@ TF_CALL_tstring(REGISTER_SCATTER_ND_UPDATE_CPU);
 TF_CALL_bool(REGISTER_SCATTER_ND_ADD_SUB_CPU);
 TF_CALL_bool(REGISTER_SCATTER_ND_UPDATE_CPU);
 TF_CALL_bool(REGISTER_SCATTER_ND_CPU);
+TF_CALL_REAL_NUMBER_TYPES(REGISTER_SCATTER_ND_MIN_MAX_CPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, index_type, \
                                                           dev)              \
@@ -396,12 +582,36 @@ TF_CALL_bool(REGISTER_SCATTER_ND_CPU);
                           TensorScatterOp<dev##Device, type, index_type,    \
                                           scatter_nd_op::UpdateOp::ASSIGN>)
 
+#define REGISTER_SCATTER_ND_TENSOR_UPDATE_INT32_GPU_INDEX_TYPE(index_type) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterUpdate")                      \
+                              .Device(DEVICE_DEFAULT)                      \
+                              .TypeConstraint<int32>("T")                  \
+                              .TypeConstraint<index_type>("Tindices")      \
+                              .HostMemory("tensor")                        \
+                              .HostMemory("indices")                       \
+                              .HostMemory("updates")                       \
+                              .HostMemory("output"),                       \
+                          TensorScatterOp<CPUDevice, int32, index_type,    \
+                                          scatter_nd_op::UpdateOp::ASSIGN>)
+
 #define REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, index_type, dev) \
   REGISTER_KERNEL_BUILDER(Name("TensorScatterAdd")                            \
                               .Device(DEVICE_##dev)                           \
                               .TypeConstraint<type>("T")                      \
                               .TypeConstraint<index_type>("Tindices"),        \
                           TensorScatterOp<dev##Device, type, index_type,      \
+                                          scatter_nd_op::UpdateOp::ADD>)
+
+#define REGISTER_SCATTER_ND_TENSOR_ADD_INT32_GPU_INDEX_TYPE(index_type) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterAdd")                      \
+                              .Device(DEVICE_DEFAULT)                   \
+                              .TypeConstraint<int32>("T")               \
+                              .TypeConstraint<index_type>("Tindices")   \
+                              .HostMemory("tensor")                     \
+                              .HostMemory("indices")                    \
+                              .HostMemory("updates")                    \
+                              .HostMemory("output"),                    \
+                          TensorScatterOp<CPUDevice, int32, index_type, \
                                           scatter_nd_op::UpdateOp::ADD>)
 
 #define REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, index_type, dev) \
@@ -412,17 +622,77 @@ TF_CALL_bool(REGISTER_SCATTER_ND_CPU);
                           TensorScatterOp<dev##Device, type, index_type,      \
                                           scatter_nd_op::UpdateOp::SUB>)
 
+#define REGISTER_SCATTER_ND_TENSOR_SUB_INT32_GPU_INDEX_TYPE(index_type) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterSub")                      \
+                              .Device(DEVICE_DEFAULT)                   \
+                              .TypeConstraint<int32>("T")               \
+                              .TypeConstraint<index_type>("Tindices")   \
+                              .HostMemory("tensor")                     \
+                              .HostMemory("indices")                    \
+                              .HostMemory("updates")                    \
+                              .HostMemory("output"),                    \
+                          TensorScatterOp<CPUDevice, int32, index_type, \
+                                          scatter_nd_op::UpdateOp::SUB>)
+
+#define REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE(type, index_type, dev) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterMin")                            \
+                              .Device(DEVICE_##dev)                           \
+                              .TypeConstraint<type>("T")                      \
+                              .TypeConstraint<index_type>("Tindices"),        \
+                          TensorScatterOp<dev##Device, type, index_type,      \
+                                          scatter_nd_op::UpdateOp::MIN>)
+
+#define REGISTER_SCATTER_ND_TENSOR_MIN_INT32_GPU_INDEX_TYPE(index_type) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterMin")                      \
+                              .Device(DEVICE_DEFAULT)                   \
+                              .TypeConstraint<int32>("T")               \
+                              .TypeConstraint<index_type>("Tindices")   \
+                              .HostMemory("tensor")                     \
+                              .HostMemory("indices")                    \
+                              .HostMemory("updates")                    \
+                              .HostMemory("output"),                    \
+                          TensorScatterOp<CPUDevice, int32, index_type, \
+                                          scatter_nd_op::UpdateOp::MIN>)
+
+#define REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE(type, index_type, dev) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterMax")                            \
+                              .Device(DEVICE_##dev)                           \
+                              .TypeConstraint<type>("T")                      \
+                              .TypeConstraint<index_type>("Tindices"),        \
+                          TensorScatterOp<dev##Device, type, index_type,      \
+                                          scatter_nd_op::UpdateOp::MAX>)
+
+#define REGISTER_SCATTER_ND_TENSOR_MAX_INT32_GPU_INDEX_TYPE(index_type) \
+  REGISTER_KERNEL_BUILDER(Name("TensorScatterMax")                      \
+                              .Device(DEVICE_DEFAULT)                   \
+                              .TypeConstraint<int32>("T")               \
+                              .TypeConstraint<index_type>("Tindices")   \
+                              .HostMemory("tensor")                     \
+                              .HostMemory("indices")                    \
+                              .HostMemory("updates")                    \
+                              .HostMemory("output"),                    \
+                          TensorScatterOp<CPUDevice, int32, index_type, \
+                                          scatter_nd_op::UpdateOp::MAX>)
+
 #define REGISTER_SCATTER_ND_TENSOR_UPDATE_CPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int32, CPU); \
-  REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int64, CPU);
+  REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int64_t, CPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_ADD_CPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int32, CPU); \
-  REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int64, CPU);
+  REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int64_t, CPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_SUB_CPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int32, CPU); \
-  REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int64, CPU);
+  REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int64_t, CPU);
+
+#define REGISTER_SCATTER_ND_TENSOR_MIN_CPU(type)                    \
+  REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE(type, int32, CPU); \
+  REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE(type, int64_t, CPU);
+
+#define REGISTER_SCATTER_ND_TENSOR_MAX_CPU(type)                    \
+  REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE(type, int32, CPU); \
+  REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE(type, int64_t, CPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_CPU(type)   \
   REGISTER_SCATTER_ND_TENSOR_UPDATE_CPU(type); \
@@ -431,6 +701,9 @@ TF_CALL_bool(REGISTER_SCATTER_ND_CPU);
 
 // Register TensorScatterUpdate/Add/Sub for all number types.
 TF_CALL_NUMBER_TYPES(REGISTER_SCATTER_ND_TENSOR_CPU);
+// Register min/max operations only for Real number types
+TF_CALL_REAL_NUMBER_TYPES(REGISTER_SCATTER_ND_TENSOR_MIN_CPU);
+TF_CALL_REAL_NUMBER_TYPES(REGISTER_SCATTER_ND_TENSOR_MAX_CPU);
 // Register only TensorScatterUpdate for string/bool types as well.
 TF_CALL_tstring(REGISTER_SCATTER_ND_TENSOR_UPDATE_CPU);
 TF_CALL_bool(REGISTER_SCATTER_ND_TENSOR_UPDATE_CPU);
@@ -446,57 +719,89 @@ TF_CALL_bool(REGISTER_SCATTER_ND_TENSOR_UPDATE_CPU);
 #define REGISTER_SCATTER_ND_UPDATE_GPU(type) \
   REGISTER_SCATTER_ND_UPDATE(type, GPU);
 
+#define REGISTER_SCATTER_ND_MIN_MAX_GPU(type) \
+  REGISTER_SCATTER_ND_MIN_MAX(type, GPU);
+
 #define REGISTER_SCATTER_ND_ALL_GPU(type) \
   REGISTER_SCATTER_ND_ADD_SUB_GPU(type);  \
   REGISTER_SCATTER_ND_UPDATE_GPU(type);   \
   REGISTER_SCATTER_ND_GPU(type);
 
-TF_CALL_int32(REGISTER_SCATTER_ND_ALL_GPU);
+#define REGISTER_SCATTER_ND_ALL_INT32_GPU() \
+  REGISTER_SCATTER_ND_ADD_SUB_INT32_GPU();  \
+  REGISTER_SCATTER_ND_UPDATE_INT32_GPU();   \
+  REGISTER_SCATTER_ND_INT32_GPU();
+
+REGISTER_SCATTER_ND_ALL_INT32_GPU();
+REGISTER_SCATTER_ND_MIN_MAX_INT32_GPU();
+
+TF_CALL_INTEGRAL_TYPES_NO_INT32(REGISTER_SCATTER_ND_ALL_GPU);
+TF_CALL_INTEGRAL_TYPES_NO_INT32(REGISTER_SCATTER_ND_MIN_MAX_GPU);
 TF_CALL_GPU_NUMBER_TYPES(REGISTER_SCATTER_ND_ALL_GPU);
-TF_CALL_complex64(REGISTER_SCATTER_ND_ALL_GPU);
-TF_CALL_complex128(REGISTER_SCATTER_ND_ALL_GPU);
+TF_CALL_GPU_NUMBER_TYPES(REGISTER_SCATTER_ND_MIN_MAX_GPU);
+TF_CALL_COMPLEX_TYPES(REGISTER_SCATTER_ND_ALL_GPU);
 
 #undef REGISTER_SCATTER_ND_ALL_GPU
 
-#ifdef TENSORFLOW_USE_SYCL
-#define REGISTER_SCATTER_ND_ADD_SUB_SYCL(type) \
-  REGISTER_SCATTER_ND_ADD_SUB(type, SYCL);
-
-#define REGISTER_SCATTER_ND_UPDATE_SYCL(type) \
-  REGISTER_SCATTER_ND_UPDATE(type, SYCL);
-
-TF_CALL_int32(REGISTER_SCATTER_ND_ADD_SUB_SYCL);
-TF_CALL_int32(REGISTER_SCATTER_ND_UPDATE_SYCL);
-TF_CALL_bool(REGISTER_SCATTER_ND_UPDATE_SYCL);
-TF_CALL_GPU_NUMBER_TYPES_NO_HALF(REGISTER_SCATTER_ND_ADD_SUB_SYCL);
-TF_CALL_GPU_NUMBER_TYPES_NO_HALF(REGISTER_SCATTER_ND_UPDATE_SYCL);
-#undef REGISTER_SCATTER_ND_ADD_SUB_SYCL
-#undef REGISTER_SCATTER_ND_UPDATE_SYCL
-#endif  // TENSORFLOW_USE_SYCL
-
 #define REGISTER_SCATTER_ND_TENSOR_UPDATE_GPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int32, GPU); \
-  REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int64, GPU);
+  REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE(type, int64_t, GPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_ADD_GPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int32, GPU); \
-  REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int64, GPU);
+  REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE(type, int64_t, GPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_SUB_GPU(type)                    \
   REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int32, GPU); \
-  REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int64, GPU);
+  REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE(type, int64_t, GPU);
+
+#define REGISTER_SCATTER_ND_TENSOR_MIN_GPU(type)                    \
+  REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE(type, int32, GPU); \
+  REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE(type, int64_t, GPU);
+
+#define REGISTER_SCATTER_ND_TENSOR_MAX_GPU(type)                    \
+  REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE(type, int32, GPU); \
+  REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE(type, int64_t, GPU);
 
 #define REGISTER_SCATTER_ND_TENSOR_GPU(type)   \
   REGISTER_SCATTER_ND_TENSOR_ADD_GPU(type);    \
   REGISTER_SCATTER_ND_TENSOR_UPDATE_GPU(type); \
   REGISTER_SCATTER_ND_TENSOR_SUB_GPU(type);
 
+#define REGISTER_SCATTER_ND_TENSOR_INT32_GPU()                   \
+  REGISTER_SCATTER_ND_TENSOR_ADD_INT32_GPU_INDEX_TYPE(int32);    \
+  REGISTER_SCATTER_ND_TENSOR_ADD_INT32_GPU_INDEX_TYPE(int64_t);  \
+  REGISTER_SCATTER_ND_TENSOR_SUB_INT32_GPU_INDEX_TYPE(int32);    \
+  REGISTER_SCATTER_ND_TENSOR_SUB_INT32_GPU_INDEX_TYPE(int64_t);  \
+  REGISTER_SCATTER_ND_TENSOR_UPDATE_INT32_GPU_INDEX_TYPE(int32); \
+  REGISTER_SCATTER_ND_TENSOR_UPDATE_INT32_GPU_INDEX_TYPE(int64_t);
+
+#define REGISTER_SCATTER_ND_TENSOR_GPU_MIN_MAX(type) \
+  REGISTER_SCATTER_ND_TENSOR_MIN_GPU(type);          \
+  REGISTER_SCATTER_ND_TENSOR_MAX_GPU(type);
+
+#define REGISTER_SCATTER_ND_TENSOR_MIN_MAX_INT32_GPU()          \
+  REGISTER_SCATTER_ND_TENSOR_MIN_INT32_GPU_INDEX_TYPE(int32);   \
+  REGISTER_SCATTER_ND_TENSOR_MIN_INT32_GPU_INDEX_TYPE(int64_t); \
+  REGISTER_SCATTER_ND_TENSOR_MAX_INT32_GPU_INDEX_TYPE(int32);   \
+  REGISTER_SCATTER_ND_TENSOR_MAX_INT32_GPU_INDEX_TYPE(int64_t);
+
+REGISTER_SCATTER_ND_TENSOR_INT32_GPU();
+REGISTER_SCATTER_ND_TENSOR_MIN_MAX_INT32_GPU();
+
+TF_CALL_int64(REGISTER_SCATTER_ND_TENSOR_GPU);
+TF_CALL_int64(REGISTER_SCATTER_ND_TENSOR_GPU_MIN_MAX);
 TF_CALL_GPU_NUMBER_TYPES_NO_HALF(REGISTER_SCATTER_ND_TENSOR_GPU);
+TF_CALL_GPU_NUMBER_TYPES_NO_HALF(REGISTER_SCATTER_ND_TENSOR_GPU_MIN_MAX);
+TF_CALL_COMPLEX_TYPES(REGISTER_SCATTER_ND_TENSOR_GPU);
 
 #undef REGISTER_SCATTER_ND_ADD
 #undef REGISTER_SCATTER_ND_ADD_SUB
 #undef REGISTER_SCATTER_ND_ADD_SUB_CPU
 #undef REGISTER_SCATTER_ND_ADD_SUB_GPU
+#undef REGISTER_SCATTER_ND_MIN_MAX
+#undef REGISTER_SCATTER_ND_MIN_MAX_CPU
+#undef REGISTER_SCATTER_ND_MIN_MAX_GPU
 #undef REGISTER_SCATTER_ND_UPDATE
 #undef REGISTER_SCATTER_ND_UPDATE_CPU
 #undef REGISTER_SCATTER_ND_UPDATE_GPU
@@ -507,83 +812,71 @@ TF_CALL_GPU_NUMBER_TYPES_NO_HALF(REGISTER_SCATTER_ND_TENSOR_GPU);
 #undef REGISTER_SCATTER_ND_TENSOR_GPU
 #undef REGISTER_SCATTER_ND_TENSOR_UPDATE_TYPE_INDEX_TYPE
 #undef REGISTER_SCATTER_ND_TENSOR_ADD_TYPE_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_ADD_INT32_GPU_INDEX_TYPE
 #undef REGISTER_SCATTER_ND_TENSOR_SUB_TYPE_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_SUB_INT32_GPU_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_MIN_TYPE_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_MIN_INT32_GPU_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_MAX_TYPE_INDEX_TYPE
+#undef REGISTER_SCATTER_ND_TENSOR_MAX_INT32_GPU_INDEX_TYPE
 #undef REGISTER_SCATTER_ND_TENSOR_UPDATE_GPU
+#undef REGISTER_SCATTER_ND_TENSOR_UPDATE_INT32_GPU_INDEX_TYPE
 #undef REGISTER_SCATTER_ND_TENSOR_ADD_GPU
 #undef REGISTER_SCATTER_ND_TENSOR_SUB_GPU
+#undef REGISTER_SCATTER_ND_TENSOR_MIN_GPU
+#undef REGISTER_SCATTER_ND_TENSOR_MAX_GPU
 #undef REGISTER_SCATTER_ND_TENSOR_GPU
+#undef REGISTER_SCATTER_ND_TENSOR_INT32_GPU
+#undef REGISTER_SCATTER_ND_TENSOR_MIN_MAX_INT32_GPU
+#undef REGISTER_SCATTER_ND_ADD_SUB_INT32_GPU
+#undef REGISTER_SCATTER_ND_ALL_INT32_GPU
+#undef REGISTER_SCATTER_ND_MIN_MAX_INT32_GPU
+#undef REGISTER_SCATTER_ND_INT32_GPU
+#undef REGISTER_SCATTER_ND_UPDATE_INT32_GPU
+#undef REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INT32_GPU
+#undef REGISTER_RESOURCE_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU
+#undef REGISTER_SCATTER_ND_UPDATE_KERNEL_INT32_GPU
+#undef REGISTER_SCATTER_ND_UPDATE_KERNEL_INDEX_INT32_GPU
+#undef REGISTER_SCATTER_ND_KERNEL_INT32_GPU
+#undef REGISTER_SCATTER_ND_KERNEL_INDEX_INT32_GPU
 
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 namespace functor {
-// Check whether updates.shape = indices.shape[:batch_dim] +
-// params_shape[slice_dim:]
-Status ValidateUpdateShape(const TensorShape& params_shape,
-                           const Tensor& indices, const Tensor& updates) {
-  const int64 slice_dim =
-      (indices.dims() > 1) ? indices.dim_size(indices.dims() - 1) : 1;
-  const int64 batch_dim = (indices.dims() > 1) ? indices.dims() - 1 : 1;
-
-  auto shape_err = [&]() {
-    return errors::InvalidArgument(
-        "Must have updates.shape = indices.shape[:batch_dim] + ",
-        "params_shape[slice_dim:], got updates.shape: ",
-        updates.shape().DebugString(),
-        ", indices.shape: ", indices.shape().DebugString(),
-        ", params_shape: ", params_shape.DebugString(),
-        ", slice_dim: ", slice_dim, ", and batch_dim: ", batch_dim);
-  };
-
-  if (updates.dims() < batch_dim) return shape_err();
-  if (params_shape.dims() < slice_dim + (updates.dims() - batch_dim)) {
-    return shape_err();
-  }
-  if (updates.dims() != batch_dim + params_shape.dims() - slice_dim) {
-    return shape_err();
-  }
-  for (int d = 0; d < batch_dim; ++d) {
-    if (updates.dim_size(d) != indices.dim_size(d)) return shape_err();
-  }
-  for (int d = 0; d < updates.dims() - batch_dim; ++d) {
-    if (updates.dim_size(d + batch_dim) !=
-        params_shape.dim_size(d + slice_dim)) {
-      return shape_err();
-    }
-  }
-  return Status::OK();
-}
 
 template <typename Index>
-Status PrepareAndValidateInputs(const TensorShape& params_shape,
-                                const Tensor& indices, const Tensor& updates,
-                                int64* slice_dim, Index* num_updates,
-                                Index* slice_size) {
+absl::Status PrepareAndValidateInputs(const TensorShape& params_shape,
+                                      const Tensor& indices,
+                                      const Tensor& updates, int64_t* slice_dim,
+                                      Index* num_updates, Index* slice_size) {
   const TensorShape& indices_shape(indices.shape());
   const TensorShape& updates_shape(updates.shape());
 
   if (!TensorShapeUtils::IsVectorOrHigher(params_shape)) {
-    return errors::InvalidArgument("Output must be at least 1-D, ",
-                                   "got shape: ", params_shape.DebugString());
+    return absl::InvalidArgumentError(
+        absl::StrCat("Output must be at least 1-D, ",
+                     "got shape: ", params_shape.DebugString()));
   }
 
   if (!ValidEmptyOutputShape(params_shape.num_elements(),
                              indices_shape.num_elements(),
                              updates_shape.num_elements())) {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(absl::StrCat(
         "Indices and updates specified for empty output.  indices shape: ",
-        indices.shape().DebugString());
+        indices.shape().DebugString()));
   }
 
   if (updates.dim_size(0) != indices.dim_size(0)) {
-    return errors::InvalidArgument(
-        "The outermost dimension of updates and indices ",
-        "must match. Got indices.shape ", indices_shape.DebugString(),
-        ", updates.shape ", updates_shape.DebugString());
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Dimensions [0,1) of indices[shape=", indices_shape.DebugString(),
+        "] = ", indices.dim_size(0), " must match dimensions [0,1) of updates[",
+        "shape=", updates_shape.DebugString(), "] = ", updates.dim_size(0)));
   }
-  TF_RETURN_IF_ERROR(ValidateUpdateShape(params_shape, indices, updates));
+  TF_RETURN_IF_ERROR(ValidateScatterNdUpdateShape(params_shape, indices.shape(),
+                                                  updates.shape()));
 
   // Check that we have enough index space
-  const int64 N_big = indices.NumElements();
+  const int64_t N_big = indices.NumElements();
   if (N_big > std::numeric_limits<Index>::max()) {
     return errors::InvalidArgument("indices has too many elements for ",
                                    DataTypeString(DataTypeToEnum<Index>::v()),
@@ -607,8 +900,8 @@ Status PrepareAndValidateInputs(const TensorShape& params_shape,
   // slices at a time.
   Index total_nd = params_shape.dims();
 
-  int64 slice_size_big = 1;
-  for (int64 i = *slice_dim; i < total_nd; ++i) {
+  int64_t slice_size_big = 1;
+  for (int64_t i = *slice_dim; i < total_nd; ++i) {
     slice_size_big *= params_shape.dim_size(i);
   }
 
@@ -620,10 +913,10 @@ Status PrepareAndValidateInputs(const TensorShape& params_shape,
 
   *slice_size = static_cast<Index>(slice_size_big);
 
-  const int64 safe_slice_dim = (*slice_dim < 1) ? 1 : *slice_dim;
+  const int64_t safe_slice_dim = (*slice_dim < 1) ? 1 : *slice_dim;
   *num_updates = indices_shape.num_elements() / safe_slice_dim;
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 template <typename Device, typename Index>
@@ -635,37 +928,15 @@ class IndexFlattener {
   }
 };
 
-#ifdef TENSORFLOW_USE_SYCL
-template <typename Index>
-class IndexFlattener<SYCLDevice, Index> {
- public:
-  IndexFlattener() { indices_host_ = nullptr; }
-  ~IndexFlattener() { delete[] indices_host_; }
-
-  inline typename TTypes<Index, 2>::ConstTensor operator()(
-      OpKernelContext* c, const Tensor& indices) {
-    size_t num_indices = indices.NumElements();
-    indices_host_ = new Index[num_indices];
-    auto device = c->eigen_sycl_device();
-    auto size = sizeof(Index) * num_indices;
-    auto src_ptr = GetBase(&indices);
-    device.memcpyDeviceToHost(indices_host_, static_cast<const Index*>(src_ptr),
-                              size);
-    return typename TTypes<Index, 2>::ConstTensor(
-        indices_host_, indices.shape().AsEigenDSizes<2>());
-  }
-
- private:
-  Index* indices_host_;
-};
-#endif
+namespace {
 
 template <typename Device, typename T, typename Index,
           scatter_nd_op::UpdateOp Op>
-Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
-                   const Tensor& updates, const TensorShape& shape, Tensor* out,
-                   bool allocate) {
-  int64 slice_dim;
+absl::Status DoScatterNdImpl(OpKernelContext* c, const Tensor& indices,
+                             const Tensor& updates, const TensorShape& shape,
+                             Tensor* out, bool allocate,
+                             BadIndicesPolicy bad_indices_policy) {
+  int64_t slice_dim;
   Index num_updates;
   Index slice_size;
   TF_RETURN_IF_ERROR(PrepareAndValidateInputs<Index>(
@@ -676,13 +947,18 @@ Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
   auto updates_flat = updates.shaped<T, 2>({num_updates, slice_size});
 
   if (allocate) {
-    TF_RETURN_IF_ERROR(c->allocate_temp(DataTypeToEnum<T>::value, shape, out));
+    AllocatorAttributes alloc_attr;
+    if (std::is_same<Device, CPUDevice>::value) {
+      alloc_attr.set_on_host(true);
+    }
+    TF_RETURN_IF_ERROR(
+        c->allocate_temp(DataTypeToEnum<T>::value, shape, out, alloc_attr));
   } else {
     CHECK_NOTNULL(out);
   }
 
   if (shape.num_elements() == 0) {
-    return Status::OK();
+    return absl::OkStatus();
   }
 
   if (allocate) {
@@ -719,13 +995,17 @@ Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
       PARAMS_CASE(7);
 #undef PARAMS_CASE
       default:
-        return errors::InvalidArgument(
-            "Only indices.shape[-1] values between 1 and 5 "
-            "are currently supported.  Requested rank: ",
-            slice_dim);
+        return absl::InvalidArgumentError(
+            absl::StrCat("Only indices.shape[-1] values between 1 and 5 "
+                         "are currently supported.  Requested rank: ",
+                         slice_dim));
     }
   }
-  if (bad_i >= 0) {
+  const bool check_bad_indices =
+      ((std::is_same<Device, CPUDevice>::value &&
+        bad_indices_policy == BadIndicesPolicy::kDefault) ||
+       bad_indices_policy == BadIndicesPolicy::kError);
+  if (check_bad_indices && bad_i >= 0) {
     auto slice_shape = indices.shape();
     slice_shape.RemoveLastDims(1);
     return errors::InvalidArgument(
@@ -734,8 +1014,137 @@ Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
             gtl::ArraySlice<Index>(&indices_flat(bad_i, 0), slice_dim), ", "),
         "] does not index into shape ", shape.DebugString());
   }
-  return Status::OK();
+  return absl::OkStatus();
 }
+
+template <typename Device, typename T, typename Index,
+          scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNdImpl(OpKernelContext* c, const Tensor& indices,
+                             const Tensor& updates, const TensorShape& shape,
+                             Tensor* out, bool allocate) {
+  return DoScatterNdImpl<Device, T, Index, Op>(
+      c, indices, updates, shape, out, allocate, BadIndicesPolicy::kDefault);
+}
+
+template <typename T, typename Index, scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNdOnCpu(OpKernelContext* c, const Tensor& indices,
+                              const Tensor& updates, const TensorShape& shape,
+                              Tensor* out, bool allocate,
+                              BadIndicesPolicy bad_indices_policy);
+
+template <typename T, typename Index, scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNdOnCpu(OpKernelContext* c, const Tensor& indices,
+                              const Tensor& updates, const TensorShape& shape,
+                              Tensor* out, bool allocate) {
+  return DoScatterNdOnCpu<T, Index, Op>(c, indices, updates, shape, out,
+                                        allocate, BadIndicesPolicy::kDefault);
+}
+
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+// Copies inputs to the CPU, runs DoScatterNd on the CPU, then copies output
+// back to GPU. This is useful because the CPU implementation is deterministic
+// and the GPU implementation is not. Tensor inputs to this function must be on
+// the GPU.
+template <typename T, typename Index, scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNdOnCpu(OpKernelContext* c, const Tensor& indices,
+                              const Tensor& updates, const TensorShape& shape,
+                              Tensor* out, bool allocate,
+                              BadIndicesPolicy bad_indices_policy) {
+  AllocatorAttributes alloc_attr;
+  alloc_attr.set_on_host(true);
+  alloc_attr.set_gpu_compatible(true);
+  auto stream = c->op_device_context()->stream();
+
+  // Copy 'indices' to host.
+  Tensor host_indices;
+  TF_RETURN_IF_ERROR(c->allocate_temp(indices.dtype(), indices.shape(),
+                                      &host_indices, alloc_attr));
+  stream_executor::DeviceAddressBase indices_ptr(
+      const_cast<Tensor&>(indices).flat<Index>().data(),
+      indices.flat<Index>().size() * sizeof(Index));
+  TF_RETURN_IF_ERROR(stream->Memcpy(host_indices.flat<Index>().data(),
+                                    indices_ptr,
+                                    indices.NumElements() * sizeof(Index)));
+  // Copy 'updates' to host.
+  Tensor host_updates;
+  TF_RETURN_IF_ERROR(c->allocate_temp(updates.dtype(), updates.shape(),
+                                      &host_updates, alloc_attr));
+  stream_executor::DeviceAddressBase updates_ptr(
+      const_cast<Tensor&>(updates).flat<T>().data(),
+      updates.flat<T>().size() * sizeof(T));
+  TF_RETURN_IF_ERROR(stream->Memcpy(host_updates.flat<T>().data(), updates_ptr,
+                                    updates.NumElements() * sizeof(T)));
+  // Create 'out' on host, copying from device if 'allocate' is false.
+  Tensor host_out;
+  TF_RETURN_IF_ERROR(
+      c->allocate_temp(updates.dtype(), shape, &host_out, alloc_attr));
+  if (allocate) {
+    TF_RETURN_IF_ERROR(c->allocate_temp(DataTypeToEnum<T>::value, shape, out));
+    functor::SetZeroFunctor<CPUDevice, T> fill;
+    fill(c->eigen_device<CPUDevice>(), host_out.flat<T>());
+  } else {
+    CHECK_NOTNULL(out);  // Crash OK
+    stream_executor::DeviceAddressBase out_ptr(
+        out->flat<T>().data(), out->flat<T>().size() * sizeof(T));
+    TF_RETURN_IF_ERROR(stream->Memcpy(host_out.flat<T>().data(), out_ptr,
+                                      host_out.NumElements() * sizeof(T)));
+  }
+
+  TF_RETURN_IF_ERROR(stream->BlockHostUntilDone());
+  TF_RETURN_IF_ERROR(DoScatterNd<CPUDevice, T, Index, Op>(
+      c, host_indices, host_updates, shape, &host_out, /*allocate=*/false,
+      bad_indices_policy));
+
+  // Copy 'host_out' to device.
+  stream_executor::DeviceAddressBase out_ptr(out->flat<T>().data(),
+                                             out->flat<T>().size() * sizeof(T));
+  TF_RETURN_IF_ERROR(stream->Memcpy(&out_ptr, host_out.flat<T>().data(),
+                                    host_out.NumElements() * sizeof(T)));
+  // Block host, since 'host_out' cannot be destructed until the copy is done.
+  TF_RETURN_IF_ERROR(stream->BlockHostUntilDone());
+  return absl::OkStatus();
+}
+
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+}  // namespace
+
+template <typename Device, typename T, typename Index,
+          scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
+                         const Tensor& updates, const TensorShape& shape,
+                         Tensor* out, bool allocate,
+                         BadIndicesPolicy bad_indices_policy) {
+#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+  if (std::is_same<Device, GPUDevice>::value &&
+      tensorflow::OpDeterminismRequired() && !DisableScatterOpDeterminism()) {
+    return DoScatterNdOnCpu<T, Index, Op>(c, indices, updates, shape, out,
+                                          allocate);
+  }
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+
+  // Run on the CPU for integer types, since the GPU implementation uses
+  // atomics, which are not supported for all integer types.
+  if constexpr (std::is_same<Device, GPUDevice>::value &&
+                std::is_integral<T>::value) {
+    return DoScatterNdOnCpu<T, Index, Op>(c, indices, updates, shape, out,
+                                          allocate, bad_indices_policy);
+  } else {
+    return DoScatterNdImpl<Device, T, Index, Op>(
+        c, indices, updates, shape, out, allocate, bad_indices_policy);
+  }
+}
+
+template <typename Device, typename T, typename Index,
+          scatter_nd_op::UpdateOp Op>
+absl::Status DoScatterNd(OpKernelContext* c, const Tensor& indices,
+                         const Tensor& updates, const TensorShape& shape,
+                         Tensor* out, bool allocate) {
+  return DoScatterNd<Device, T, Index, Op>(
+      c, indices, updates, shape, out, allocate, BadIndicesPolicy::kDefault);
+}
+
 }  // namespace functor
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -766,16 +1175,27 @@ namespace functor {
   DECLARE_GPU_SPECS_INDEX_OP(T, Index, scatter_nd_op::UpdateOp::ADD);    \
   DECLARE_GPU_SPECS_INDEX_OP(T, Index, scatter_nd_op::UpdateOp::SUB)
 
+#define DECLARE_GPU_SPECS_INDEX_MIN_MAX(T, Index)                     \
+  DECLARE_GPU_SPECS_INDEX_OP(T, Index, scatter_nd_op::UpdateOp::MIN); \
+  DECLARE_GPU_SPECS_INDEX_OP(T, Index, scatter_nd_op::UpdateOp::MAX)
+
 #define DECLARE_GPU_SPECS(T)         \
   DECLARE_GPU_SPECS_INDEX(T, int32); \
-  DECLARE_GPU_SPECS_INDEX(T, int64)
+  DECLARE_GPU_SPECS_INDEX(T, int64_t)
+
+#define DECLARE_GPU_SPECS_MIN_MAX(T)         \
+  DECLARE_GPU_SPECS_INDEX_MIN_MAX(T, int32); \
+  DECLARE_GPU_SPECS_INDEX_MIN_MAX(T, int64_t)
 
 TF_CALL_int32(DECLARE_GPU_SPECS);
+TF_CALL_int32(DECLARE_GPU_SPECS_MIN_MAX);
 TF_CALL_GPU_NUMBER_TYPES(DECLARE_GPU_SPECS);
-TF_CALL_complex64(DECLARE_GPU_SPECS);
-TF_CALL_complex128(DECLARE_GPU_SPECS);
+TF_CALL_GPU_NUMBER_TYPES(DECLARE_GPU_SPECS_MIN_MAX);
+TF_CALL_COMPLEX_TYPES(DECLARE_GPU_SPECS);
 
+#undef DECLARE_GPU_SPECS_MIN_MAX
 #undef DECLARE_GPU_SPECS
+#undef DECLARE_GPU_SPECS_INDEX_MIN_MAX
 #undef DECLARE_GPU_SPECS_INDEX
 #undef DECLARE_GPU_SPECS_INDEX_OP
 

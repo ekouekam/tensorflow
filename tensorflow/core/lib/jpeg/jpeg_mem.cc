@@ -20,15 +20,22 @@ limitations under the License.
 
 #include <setjmp.h>
 #include <string.h>
+
 #include <algorithm>
+#include <cstdint>
+#include <functional>
 #include <memory>
-#include <string>
+#include <ostream>
 #include <utility>
 
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "jpeglib.h"  // from @libjpeg_turbo
 #include "tensorflow/core/lib/jpeg/jpeg_handle.h"
 #include "tensorflow/core/platform/dynamic_annotations.h"
+#include "tensorflow/core/platform/jpeg.h"
 #include "tensorflow/core/platform/logging.h"
-#include "tensorflow/core/platform/mem.h"
+#include "tensorflow/core/platform/tstring.h"
 #include "tensorflow/core/platform/types.h"
 
 namespace tensorflow {
@@ -46,11 +53,12 @@ enum JPEGErrors {
 };
 
 // Prevent bad compiler behavior in ASAN mode by wrapping most of the
-// arguments in a struct struct.
+// arguments in a struct.
 class FewerArgsForCompiler {
  public:
-  FewerArgsForCompiler(int datasize, const UncompressFlags& flags, int64* nwarn,
-                       std::function<uint8*(int, int, int)> allocate_output)
+  FewerArgsForCompiler(int datasize, const UncompressFlags& flags,
+                       int64_t* nwarn,
+                       std::function<uint8_t*(int, int, int)> allocate_output)
       : datasize_(datasize),
         flags_(flags),
         pnwarn_(nwarn),
@@ -63,8 +71,8 @@ class FewerArgsForCompiler {
 
   const int datasize_;
   const UncompressFlags flags_;
-  int64* const pnwarn_;
-  std::function<uint8*(int, int, int)> allocate_output_;
+  int64_t* const pnwarn_;
+  std::function<uint8_t*(int, int, int)> allocate_output_;
   int height_read_;  // number of scanline lines successfully read
   int height_;
   int stride_;
@@ -87,14 +95,14 @@ bool IsCropWindowValid(const UncompressFlags& flags, int input_image_width,
 void no_print(j_common_ptr cinfo) {}
 #endif
 
-uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
+uint8_t* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
   // unpack the argball
   const int datasize = argball->datasize_;
   const auto& flags = argball->flags_;
   const int ratio = flags.ratio;
   int components = flags.components;
-  int stride = flags.stride;              // may be 0
-  int64* const nwarn = argball->pnwarn_;  // may be NULL
+  int stride = flags.stride;                // may be 0
+  int64_t* const nwarn = argball->pnwarn_;  // may be NULL
 
   // Can't decode if the ratio is not recognized by libjpeg
   if ((ratio != 1) && (ratio != 2) && (ratio != 4) && (ratio != 8)) {
@@ -146,8 +154,8 @@ uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
     case 3:
       if (cinfo.jpeg_color_space == JCS_CMYK ||
           cinfo.jpeg_color_space == JCS_YCCK) {
-        // Always use cmyk for output in a 4 channel jpeg. libjpeg has a builtin
-        // decoder.  We will further convert to rgb below.
+        // Always use cmyk for output in a 4 channel jpeg. libjpeg has a
+        // built-in decoder.  We will further convert to rgb below.
         cinfo.out_color_space = JCS_CMYK;
       } else {
         cinfo.out_color_space = JCS_RGB;
@@ -164,12 +172,12 @@ uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
   cinfo.dct_method = flags.dct_method;
 
   // Determine the output image size before attempting decompress to prevent
-  // OOM'ing doing the decompress
+  // OOM'ing during the decompress
   jpeg_calc_output_dimensions(&cinfo);
 
-  int64 total_size = static_cast<int64>(cinfo.output_height) *
-                     static_cast<int64>(cinfo.output_width) *
-                     static_cast<int64>(cinfo.num_components);
+  int64_t total_size = static_cast<int64_t>(cinfo.output_height) *
+                       static_cast<int64_t>(cinfo.output_width) *
+                       static_cast<int64_t>(cinfo.num_components);
   // Some of the internal routines do not gracefully handle ridiculously
   // large images, so fail fast.
   if (cinfo.output_width <= 0 || cinfo.output_height <= 0) {
@@ -244,8 +252,8 @@ uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
                                         target_output_height, components);
   }
 #else
-  uint8* dstdata = argball->allocate_output_(target_output_width,
-                                             target_output_height, components);
+  uint8_t* dstdata = argball->allocate_output_(
+      target_output_width, target_output_height, components);
 #endif
   if (dstdata == nullptr) {
     jpeg_destroy_decompress(&cinfo);
@@ -368,8 +376,8 @@ uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
   if (components == 4) {
     // Start on the last line.
     JSAMPLE* scanlineptr = static_cast<JSAMPLE*>(
-        dstdata + static_cast<int64>(target_output_height - 1) * stride);
-    const JSAMPLE kOpaque = -1;  // All ones appropriate for JSAMPLE.
+        dstdata + static_cast<int64_t>(target_output_height - 1) * stride);
+    const JSAMPLE kOpaque = 0xFF;  // All ones appropriate for JSAMPLE.
     const int right_rgb = (target_output_width - 1) * 3;
     const int right_rgba = (target_output_width - 1) * 4;
 
@@ -501,12 +509,12 @@ uint8* UncompressLow(const void* srcdata, FewerArgsForCompiler* argball) {
 //  associated libraries aren't good enough to guarantee that 7
 //  parameters won't get clobbered by the longjmp.  So we help
 //  it out a little.
-uint8* Uncompress(const void* srcdata, int datasize,
-                  const UncompressFlags& flags, int64* nwarn,
-                  std::function<uint8*(int, int, int)> allocate_output) {
+uint8_t* Uncompress(const void* srcdata, int datasize,
+                    const UncompressFlags& flags, int64_t* nwarn,
+                    std::function<uint8_t*(int, int, int)> allocate_output) {
   FewerArgsForCompiler argball(datasize, flags, nwarn,
                                std::move(allocate_output));
-  uint8* const dstdata = UncompressLow(srcdata, &argball);
+  uint8_t* const dstdata = UncompressLow(srcdata, &argball);
 
   const float fraction_read =
       argball.height_ == 0
@@ -522,7 +530,7 @@ uint8* Uncompress(const void* srcdata, int datasize,
   // set the unread pixels to black
   if (argball.height_read_ != argball.height_) {
     const int first_bad_line = argball.height_read_;
-    uint8* start = dstdata + first_bad_line * argball.stride_;
+    uint8_t* start = dstdata + first_bad_line * argball.stride_;
     const int nbytes = (argball.height_ - first_bad_line) * argball.stride_;
     memset(static_cast<void*>(start), 0, nbytes);
   }
@@ -530,21 +538,30 @@ uint8* Uncompress(const void* srcdata, int datasize,
   return dstdata;
 }
 
-uint8* Uncompress(const void* srcdata, int datasize,
-                  const UncompressFlags& flags, int* pwidth, int* pheight,
-                  int* pcomponents, int64* nwarn) {
-  uint8* buffer = nullptr;
-  uint8* result =
-      Uncompress(srcdata, datasize, flags, nwarn,
-                 [=, &buffer](int width, int height, int components) {
-                   if (pwidth != nullptr) *pwidth = width;
-                   if (pheight != nullptr) *pheight = height;
-                   if (pcomponents != nullptr) *pcomponents = components;
-                   buffer = new uint8[height * width * components];
-                   return buffer;
-                 });
-  if (!result) delete[] buffer;
-  return result;
+uint8_t* Uncompress(const void* srcdata, int datasize,
+                    const UncompressFlags& flags, int* pwidth, int* pheight,
+                    int* pcomponents, int64_t* nwarn) {
+  std::unique_ptr<uint8_t[]> buffer;
+  uint8_t* result = Uncompress(
+      srcdata, datasize, flags, nwarn,
+      [&buffer, &flags, pwidth, pheight, pcomponents](int width, int height,
+                                                      int components) {
+        if (pwidth != nullptr) *pwidth = width;
+        if (pheight != nullptr) *pheight = height;
+        if (pcomponents != nullptr) *pcomponents = components;
+
+        const int64_t min_stride = static_cast<int64_t>(width) * components;
+        const int64_t row_stride =
+            std::max(min_stride, static_cast<int64_t>(flags.stride));
+        const int64_t total_size = static_cast<int64_t>(height) * row_stride;
+        if (total_size < 0 || total_size >= (1LL << 29)) {
+          return static_cast<uint8_t*>(nullptr);
+        }
+        buffer.reset(new uint8_t[total_size]);
+        return buffer.get();
+      });
+  if (!result) return nullptr;
+  return buffer.release();
 }
 
 // ----------------------------------------------------------------------------
@@ -577,7 +594,7 @@ bool GetImageInfo(const void* srcdata, int datasize, int* width, int* height,
   SetSrc(&cinfo, srcdata, datasize, false);
 
   jpeg_read_header(&cinfo, TRUE);
-  jpeg_start_decompress(&cinfo);  // required to transfer image size to cinfo
+  jpeg_calc_output_dimensions(&cinfo);
   if (width) *width = cinfo.output_width;
   if (height) *height = cinfo.output_height;
   if (components) *components = cinfo.output_components;
@@ -591,12 +608,18 @@ bool GetImageInfo(const void* srcdata, int datasize, int* width, int* height,
 // Compression
 
 namespace {
-bool CompressInternal(const uint8* srcdata, int width, int height,
+bool CompressInternal(const uint8_t* srcdata, int width, int height,
                       const CompressFlags& flags, tstring* output) {
+  if (output == nullptr) {
+    LOG(ERROR) << "Output buffer is null: ";
+    return false;
+  }
+
   output->clear();
   const int components = (static_cast<int>(flags.format) & 0xff);
 
-  int64 total_size = static_cast<int64>(width) * static_cast<int64>(height);
+  int64_t total_size =
+      static_cast<int64_t>(width) * static_cast<int64_t>(height);
   // Some of the internal routines do not gracefully handle ridiculously
   // large images, so fail fast.
   if (width <= 0 || height <= 0) {
@@ -618,7 +641,7 @@ bool CompressInternal(const uint8* srcdata, int width, int height,
 
   JOCTET* buffer = nullptr;
 
-  // NOTE: for broader use xmp_metadata should be made a unicode string
+  // NOTE: for broader use xmp_metadata should be made a Unicode string
   CHECK(srcdata != nullptr);
   CHECK(output != nullptr);
   // This struct contains the JPEG compression parameters and pointers to
@@ -697,7 +720,7 @@ bool CompressInternal(const uint8* srcdata, int width, int height,
   if (!flags.xmp_metadata.empty()) {
     // XMP metadata is embedded in the APP1 tag of JPEG and requires this
     // namespace header string (null-terminated)
-    const string name_space = "http://ns.adobe.com/xap/1.0/";
+    const std::string name_space = "http://ns.adobe.com/xap/1.0/";
     const int name_space_length = name_space.size();
     const int metadata_length = flags.xmp_metadata.size();
     const int packet_length = metadata_length + name_space_length + 1;
@@ -722,8 +745,9 @@ bool CompressInternal(const uint8* srcdata, int width, int height,
       new JSAMPLE[width * cinfo.input_components]);
   while (cinfo.next_scanline < cinfo.image_height) {
     JSAMPROW row_pointer[1];  // pointer to JSAMPLE row[s]
-    const uint8* r = &srcdata[cinfo.next_scanline * in_stride];
-    uint8* p = static_cast<uint8*>(row_temp.get());
+    const uint8_t* r =
+        &srcdata[cinfo.next_scanline * static_cast<int64_t>(in_stride)];
+    uint8_t* p = static_cast<uint8_t*>(row_temp.get());
     switch (flags.format) {
       case FORMAT_RGBA: {
         for (int i = 0; i < width; ++i, p += 3, r += 4) {
@@ -763,14 +787,14 @@ bool CompressInternal(const uint8* srcdata, int width, int height,
 
 bool Compress(const void* srcdata, int width, int height,
               const CompressFlags& flags, tstring* output) {
-  return CompressInternal(static_cast<const uint8*>(srcdata), width, height,
+  return CompressInternal(static_cast<const uint8_t*>(srcdata), width, height,
                           flags, output);
 }
 
 tstring Compress(const void* srcdata, int width, int height,
                  const CompressFlags& flags) {
   tstring temp;
-  CompressInternal(static_cast<const uint8*>(srcdata), width, height, flags,
+  CompressInternal(static_cast<const uint8_t*>(srcdata), width, height, flags,
                    &temp);
   // If CompressInternal fails, temp will be empty.
   return temp;

@@ -17,12 +17,18 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <vector>
 
+#include "tensorflow/c/c_api_internal.h"
 #include "tensorflow/c/c_test_util.h"
+#include "tensorflow/c/tf_buffer.h"
+#include "tensorflow/c/tf_buffer_internal.h"
+#include "tensorflow/c/tf_datatype.h"
 #include "tensorflow/c/tf_status.h"
+#include "tensorflow/c/tf_tensor.h"
 #include "tensorflow/cc/saved_model/signature_constants.h"
 #include "tensorflow/cc/saved_model/tag_constants.h"
 #include "tensorflow/core/example/example.pb.h"
@@ -38,34 +44,37 @@ limitations under the License.
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/partial_tensor_shape.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/tensor.pb.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/graph/tensor_id.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/io/path.h"
-#include "tensorflow/core/lib/strings/str_util.h"
-#include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/path.h"
+#include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/resource_loader.h"
+#include "tensorflow/core/platform/str_util.h"
+#include "tensorflow/core/platform/strcat.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/protobuf/error_codes.pb.h"
 #include "tensorflow/core/protobuf/meta_graph.pb.h"
 #include "tensorflow/core/util/equal_graph_def.h"
+#include "tsl/platform/ctstring_internal.h"
 
 namespace tensorflow {
-TF_Tensor* TF_TensorFromTensor(const Tensor& src, Status* status);
-Status TF_TensorToTensor(const TF_Tensor* src, Tensor* dst);
+TF_Tensor* TF_TensorFromTensor(const Tensor& src, absl::Status* status);
+absl::Status TF_TensorToTensor(const TF_Tensor* src, Tensor* dst);
 
 namespace {
 
-static void ExpectHasSubstr(StringPiece s, StringPiece expected) {
+static void ExpectHasSubstr(absl::string_view s, absl::string_view expected) {
   EXPECT_TRUE(absl::StrContains(s, expected))
       << "'" << s << "' does not contain '" << expected << "'";
 }
 
 // Returns the GPU device name if there is one (with arbitrary tie breaking if
 // there are more than one), or "" otherwise.
-string GPUDeviceName(TF_Session* session) {
+std::string GPUDeviceName(TF_Session* session) {
   std::unique_ptr<TF_Status, decltype(&TF_DeleteStatus)> status(
       TF_NewStatus(), TF_DeleteStatus);
   TF_Status* s = status.get();
@@ -84,7 +93,7 @@ string GPUDeviceName(TF_Session* session) {
     CHECK_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
     LOG(INFO) << "Device " << i << " has name " << device_name << ", type "
               << device_type;
-    if (string(device_type) == DEVICE_GPU) {
+    if (std::string(device_type) == DEVICE_GPU) {
       return device_name;
     }
   }
@@ -92,7 +101,7 @@ string GPUDeviceName(TF_Session* session) {
   return "";
 }
 
-string GPUDeviceName() {
+std::string GPUDeviceName() {
   std::unique_ptr<TF_Status, decltype(&TF_DeleteStatus)> status(
       TF_NewStatus(), TF_DeleteStatus);
   TF_Status* s = status.get();
@@ -103,7 +112,7 @@ string GPUDeviceName() {
   TF_Session* sess = TF_NewSession(graph.get(), opts, s);
   TF_DeleteSessionOptions(opts);
 
-  const string gpu_device_name = GPUDeviceName(sess);
+  const std::string gpu_device_name = GPUDeviceName(sess);
   TF_DeleteSession(sess, s);
   CHECK_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
   return gpu_device_name;
@@ -114,10 +123,10 @@ TEST(CAPI, Version) { EXPECT_STRNE("", TF_Version()); }
 TEST(CAPI, Status) {
   TF_Status* s = TF_NewStatus();
   EXPECT_EQ(TF_OK, TF_GetCode(s));
-  EXPECT_EQ(string(), TF_Message(s));
+  EXPECT_EQ(std::string(), TF_Message(s));
   TF_SetStatus(s, TF_CANCELLED, "cancel");
   EXPECT_EQ(TF_CANCELLED, TF_GetCode(s));
-  EXPECT_EQ(string("cancel"), TF_Message(s));
+  EXPECT_EQ(std::string("cancel"), TF_Message(s));
   TF_DeleteStatus(s);
 }
 
@@ -130,7 +139,7 @@ TEST(CAPI, Tensor) {
   const int num_bytes = 6 * sizeof(float);
   float* values =
       reinterpret_cast<float*>(tensorflow::cpu_allocator()->AllocateRaw(
-          EIGEN_MAX_ALIGN_BYTES, num_bytes));
+          TF_TensorDefaultAlignment(), num_bytes));
   int64_t dims[] = {2, 3};
   bool deallocator_called = false;
   TF_Tensor* t = TF_NewTensor(TF_FLOAT, dims, 2, values, num_bytes,
@@ -174,7 +183,7 @@ TEST(CAPI, MaybeMove) {
   const int num_bytes = 6 * sizeof(float);
   float* values =
       reinterpret_cast<float*>(tensorflow::cpu_allocator()->AllocateRaw(
-          EIGEN_MAX_ALIGN_BYTES, num_bytes));
+          TF_TensorDefaultAlignment(), num_bytes));
   int64_t dims[] = {2, 3};
   bool deallocator_called = false;
   TF_Tensor* t = TF_NewTensor(TF_FLOAT, dims, 2, values, num_bytes,
@@ -228,25 +237,24 @@ TEST(CAPI, LibraryLoadFunctions) {
   }
 }
 
-void TestEncodeDecode(int line, const std::vector<string>& data) {
-  const tensorflow::int64 n = data.size();
-  Status status;
-  for (const std::vector<tensorflow::int64>& dims :
-       std::vector<std::vector<tensorflow::int64>>{
-           {n}, {1, n}, {n, 1}, {n / 2, 2}}) {
+void TestEncodeDecode(int line, const std::vector<std::string>& data) {
+  const int64_t n = data.size();
+  absl::Status status;
+  for (const std::vector<int64_t>& dims :
+       std::vector<std::vector<int64_t>>{{n}, {1, n}, {n, 1}, {n / 2, 2}}) {
     // Create C++ Tensor
     Tensor src(tensorflow::DT_STRING, TensorShape(dims));
-    for (tensorflow::int64 i = 0; i < src.NumElements(); ++i) {
+    for (int64_t i = 0; i < src.NumElements(); ++i) {
       src.flat<tstring>()(i) = data[i];
     }
     TF_Tensor* dst = TF_TensorFromTensor(src, &status);
-    ASSERT_TRUE(status.ok()) << status.error_message();
+    ASSERT_TRUE(status.ok()) << status.message();
 
     // Convert back to a C++ Tensor and ensure we get expected output.
     Tensor output;
-    ASSERT_EQ(Status::OK(), TF_TensorToTensor(dst, &output)) << line;
+    ASSERT_EQ(absl::OkStatus(), TF_TensorToTensor(dst, &output)) << line;
     ASSERT_EQ(src.NumElements(), output.NumElements()) << line;
-    for (tensorflow::int64 i = 0; i < src.NumElements(); ++i) {
+    for (int64_t i = 0; i < src.NumElements(); ++i) {
       ASSERT_EQ(data[i], output.flat<tstring>()(i)) << line;
     }
 
@@ -260,7 +268,7 @@ TEST(CAPI, TensorEncodeDecodeStrings) {
   TestEncodeDecode(__LINE__,
                    {"the", "quick", "brown", "fox", "jumped", "over"});
 
-  string big(1000, 'a');
+  std::string big(1000, 'a');
   TestEncodeDecode(__LINE__, {"small", big, "small2"});
 }
 
@@ -282,7 +290,7 @@ TEST(CAPI, DeprecatedSession) {
          nullptr, 0, run_metadata, s);
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s)) << TF_Message(s);
   EXPECT_EQ("Session was not created with a graph before Run()!",
-            string(TF_Message(s)));
+            std::string(TF_Message(s)));
   TF_DeleteBuffer(run_metadata);
   TF_DeleteBuffer(run_options);
 
@@ -326,7 +334,7 @@ TEST(CAPI, StatusEnum) {
   EXPECT_EQ(TF_CANCELLED, static_cast<TF_Code>(tensorflow::error::CANCELLED));
   EXPECT_EQ(TF_UNKNOWN, static_cast<TF_Code>(tensorflow::error::UNKNOWN));
   EXPECT_EQ(TF_INVALID_ARGUMENT,
-            static_cast<TF_Code>(tensorflow::error::INVALID_ARGUMENT));
+            static_cast<TF_Code>(absl::StatusCode::kInvalidArgument));
   EXPECT_EQ(TF_DEADLINE_EXCEEDED,
             static_cast<TF_Code>(tensorflow::error::DEADLINE_EXCEEDED));
   EXPECT_EQ(TF_NOT_FOUND, static_cast<TF_Code>(tensorflow::error::NOT_FOUND));
@@ -465,9 +473,9 @@ TEST(CAPI, Graph) {
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
 
   // Test TF_Operation*() query functions.
-  EXPECT_EQ(string("feed"), string(TF_OperationName(feed)));
-  EXPECT_EQ(string("Placeholder"), string(TF_OperationOpType(feed)));
-  EXPECT_EQ(string(""), string(TF_OperationDevice(feed)));
+  EXPECT_EQ(std::string("feed"), std::string(TF_OperationName(feed)));
+  EXPECT_EQ(std::string("Placeholder"), std::string(TF_OperationOpType(feed)));
+  EXPECT_EQ(std::string(""), std::string(TF_OperationDevice(feed)));
   EXPECT_EQ(1, TF_OperationNumOutputs(feed));
   EXPECT_EQ(TF_INT32, TF_OperationOutputType(TF_Output{feed, 0}));
   EXPECT_EQ(1, TF_OperationOutputListLength(feed, "output", s));
@@ -486,8 +494,8 @@ TEST(CAPI, Graph) {
   EXPECT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s));
 
   ASSERT_FALSE(GetAttrValue(feed, "missing", &attr_value, s));
-  EXPECT_EQ(string("Operation 'feed' has no attr named 'missing'."),
-            string(TF_Message(s)));
+  EXPECT_EQ(std::string("Operation 'feed' has no attr named 'missing'."),
+            std::string(TF_Message(s)));
 
   // Make a constant oper with the scalar "3".
   TF_Operation* three = ScalarConst(3, graph, s);
@@ -498,9 +506,9 @@ TEST(CAPI, Graph) {
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
 
   // Test TF_Operation*() query functions.
-  EXPECT_EQ(string("add"), string(TF_OperationName(add)));
-  EXPECT_EQ(string("AddN"), string(TF_OperationOpType(add)));
-  EXPECT_EQ(string(""), string(TF_OperationDevice(add)));
+  EXPECT_EQ(std::string("add"), std::string(TF_OperationName(add)));
+  EXPECT_EQ(std::string("AddN"), std::string(TF_OperationOpType(add)));
+  EXPECT_EQ(std::string(""), std::string(TF_OperationDevice(add)));
   EXPECT_EQ(1, TF_OperationNumOutputs(add));
   EXPECT_EQ(TF_INT32, TF_OperationOutputType(TF_Output{add, 0}));
   EXPECT_EQ(1, TF_OperationOutputListLength(add, "sum", s));
@@ -634,6 +642,40 @@ TEST(CAPI, Graph) {
   TF_DeleteStatus(s);
 }
 
+TEST(CAPI, UpdateEdge) {
+  TF_Status* s = TF_NewStatus();
+  TF_Graph* graph = TF_NewGraph();
+
+  // Make two scalar constants.
+  TF_Operation* one = ScalarConst(1, graph, s, "one");
+  ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
+
+  TF_Operation* two = ScalarConst(2, graph, s, "two");
+  ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
+
+  // Add oper.
+  TF_Operation* add = Add(one, two, graph, s, "add");
+  ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
+
+  // Add another oper to the graph.
+  TF_Operation* neg = Neg(add, graph, s, "neg");
+  ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
+
+  NodeDef node_def_neg;
+  ASSERT_TRUE(GetNodeDef(neg, &node_def_neg));
+  EXPECT_EQ(std::string("add"), node_def_neg.input(0));
+
+  // update edge of neg
+  TF_UpdateEdge(graph, TF_Output{one, 0}, TF_Input{neg, 0}, s);
+
+  ASSERT_TRUE(GetNodeDef(neg, &node_def_neg));
+  EXPECT_EQ(std::string("one:0"), node_def_neg.input(0));
+
+  // Clean up
+  TF_DeleteGraph(graph);
+  TF_DeleteStatus(s);
+}
+
 /*
 TODO(skyewm): this test currently DCHECKs, change to bad status
 
@@ -727,8 +769,15 @@ TEST(CAPI, ImportGraphDef) {
   EXPECT_EQ(2, TF_ImportGraphDefOptionsNumReturnOutputs(opts));
   TF_ImportGraphDefOptionsAddReturnOperation(opts, "scalar");
   EXPECT_EQ(1, TF_ImportGraphDefOptionsNumReturnOperations(opts));
+  tensorflow::GraphDef graph_def_proto;
+  ASSERT_TRUE(tensorflow::ParseProtoUnlimited(&graph_def_proto, graph_def->data,
+                                              graph_def->length));
+  TF_Buffer graph_def_buffer;
+  graph_def_buffer.data = reinterpret_cast<const void*>(&graph_def_proto);
+  graph_def_buffer.length = sizeof(tensorflow::GraphDef*);
   TF_ImportGraphDefResults* results =
-      TF_GraphImportGraphDefWithResults(graph, graph_def, opts, s);
+      TF_GraphImportGraphDefWithResultsNoSerialization(graph, &graph_def_buffer,
+                                                       opts, s);
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
 
   TF_Operation* scalar2 = TF_GraphOperationByName(graph, "imported2/scalar");
@@ -884,6 +933,37 @@ TEST(CAPI, ImportGraphDef_WithReturnOutputs) {
   TF_DeleteStatus(s);
 }
 
+TEST(CAPI, ImportGraphDefWithReturnOutputs_Fail) {
+  TF_Status* s = TF_NewStatus();
+  TF_Graph* graph = TF_NewGraph();
+
+  // Create an invalid GraphDef (using a non-existent op to force failure)
+  tensorflow::GraphDef graph_def_proto;
+  auto* node = graph_def_proto.add_node();
+  node->set_name("invalid_node");
+  node->set_op("NonExistentOp");
+
+  std::string serialized;
+  ASSERT_TRUE(graph_def_proto.SerializeToString(&serialized));
+
+  TF_Buffer* graph_def =
+      TF_NewBufferFromString(serialized.data(), serialized.size());
+
+  TF_ImportGraphDefOptions* opts = TF_NewImportGraphDefOptions();
+  TF_ImportGraphDefOptionsAddReturnOutput(opts, "invalid_node", 0);
+
+  TF_Output return_outputs[1];
+  TF_GraphImportGraphDefWithReturnOutputs(graph, graph_def, opts,
+                                          return_outputs, 1, s);
+
+  EXPECT_NE(TF_OK, TF_GetCode(s));
+
+  TF_DeleteImportGraphDefOptions(opts);
+  TF_DeleteBuffer(graph_def);
+  TF_DeleteGraph(graph);
+  TF_DeleteStatus(s);
+}
+
 TEST(CAPI, ImportGraphDef_MissingUnusedInputMappings) {
   TF_Status* s = TF_NewStatus();
   TF_Graph* graph = TF_NewGraph();
@@ -919,8 +999,16 @@ TEST(CAPI, ImportGraphDef_MissingUnusedInputMappings) {
   TF_ImportGraphDefOptionsSetPrefix(opts, "imported");
   TF_ImportGraphDefOptionsAddInputMapping(opts, "scalar", 0, {scalar, 0});
   TF_ImportGraphDefOptionsAddInputMapping(opts, "fake", 0, {scalar, 0});
+
+  tensorflow::GraphDef graph_def_proto;
+  ASSERT_TRUE(tensorflow::ParseProtoUnlimited(&graph_def_proto, graph_def->data,
+                                              graph_def->length));
+  TF_Buffer graph_def_buffer;
+  graph_def_buffer.data = reinterpret_cast<const void*>(&graph_def_proto);
+  graph_def_buffer.length = sizeof(tensorflow::GraphDef*);
   TF_ImportGraphDefResults* results =
-      TF_GraphImportGraphDefWithResults(graph, graph_def, opts, s);
+      TF_GraphImportGraphDefWithResultsNoSerialization(graph, &graph_def_buffer,
+                                                       opts, s);
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
 
   // Check unused input mappings
@@ -930,12 +1018,29 @@ TEST(CAPI, ImportGraphDef_MissingUnusedInputMappings) {
   TF_ImportGraphDefResultsMissingUnusedInputMappings(
       results, &num_unused_input_mappings, &src_names, &src_indexes);
   ASSERT_EQ(1, num_unused_input_mappings);
-  EXPECT_EQ(string("fake"), string(src_names[0]));
+  EXPECT_EQ(std::string("fake"), std::string(src_names[0]));
   EXPECT_EQ(0, src_indexes[0]);
 
   TF_DeleteImportGraphDefResults(results);
   TF_DeleteImportGraphDefOptions(opts);
   TF_DeleteBuffer(graph_def);
+  TF_DeleteGraph(graph);
+  TF_DeleteStatus(s);
+}
+
+TEST(CAPI, ImportGraphDefOptionsAddInputMappingReallocation) {
+  TF_Status* s = TF_NewStatus();
+  TF_Graph* graph = TF_NewGraph();
+  TF_Operation* scalar = ScalarConst(10, graph, s);
+  ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
+
+  TF_ImportGraphDefOptions* opts = TF_NewImportGraphDefOptions();
+  for (int i = 0; i < 100; ++i) {
+    std::string name = "fake_" + std::to_string(i);
+    TF_ImportGraphDefOptionsAddInputMapping(opts, name.c_str(), 0, {scalar, 0});
+  }
+
+  TF_DeleteImportGraphDefOptions(opts);
   TF_DeleteGraph(graph);
   TF_DeleteStatus(s);
 }
@@ -969,8 +1074,8 @@ TEST(CAPI, Session) {
   ASSERT_TRUE(out != nullptr);
   EXPECT_EQ(TF_INT32, TF_TensorType(out));
   EXPECT_EQ(0, TF_NumDims(out));  // scalar
-  ASSERT_EQ(sizeof(int32), TF_TensorByteSize(out));
-  int32* output_contents = static_cast<int32*>(TF_TensorData(out));
+  ASSERT_EQ(sizeof(int32_t), TF_TensorByteSize(out));
+  int32_t* output_contents = static_cast<int32_t*>(TF_TensorData(out));
   EXPECT_EQ(3 + 2, *output_contents);
 
   // Add another operation to the graph.
@@ -986,8 +1091,8 @@ TEST(CAPI, Session) {
   ASSERT_TRUE(out != nullptr);
   EXPECT_EQ(TF_INT32, TF_TensorType(out));
   EXPECT_EQ(0, TF_NumDims(out));  // scalar
-  ASSERT_EQ(sizeof(int32), TF_TensorByteSize(out));
-  output_contents = static_cast<int32*>(TF_TensorData(out));
+  ASSERT_EQ(sizeof(int32_t), TF_TensorByteSize(out));
+  output_contents = static_cast<int32_t*>(TF_TensorData(out));
   EXPECT_EQ(-(7 + 2), *output_contents);
 
   // Clean up
@@ -999,7 +1104,7 @@ TEST(CAPI, Session) {
 
 // If `device` is non-empty, run Min op on that device.
 // Otherwise run it on the default device (CPU).
-void RunMinTest(const string& device, bool use_XLA) {
+void RunMinTest(const std::string& device, bool use_XLA) {
   TF_Status* s = TF_NewStatus();
   TF_Graph* graph = TF_NewGraph();
 
@@ -1030,8 +1135,8 @@ void RunMinTest(const string& device, bool use_XLA) {
   ASSERT_TRUE(out != nullptr);
   EXPECT_EQ(TF_INT32, TF_TensorType(out));
   EXPECT_EQ(0, TF_NumDims(out));  // scalar
-  ASSERT_EQ(sizeof(int32), TF_TensorByteSize(out));
-  int32* output_contents = static_cast<int32*>(TF_TensorData(out));
+  ASSERT_EQ(sizeof(int32_t), TF_TensorByteSize(out));
+  int32_t* output_contents = static_cast<int32_t*>(TF_TensorData(out));
   EXPECT_EQ(2, *output_contents);
 
   // Clean up
@@ -1046,7 +1151,7 @@ TEST(CAPI, Session_Min_CPU) { RunMinTest(/*device=*/"", /*use_XLA=*/false); }
 TEST(CAPI, Session_Min_XLA_CPU) { RunMinTest(/*device=*/"", /*use_XLA=*/true); }
 
 TEST(CAPI, Session_Min_GPU) {
-  const string gpu_device = GPUDeviceName();
+  const std::string gpu_device = GPUDeviceName();
   // Skip this test if no GPU is available.
   if (gpu_device.empty()) return;
 
@@ -1054,7 +1159,7 @@ TEST(CAPI, Session_Min_GPU) {
 }
 
 TEST(CAPI, Session_Min_XLA_GPU) {
-  const string gpu_device = GPUDeviceName();
+  const std::string gpu_device = GPUDeviceName();
   // Skip this test if no GPU is available.
   if (gpu_device.empty()) return;
 
@@ -1105,7 +1210,7 @@ TEST(CAPI, SessionPRun) {
   TF_SessionPRun(sess, handle, feeds1, feedValues1, 1, fetches1, fetchValues1,
                  1, nullptr, 0, s);
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
-  EXPECT_EQ(3, *(static_cast<int32*>(TF_TensorData(fetchValues1[0]))));
+  EXPECT_EQ(3, *(static_cast<int32_t*>(TF_TensorData(fetchValues1[0]))));
   TF_DeleteTensor(feedValues1[0]);
   TF_DeleteTensor(fetchValues1[0]);
 
@@ -1117,7 +1222,7 @@ TEST(CAPI, SessionPRun) {
   TF_SessionPRun(sess, handle, feeds2, feedValues2, 1, fetches2, fetchValues2,
                  1, nullptr, 0, s);
   ASSERT_EQ(TF_OK, TF_GetCode(s)) << TF_Message(s);
-  EXPECT_EQ(7, *(static_cast<int32*>(TF_TensorData(fetchValues2[0]))));
+  EXPECT_EQ(7, *(static_cast<int32_t*>(TF_TensorData(fetchValues2[0]))));
   TF_DeleteTensor(feedValues2[0]);
   TF_DeleteTensor(fetchValues2[0]);
 
@@ -1167,10 +1272,10 @@ TEST(CAPI, GetOpDef) {
   ASSERT_EQ(TF_OK, TF_GetCode(status));
   const OpDef* expected_op_def;
   TF_ASSERT_OK(OpRegistry::Global()->LookUpOpDef("Add", &expected_op_def));
-  string expected_serialized;
+  std::string expected_serialized;
   expected_op_def->SerializeToString(&expected_serialized);
-  string actual_string(reinterpret_cast<const char*>(buffer->data),
-                       buffer->length);
+  std::string actual_string(reinterpret_cast<const char*>(buffer->data),
+                            buffer->length);
   EXPECT_EQ(expected_serialized, actual_string);
 
   TF_GraphGetOpDef(graph, "MyFakeOp", buffer, status);
@@ -1183,7 +1288,7 @@ TEST(CAPI, GetOpDef) {
   TF_DeleteStatus(status);
 }
 
-void StringVectorToArrays(const std::vector<string>& v,
+void StringVectorToArrays(const std::vector<std::string>& v,
                           std::unique_ptr<const void*[]>* ptrs,
                           std::unique_ptr<size_t[]>* lens) {
   ptrs->reset(new const void*[v.size()]);
@@ -1219,7 +1324,7 @@ class CApiColocationTest : public ::testing::Test {
   }
 
   void SetViaStringList(TF_OperationDescription* desc,
-                        const std::vector<string>& list) {
+                        const std::vector<std::string>& list) {
     std::unique_ptr<const void*[]> list_ptrs;
     std::unique_ptr<size_t[]> list_lens;
     StringVectorToArrays(list, &list_ptrs, &list_lens);
@@ -1228,12 +1333,12 @@ class CApiColocationTest : public ::testing::Test {
   }
 
   void SetViaProto(TF_OperationDescription* desc,
-                   const std::vector<string>& list) {
+                   const std::vector<std::string>& list) {
     tensorflow::AttrValue attr;
-    for (const string& v : list) {
+    for (const std::string& v : list) {
       attr.mutable_list()->add_s(v);
     }
-    string bytes;
+    std::string bytes;
     attr.SerializeToString(&bytes);
     TF_SetAttrValueProto(desc, tensorflow::kColocationAttrName, bytes.data(),
                          bytes.size(), s_);
@@ -1241,13 +1346,13 @@ class CApiColocationTest : public ::testing::Test {
   }
 
   void VerifyCollocation(TF_Operation* op,
-                         const std::vector<string>& expected) {
+                         const std::vector<std::string>& expected) {
     TF_AttrMetadata m =
         TF_OperationGetAttrMetadata(op, tensorflow::kColocationAttrName, s_);
     if (expected.empty()) {
       ASSERT_EQ(TF_INVALID_ARGUMENT, TF_GetCode(s_)) << TF_Message(s_);
       EXPECT_EQ("Operation 'add' has no attr named '_class'.",
-                string(TF_Message(s_)));
+                std::string(TF_Message(s_)));
       return;
     }
     EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
@@ -1263,12 +1368,12 @@ class CApiColocationTest : public ::testing::Test {
     EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
     for (int i = 0; i < expected.size(); ++i) {
       EXPECT_EQ(expected[i],
-                string(static_cast<const char*>(values[i]), lens[i]));
+                std::string(static_cast<const char*>(values[i]), lens[i]));
     }
   }
 
   void FinishAndVerify(TF_OperationDescription* desc,
-                       const std::vector<string>& expected) {
+                       const std::vector<std::string>& expected) {
     TF_Operation* op = TF_FinishOperation(desc_, s_);
     ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
     VerifyCollocation(op, expected);
@@ -1353,7 +1458,7 @@ TEST_F(CApiColocationTest, ClearViaProto) {
 
 TEST(CAPI, SavedModel) {
   // Load the saved model.
-  const string saved_model_dir = tensorflow::GetDataDependencyFilepath(
+  const std::string saved_model_dir = tensorflow::GetDataDependencyFilepath(
       tensorflow::io::JoinPath("tensorflow", "cc", "saved_model", "testdata",
                                "half_plus_two", "00000123"));
   TF_SessionOptions* opt = TF_NewSessionOptions();
@@ -1377,30 +1482,30 @@ TEST(CAPI, SavedModel) {
   const auto signature_def_map = metagraph_def.signature_def();
   const auto signature_def = signature_def_map.at("regress_x_to_y");
 
-  const string input_name =
+  const std::string input_name =
       signature_def.inputs().at(tensorflow::kRegressInputs).name();
-  const string output_name =
+  const std::string output_name =
       signature_def.outputs().at(tensorflow::kRegressOutputs).name();
 
   // Write {0, 1, 2, 3} as tensorflow::Example inputs.
   Tensor input(tensorflow::DT_STRING, TensorShape({4}));
-  for (tensorflow::int64 i = 0; i < input.NumElements(); ++i) {
+  for (int64_t i = 0; i < input.NumElements(); ++i) {
     tensorflow::Example example;
     auto* feature_map = example.mutable_features()->mutable_feature();
     (*feature_map)["x"].mutable_float_list()->add_value(i);
     input.flat<tstring>()(i) = example.SerializeAsString();
   }
 
-  const tensorflow::string input_op_name(
+  const std::string input_op_name(
       tensorflow::ParseTensorName(input_name).first);
   TF_Operation* input_op =
       TF_GraphOperationByName(graph, input_op_name.c_str());
   ASSERT_TRUE(input_op != nullptr);
-  Status status;
+  absl::Status status;
   csession.SetInputs({{input_op, TF_TensorFromTensor(input, &status)}});
-  ASSERT_TRUE(status.ok()) << status.error_message();
+  ASSERT_TRUE(status.ok()) << status.message();
 
-  const tensorflow::string output_op_name(
+  const std::string output_op_name(
       tensorflow::ParseTensorName(output_name).first);
   TF_Operation* output_op =
       TF_GraphOperationByName(graph, output_op_name.c_str());
@@ -1429,7 +1534,7 @@ TEST(CAPI, SavedModel) {
 }
 
 TEST(CAPI, SavedModelNullArgsAreValid) {
-  const string saved_model_dir = tensorflow::GetDataDependencyFilepath(
+  const std::string saved_model_dir = tensorflow::GetDataDependencyFilepath(
       tensorflow::io::JoinPath("tensorflow", "cc", "saved_model", "testdata",
                                "half_plus_two", "00000123"));
   TF_SessionOptions* opt = TF_NewSessionOptions();
@@ -1472,6 +1577,14 @@ TEST(CAPI, DeletingNullPointerIsSafe) {
   TF_DeleteStatus(status);
 }
 
+TEST(CAPI, AllocateStringTensorUninitializedDelete) {
+  int64_t dims[] = {100};
+  TF_Tensor* t =
+      TF_AllocateTensor(TF_STRING, dims, 1, 100 * sizeof(TF_TString));
+  EXPECT_NE(t, nullptr);
+  TF_DeleteTensor(t);
+}
+
 TEST(CAPI, TestBitcastFrom_Reshape) {
   int64_t dims[] = {2, 3};
   TF_Tensor* a =
@@ -1505,6 +1618,34 @@ TEST(CAPI, TestBitcastFrom_Reshape) {
 
   TF_DeleteTensor(a);
   TF_DeleteTensor(b);
+}
+
+TEST(CAPI, TestFromProto) {
+  Tensor t_cc(DT_FLOAT, TensorShape({2, 3}));
+  t_cc.flat<float>().setConstant(1.0);
+  tensorflow::TensorProto t_proto;
+  t_cc.AsProtoField(&t_proto);
+
+  TF_Buffer* t_buffer = TF_NewBuffer();
+  TF_CHECK_OK(MessageToBuffer(t_proto, t_buffer));
+
+  const int num_bytes = 6 * sizeof(float);
+  float* values =
+      reinterpret_cast<float*>(tensorflow::cpu_allocator()->AllocateRaw(
+          TF_TensorDefaultAlignment(), num_bytes));
+  int64_t dims[] = {2, 3};
+  bool deallocator_called = false;
+  TF_Tensor* t_c = TF_NewTensor(TF_FLOAT, dims, 2, values, num_bytes,
+                                &Deallocator, &deallocator_called);
+
+  TF_Status* status = TF_NewStatus();
+  TF_TensorFromProto(t_buffer, t_c, status);
+  EXPECT_EQ(TF_OK, TF_GetCode(status)) << TF_Message(status);
+
+  EXPECT_EQ(1.0, *(static_cast<float*>(TF_TensorData(t_c))));
+  TF_DeleteStatus(status);
+  TF_DeleteTensor(t_c);
+  TF_DeleteBuffer(t_buffer);
 }
 
 REGISTER_OP("TestOpWithNoGradient")
@@ -1566,7 +1707,7 @@ class CApiGradientsTest : public ::testing::Test {
     AddGradients(grad_inputs_provided, nullptr, inputs, 1, outputs, 1,
                  grad_outputs);
 
-    string expected_msg =
+    std::string expected_msg =
         "No gradient defined for op: TestOpWithNoGradient. Please see "
         "https://www.tensorflow.org/code/"
         "tensorflow/cc/gradients/README.md"
@@ -1934,19 +2075,18 @@ class CApiAttributesTest : public ::testing::Test {
     TF_DeleteStatus(s_);
   }
 
-  TF_OperationDescription* init(string type) {
+  TF_OperationDescription* init(std::string type) {
     // Construct op_name to match the name used by REGISTER_OP in the
     // ATTR_TEST_REGISTER calls above.
-    string op_name = "CApiAttributesTestOp";
+    std::string op_name = "CApiAttributesTestOp";
     if (type.find("list(") == 0) {
       op_name += "List";
       type = type.replace(0, 5, "");
       type = type.replace(type.size() - 1, 1, "");
     }
     op_name += type;
-    return TF_NewOperation(
-        graph_, op_name.c_str(),
-        ::tensorflow::strings::StrCat("name", counter_++).c_str());
+    return TF_NewOperation(graph_, op_name.c_str(),
+                           absl::StrCat("name", counter_++).c_str());
   }
 
   TF_Status* s_;
@@ -1983,11 +2123,11 @@ TEST_F(CApiAttributesTest, String) {
 
   TF_OperationGetAttrString(oper, "v", value.get(), 5, s_);
   EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
-  EXPECT_EQ("bunny", string(static_cast<const char*>(value.get()), 5));
+  EXPECT_EQ("bunny", std::string(static_cast<const char*>(value.get()), 5));
 }
 
 TEST_F(CApiAttributesTest, StringList) {
-  std::vector<string> list = {"bugs", "bunny", "duck"};
+  std::vector<std::string> list = {"bugs", "bunny", "duck"};
   std::unique_ptr<const void*[]> list_ptrs;
   std::unique_ptr<size_t[]> list_lens;
   StringVectorToArrays(list, &list_ptrs, &list_lens);
@@ -2013,7 +2153,8 @@ TEST_F(CApiAttributesTest, StringList) {
   EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
   for (size_t i = 0; i < list.size(); ++i) {
     EXPECT_EQ(list[i].size(), lens[i]) << i;
-    EXPECT_EQ(list[i], string(static_cast<const char*>(values[i]), lens[i]))
+    EXPECT_EQ(list[i],
+              std::string(static_cast<const char*>(values[i]), lens[i]))
         << i;
   }
 }
@@ -2196,10 +2337,10 @@ TEST_F(CApiAttributesTest, ShapeList) {
 }
 
 TEST_F(CApiAttributesTest, TensorShapeProto) {
-  const tensorflow::int64 pts[] = {2, 4, -1, 8};
+  const int64_t pts[] = {2, 4, -1, 8};
   tensorflow::TensorShapeProto proto;
   tensorflow::PartialTensorShape(pts).AsProto(&proto);
-  string bytes;
+  std::string bytes;
   proto.SerializeToString(&bytes);
 
   auto desc = init("shape");
@@ -2218,20 +2359,20 @@ TEST_F(CApiAttributesTest, TensorShapeProto) {
 }
 
 TEST_F(CApiAttributesTest, TensorShapeProtoList) {
-  string bytes1, bytes2;
+  std::string bytes1, bytes2;
   tensorflow::TensorShapeProto proto;
 
-  const tensorflow::int64 pts1[] = {2, 4, -1, 8};
+  const int64_t pts1[] = {2, 4, -1, 8};
   tensorflow::PartialTensorShape(pts1).AsProto(&proto);
   proto.SerializeToString(&bytes1);
 
-  const tensorflow::int64 pts2[] = {1, 3, 5, 7};
+  const int64_t pts2[] = {1, 3, 5, 7};
   tensorflow::PartialTensorShape(pts2).AsProto(&proto);
   proto.SerializeToString(&bytes2);
 
   std::unique_ptr<const void*[]> list_ptrs;
   std::unique_ptr<size_t[]> list_lens;
-  const std::vector<string> list = {bytes1, bytes2};
+  const std::vector<std::string> list = {bytes1, bytes2};
   StringVectorToArrays(list, &list_ptrs, &list_lens);
 
   auto desc = init("list(shape)");
@@ -2286,14 +2427,15 @@ TEST_F(CApiAttributesTest, Tensor) {
 
 TEST_F(CApiAttributesTest, StringTensor) {
   // Create the string-Tensor "attribute" value.
-  char encoded[] = {
-      0,   0, 0, 0, 0, 0, 0, 0,  // array[uint64] offsets
-      1,                         // varint encoded string length
-      'A',
-  };
+  const char test_string[] =
+      "borkborkborkborkborkborkborkbork";  // >24bytes to force heap alloc
+  TF_TString tstr[1];
+  TF_TString_Init(&tstr[0]);
+  TF_TString_Copy(&tstr[0], test_string, sizeof(test_string) - 1);
+
   auto deallocator = [](void* data, size_t len, void* arg) {};
-  unique_tensor_ptr t_in(TF_NewTensor(TF_STRING, nullptr, 0, &encoded[0],
-                                      sizeof(encoded), deallocator, nullptr),
+  unique_tensor_ptr t_in(TF_NewTensor(TF_STRING, nullptr, 0, &tstr[0],
+                                      sizeof(tstr), deallocator, nullptr),
                          TF_DeleteTensor);
 
   // Create a TF_Operation with the attribute t_in
@@ -2312,9 +2454,17 @@ TEST_F(CApiAttributesTest, StringTensor) {
   EXPECT_EQ(TF_STRING, TF_TensorType(t_out));
   EXPECT_EQ(0, TF_NumDims(t_out));
   ASSERT_EQ(TF_TensorByteSize(t_in.get()), TF_TensorByteSize(t_out));
-  EXPECT_EQ(0, memcmp(TF_TensorData(t_in.get()), TF_TensorData(t_out),
-                      TF_TensorByteSize(t_out)));
+  TF_TString* t_in_tstr = static_cast<TF_TString*>(TF_TensorData(t_in.get()));
+  TF_TString* t_out_tstr = static_cast<TF_TString*>(TF_TensorData(t_out));
+  EXPECT_EQ(absl::string_view(test_string),
+            absl::string_view(TF_TString_GetDataPointer(t_out_tstr),
+                              TF_TString_GetSize(t_out_tstr)));
+  EXPECT_EQ(absl::string_view(TF_TString_GetDataPointer(t_in_tstr),
+                              TF_TString_GetSize(t_in_tstr)),
+            absl::string_view(TF_TString_GetDataPointer(t_out_tstr),
+                              TF_TString_GetSize(t_out_tstr)));
   TF_DeleteTensor(t_out);
+  TF_TString_Dealloc(&tstr[0]);
 }
 
 TEST_F(CApiAttributesTest, TensorList) {
@@ -2373,6 +2523,24 @@ TEST_F(CApiAttributesTest, EmptyList) {
   EXPECT_TF_META("v", 0, TF_ATTR_INT, -1);
 }
 
+TEST_F(CApiAttributesTest, Names) {
+  auto desc = init("string");
+  TF_SetAttrString(desc, "v", "bunny", 5);
+
+  auto oper = TF_FinishOperation(desc, s_);
+  ASSERT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
+  EXPECT_TF_META("v", -1, TF_ATTR_STRING, 5);
+
+  ASSERT_EQ(1, TF_OperationGetNumAttrs(oper));
+  ASSERT_EQ(1, TF_OperationGetAttrNameLength(oper, 0));
+
+  std::unique_ptr<char[]> value(new char[1]);
+
+  TF_OperationGetAttrName(oper, 0, value.get(), s_);
+  EXPECT_EQ(TF_OK, TF_GetCode(s_)) << TF_Message(s_);
+  EXPECT_EQ("v", std::string(static_cast<const char*>(value.get()), 1));
+}
+
 TEST_F(CApiAttributesTest, Errors) {
   auto desc = init("int");
   TF_SetAttrInt(desc, "v", 3);
@@ -2393,7 +2561,7 @@ TEST(TestApiDef, TestCreateApiDef) {
   EXPECT_EQ(TF_OK, TF_GetCode(status)) << TF_Message(status);
   TF_DeleteStatus(status);
 
-  string op_name = "TestCApi";
+  std::string op_name = "TestCApi";
   status = TF_NewStatus();
   auto* api_def_buf =
       TF_ApiDefMapGet(api_def_map, op_name.c_str(), op_name.size(), status);
@@ -2421,7 +2589,7 @@ TEST(TestApiDef, TestCreateApiDefWithOverwrites) {
   EXPECT_EQ(TF_OK, TF_GetCode(status)) << TF_Message(status);
   TF_DeleteStatus(status);
 
-  string api_def_overwrites = R"(op: <
+  std::string api_def_overwrites = R"(op: <
   graph_op_name: "TestCApi"
   summary: "New summary"
 >
@@ -2432,7 +2600,7 @@ TEST(TestApiDef, TestCreateApiDefWithOverwrites) {
   EXPECT_EQ(TF_OK, TF_GetCode(status)) << TF_Message(status);
   TF_DeleteStatus(status);
 
-  string op_name = "TestCApi";
+  std::string op_name = "TestCApi";
   status = TF_NewStatus();
   auto* api_def_buf =
       TF_ApiDefMapGet(api_def_map, op_name.c_str(), op_name.size(), status);
@@ -2512,7 +2680,7 @@ TEST(CAPI, TestTensorAligned) {
   for (int i = 0; i < dim; ++i) {
     data[i] = 0;
   }
-  if (EIGEN_MAX_ALIGN_BYTES > 0) {
+  if (TF_TensorDefaultAlignment() > 0) {
     EXPECT_TRUE(TF_TensorIsAligned(a));
   }
   TF_DeleteTensor(a);
@@ -2525,12 +2693,53 @@ TEST(CAPI, TestTensorIsNotAligned) {
 
   // Take an unaligned slice.
   Tensor y = x.Slice(1, 13);
-  Status status;
+  absl::Status status;
   TF_Tensor* a = TF_TensorFromTensor(y, &status);
-  if (EIGEN_MAX_ALIGN_BYTES > 0) {
+  if (TF_TensorDefaultAlignment() > 0) {
     EXPECT_FALSE(TF_TensorIsAligned(a));
   }
   TF_DeleteTensor(a);
+}
+
+TEST(CAPI, MessageBufferConversion) {
+  NodeDef node_in, node_out;
+  node_in.set_name("Test name");
+  node_in.set_op("Test op");
+
+  TF_Buffer* buffer = TF_NewBuffer();
+  TF_CHECK_OK(MessageToBuffer(node_in, buffer));
+  TF_CHECK_OK(BufferToMessage(buffer, &node_out));
+  TF_DeleteBuffer(buffer);
+
+  protobuf::util::MessageDifferencer differencer;
+  EXPECT_TRUE(differencer.Compare(node_in, node_out));
+}
+
+TEST(CAPI, TestTensorNonScalarBytesAllocateDelete) {
+  const int batch_size = 4;
+  const int num_dims = 2;
+  int64_t* dims = new int64_t[num_dims];
+  int64_t num_elements = 1;
+  dims[0] = batch_size;
+  dims[1] = 1;
+  for (int64_t i = 0; i < num_dims; ++i) {
+    num_elements *= dims[i];
+  }
+  TF_Tensor* t = TF_AllocateTensor(TF_STRING, dims, num_dims,
+                                   sizeof(TF_TString) * num_elements);
+  delete[] dims;
+
+  TF_TString* data = static_cast<TF_TString*>(TF_TensorData(t));
+  for (int i = 0; i < batch_size; ++i) {
+    TF_TString_Init(&data[i]);
+    // The following input string length is large enough to make sure that
+    // copy to tstring in large mode.
+    std::string source =
+        "This is the " + std::to_string(i + 1) + "th. data element\n";
+    TF_TString_Copy(&data[i], source.c_str(), source.length());
+  }
+
+  TF_DeleteTensor(t);
 }
 
 }  // namespace

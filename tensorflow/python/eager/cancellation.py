@@ -14,15 +14,17 @@
 # ==============================================================================
 """Cancellation support for eager execution."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
+import functools
+import threading
+from typing import Any, Callable, Optional
 
 from tensorflow.python import pywrap_tfe
 
 
-class CancellationManager(object):
+class CancellationManager:
   """A mechanism for cancelling blocking computation."""
+
+  __slots__ = ["_impl"]
 
   def __init__(self):
     self._impl = pywrap_tfe.TFE_NewCancellationManager()
@@ -36,9 +38,46 @@ class CancellationManager(object):
     """Cancels blocking operations that have been registered with this object."""
     pywrap_tfe.TFE_CancellationManagerStartCancel(self._impl)
 
-  def get_cancelable_function(self, concrete_function):
-    # pylint: disable=protected-access
-    return concrete_function._experimental_with_cancellation_manager(self)
+  def get_cancelable_function(
+      self, concrete_function: Callable[..., Any]
+  ) -> Callable[..., Any]:
+    """Wraps a ConcreteFunction to execute within this cancellation manager's context.
 
-  def __del__(self):
-    pywrap_tfe.TFE_DeleteCancellationManager(self._impl)
+    Args:
+      concrete_function: The ConcreteFunction to wrap.
+
+    Returns:
+      A callable that executes the concrete_function under this cancellation
+      context.
+    """
+
+    @functools.wraps(concrete_function)
+    def cancellable(*args, **kwargs):
+      with CancellationManagerContext(self):
+        return concrete_function(*args, **kwargs)
+
+    return cancellable
+
+
+_active_context = threading.local()
+
+
+def context() -> Optional[CancellationManager]:
+  """Returns the CancellationManager active in the current thread, or None."""
+  stack = getattr(_active_context, "manager_stack", None)
+  return stack[-1] if stack else None
+
+
+class CancellationManagerContext:
+  """A Python context for wrapping a cancellable ConcreteFunction."""
+
+  def __init__(self, cancellation_manager):
+    self._cancellation_manager = cancellation_manager
+
+  def __enter__(self):
+    if not hasattr(_active_context, "manager_stack"):
+      _active_context.manager_stack = []
+    _active_context.manager_stack.append(self._cancellation_manager)
+
+  def __exit__(self, exc_type, exc_value, exc_tb):
+    _active_context.manager_stack.pop()

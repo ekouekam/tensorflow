@@ -15,44 +15,67 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_COMMON_RUNTIME_EAGER_COPY_TO_DEVICE_NODE_H_
 #define TENSORFLOW_CORE_COMMON_RUNTIME_EAGER_COPY_TO_DEVICE_NODE_H_
 
+#include <utility>
+
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/eager/eager_executor.h"
 #include "tensorflow/core/common_runtime/eager/tensor_handle.h"
-#include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/lib/core/status.h"
+#include "tensorflow/core/profiler/lib/scoped_memory_debug_annotation.h"
 
 namespace tensorflow {
 
 class CopyToDeviceNode : public EagerNode {
  public:
   CopyToDeviceNode(TensorHandle* src, TensorHandle* dst, Device* dstd,
-                   const EagerContext& ctx)
-      : EagerNode(), src_(src), dst_(dst), dstd_(dstd), ctx_(ctx) {
-    src_->Ref();
-    dst_->Ref();
+                   const EagerContext& ctx, bool async, bool mirror)
+      : EagerNode(),
+        src_(src),
+        dst_(dst),
+        dstd_(dstd),
+        ctx_(ctx),
+        async_(async),
+        mirror_(mirror) {
+    if (async_) {
+      src_->Ref();
+      dst_->Ref();
+    }
   }
 
   ~CopyToDeviceNode() override {
-    src_->Unref();
-    dst_->Unref();
+    if (async_) {
+      src_->Unref();
+      dst_->Unref();
+    }
   }
 
-  Status Run() override {
+  absl::Status Run() override {
     tensorflow::Tensor tensor;
-    MEMDEBUG_CACHE_OP(MEMDEBUG_CACHE_VAL ? MEMDEBUG_CACHE_VAL
-                                         : "eager::CopyToDeviceNode");
+    tsl::profiler::ScopedMemoryDebugAnnotation op_annotation(
+        "eager::CopyToDeviceNode", "dynamic", tensor.dtype(),
+        [&tensor]() { return tensor.shape().DebugString(); });
     TF_RETURN_IF_ERROR(src_->CopyToDevice(ctx_, dstd_, &tensor));
-    return dst_->SetTensor(std::move(tensor), ctx_.CanonicalDevice(dstd_));
+    if (!async_ && mirror_) {
+      absl::Status s = dst_->AddLocalMirror(std::move(tensor), dstd_);
+      // If a mirror was added since we called HasLocalMirror then just return
+      // and ignore the error.
+      if (s.ok() || (s.code() == error::Code::ALREADY_EXISTS)) {
+        return absl::OkStatus();
+      }
+      return s;
+    } else {
+      return dst_->SetTensor(std::move(tensor), dstd_);
+    }
   }
 
-  void Abort(Status status) override { dst_->Poison(status); }
+  void Abort(absl::Status status) override { dst_->Poison(status, dstd_); }
 
-  string DebugString() const override {
-    string out = "[CopyToDeviceNode]";
-    strings::StrAppend(&out, " src_tensor: ", src_->DebugString());
-    strings::StrAppend(&out, ", dst_tensor: ", dst_->DebugString());
-    strings::StrAppend(&out, ", dst_device: ", dstd_->name());
+  std::string DebugString() const override {
+    std::string out = "[CopyToDeviceNode]";
+    absl::StrAppend(&out, " src_tensor: ", src_->DebugString());
+    absl::StrAppend(&out, ", dst_tensor: ", dst_->DebugString());
+    absl::StrAppend(&out, ", dst_device: ", dstd_ ? dstd_->name() : "[]");
     return out;
   }
 
@@ -63,6 +86,8 @@ class CopyToDeviceNode : public EagerNode {
   TensorHandle* dst_;
   Device* dstd_;
   const EagerContext& ctx_;
+  bool async_;
+  bool mirror_;
 };
 
 }  // namespace tensorflow

@@ -17,22 +17,27 @@ limitations under the License.
 
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "third_party/eigen3/unsupported/Eigen/CXX11/Tensor"
-#include "unicode/appendable.h"  // TF:icu
-#include "unicode/schriter.h"  // TF:icu
-#include "unicode/uchar.h"  // TF:icu
-#include "unicode/ucnv.h"  // TF:icu
-#include "unicode/ucnv_err.h"  // TF:icu
-#include "unicode/umachine.h"  // TF:icu
-#include "unicode/uniset.h"  // TF:icu
-#include "unicode/unistr.h"  // TF:icu
-#include "unicode/uset.h"  // TF:icu
-#include "unicode/utf.h"  // TF:icu
-#include "unicode/utypes.h"  // TF:icu
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
+#include "unicode/schriter.h"  // from @icu
+#include "unicode/uchar.h"  // from @icu
+#include "unicode/ucnv.h"  // from @icu
+#include "unicode/ucnv_err.h"  // from @icu
+#include "unicode/umachine.h"  // from @icu
+#include "unicode/uniset.h"  // from @icu
+#include "unicode/unistr.h"  // from @icu
+#include "unicode/uset.h"  // from @icu
+#include "unicode/utf.h"  // from @icu
+#include "unicode/utypes.h"  // from @icu
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/kernel_def_builder.h"
 #include "tensorflow/core/framework/op.h"
@@ -42,13 +47,13 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/framework/types.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/kernels/string_util.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/core/stringpiece.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/util/bcast.h"
-#include "tensorflow/core/util/ptr_util.h"
 
 namespace tensorflow {
 namespace {
@@ -119,7 +124,7 @@ void unicode_error_callback(const void* context, UConverterToUnicodeArgs* args,
 // encoding position.
 // callback: function(UChar32 codepoint, int num_bytes_consumed_from_source_str,
 //                    bool fatal_format_error)
-void IterateUnicodeString(const string& str, UConverter* converter,
+void IterateUnicodeString(const std::string& str, UConverter* converter,
                           std::function<void(UChar32, int, bool)> callback) {
   const char* source = str.data();
   const char* limit = str.data() + str.length();
@@ -167,7 +172,7 @@ class WrappedConverter {
     }
   }
 
-  void init(const string& name) {
+  void init(const std::string& name) {
     if (converter_ && name == name_) {
       // Note: this reset is not typically needed, but if not done, then in some
       // cases the cached converter will maintain state of input endianness
@@ -195,7 +200,7 @@ class WrappedConverter {
   }
 
   UConverter* converter_ = nullptr;
-  string name_;
+  std::string name_;
 };
 
 struct ErrorOptions {
@@ -205,10 +210,10 @@ struct ErrorOptions {
   bool error_on_malformatting = false;
 };
 
-Status GetErrorOptions(OpKernelConstruction* ctx, ErrorOptions* out) {
+absl::Status GetErrorOptions(OpKernelConstruction* ctx, ErrorOptions* out) {
   *out = ErrorOptions();
 
-  string error_policy;
+  std::string error_policy;
   TF_RETURN_IF_ERROR(ctx->GetAttr("errors", &error_policy));
 
   if (error_policy == "replace") {
@@ -218,18 +223,18 @@ Status GetErrorOptions(OpKernelConstruction* ctx, ErrorOptions* out) {
   } else if (error_policy == "strict") {
     out->error_on_malformatting = true;
   } else {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(
         "errors policy must be one of 'strict', 'replace', or 'ignore'");
   }
 
-  int32 replacement_char;
+  int32_t replacement_char;
   TF_RETURN_IF_ERROR(ctx->GetAttr("replacement_char", &replacement_char));
 
   if (replacement_char >= UCHAR_MIN_VALUE &&
       replacement_char <= UCHAR_MAX_VALUE) {
     out->subst = replacement_char;
   } else {
-    return errors::InvalidArgument(
+    return absl::InvalidArgumentError(
         "replacement_char out of unicode codepoint range");
   }
 
@@ -238,7 +243,7 @@ Status GetErrorOptions(OpKernelConstruction* ctx, ErrorOptions* out) {
                                     &(out->replace_control_chars)));
   }
 
-  return Status::OK();
+  return absl::OkStatus();
 }
 
 inline bool ShouldHandleFormatError(const ErrorOptions& error_options,
@@ -253,7 +258,7 @@ class UnicodeTranscodeOp : public OpKernel {
   explicit UnicodeTranscodeOp(OpKernelConstruction* ctx) : OpKernel(ctx) {
     OP_REQUIRES_OK(ctx, GetErrorOptions(ctx, &error_options_));
 
-    string output_encoding;
+    std::string output_encoding;
     OP_REQUIRES_OK(ctx, ctx->GetAttr("output_encoding", &output_encoding));
     OP_REQUIRES_OK(ctx,
                    ParseUnicodeEncoding(output_encoding, &output_encoding_));
@@ -262,11 +267,10 @@ class UnicodeTranscodeOp : public OpKernel {
     // Make a temporary UConverter to ensure it will create without error
     // at execution time (and to warm any data caches the converter needs).
     // This instance is not used.
-    std::unique_ptr<WrappedConverter> input_encoder =
-        absl::make_unique<WrappedConverter>();
-    input_encoder->init(input_encoding_);
-    OP_REQUIRES(ctx, input_encoder->converter_,
-                errors::InvalidArgument(
+    WrappedConverter input_encoder;
+    input_encoder.init(input_encoding_);
+    OP_REQUIRES(ctx, input_encoder.converter_,
+                absl::InvalidArgumentError(
                     "Could not create converter for input encoding: " +
                     input_encoding_));
   }
@@ -275,13 +279,10 @@ class UnicodeTranscodeOp : public OpKernel {
     const Tensor* input_tensor;
     OP_REQUIRES_OK(ctx, ctx->input("input", &input_tensor));
 
-    static thread_local std::unique_ptr<WrappedConverter> input_encoder;
-    if (!input_encoder) {
-      input_encoder.reset(new WrappedConverter());
-    }
-    input_encoder->init(input_encoding_);
-    OP_REQUIRES(ctx, input_encoder->converter_,
-                errors::InvalidArgument(
+    static thread_local WrappedConverter input_encoder;
+    input_encoder.init(input_encoding_);
+    OP_REQUIRES(ctx, input_encoder.converter_,
+                absl::InvalidArgumentError(
                     "Could not create converter for input encoding: " +
                     input_encoding_));
 
@@ -303,12 +304,12 @@ class UnicodeTranscodeOp : public OpKernel {
     auto output_flat = output_tensor->flat<tstring>();
     bool found_any_format_error = false;
     for (size_t i = 0; i < output_flat.size(); ++i) {
-      Transcode(&(output_flat(i)), input_encoder->converter_,
+      Transcode(&(output_flat(i)), input_encoder.converter_,
                 &found_any_format_error);
     }
     if (error_options_.error_on_malformatting && found_any_format_error) {
       ctx->CtxFailure(
-          errors::InvalidArgument("Invalid formatting on input string"));
+          absl::InvalidArgumentError("Invalid formatting on input string"));
     }
   }
 
@@ -344,7 +345,7 @@ class UnicodeTranscodeOp : public OpKernel {
     Encode(output_encoding_, source, s);
   }
 
-  string input_encoding_;
+  std::string input_encoding_;
   ErrorOptions error_options_;
   UnicodeEncoding output_encoding_ = UnicodeEncoding::UTF8;
 };
@@ -362,11 +363,10 @@ class UnicodeDecodeBaseOp : public OpKernel {
     // Make a temporary UConverter to ensure it will create without error
     // at execution time (and to warm any data caches the converter needs).
     // This instance is not used.
-    std::unique_ptr<WrappedConverter> input_encoder =
-        absl::make_unique<WrappedConverter>();
-    input_encoder->init(input_encoding_);
-    OP_REQUIRES(ctx, input_encoder->converter_,
-                errors::InvalidArgument(
+    WrappedConverter input_encoder;
+    input_encoder.init(input_encoding_);
+    OP_REQUIRES(ctx, input_encoder.converter_,
+                absl::InvalidArgumentError(
                     "Could not create converter for input encoding: " +
                     input_encoding_));
   }
@@ -377,7 +377,7 @@ class UnicodeDecodeBaseOp : public OpKernel {
               bool found_any_format_error) {
     if (error_options_.error_on_malformatting && found_any_format_error) {
       ctx->CtxFailure(
-          errors::InvalidArgument("Invalid formatting on input string"));
+          absl::InvalidArgumentError("Invalid formatting on input string"));
     }
     UChar32 decoded_value = char_value;
     if (ShouldHandleFormatError(error_options_, char_value,
@@ -408,11 +408,10 @@ class UnicodeDecodeBaseOp : public OpKernel {
     // Go through all the strings in `input`.
     const auto& input_vec = input_tensor->flat<tstring>();
 
-    std::unique_ptr<WrappedConverter> input_encoder =
-        absl::make_unique<WrappedConverter>();
-    input_encoder->init(input_encoding_);
-    OP_REQUIRES(ctx, input_encoder->converter_,
-                errors::InvalidArgument(
+    WrappedConverter input_encoder;
+    input_encoder.init(input_encoding_);
+    OP_REQUIRES(ctx, input_encoder.converter_,
+                absl::InvalidArgumentError(
                     "Could not create converter for input encoding: " +
                     input_encoding_));
 
@@ -425,10 +424,10 @@ class UnicodeDecodeBaseOp : public OpKernel {
                                              &output_row_splits));
     auto out_row_splits = output_row_splits->vec<SPLITS_TYPE>();
 
-    int row_split_index = 0;
+    int64_t row_split_index = 0;
     SPLITS_TYPE next_row_split = 0;
-    for (int i = 0; i < input_vec.size(); ++i) {
-      const string& input = input_vec(i);
+    for (int64_t i = 0; i < input_vec.size(); ++i) {
+      const std::string& input = input_vec(i);
       // Convert input strings into unicode values. Output to a list of
       // char_values, record row splits and char_to_byte_starts, which are all
       // the fields needed to construct a RaggedTensor.
@@ -436,7 +435,7 @@ class UnicodeDecodeBaseOp : public OpKernel {
       row_split_index++;
       int current_offset = 0;
       IterateUnicodeString(
-          input, input_encoder->converter_,
+          input, input_encoder.converter_,
           std::bind(&UnicodeDecodeBaseOp::Decode, this, ctx, &char_values,
                     &offset_values, &current_offset, &next_row_split,
                     std::placeholders::_1, std::placeholders::_2,
@@ -444,14 +443,29 @@ class UnicodeDecodeBaseOp : public OpKernel {
     }
     out_row_splits(row_split_index) = next_row_split;
 
+    OP_REQUIRES(
+        ctx,
+        FastBoundsCheck(char_values.size(),
+                        std::numeric_limits<SPLITS_TYPE>::max()),
+        absl::InvalidArgumentError(absl::StrCat(
+            "char_values size exceeds maximum capacity of SPLITS_TYPE: ",
+            char_values.size())));
+
     Tensor* output_char_values;
     OP_REQUIRES_OK(
         ctx, ctx->allocate_output(
                  "char_values", {static_cast<SPLITS_TYPE>(char_values.size())},
                  &output_char_values));
-    auto out_char_values = output_char_values->vec<int32>();
+    auto out_char_values = output_char_values->vec<int32_t>();
     if (generate_offsets_) {
       DCHECK(offset_values.size() == char_values.size());
+      OP_REQUIRES(
+          ctx,
+          FastBoundsCheck(offset_values.size(),
+                          std::numeric_limits<SPLITS_TYPE>::max()),
+          absl::InvalidArgumentError(absl::StrCat(
+              "offset_values size exceeds maximum capacity of SPLITS_TYPE: ",
+              offset_values.size())));
       Tensor* output_offset_values;
       OP_REQUIRES_OK(ctx, ctx->allocate_output(
                               "char_to_byte_starts",
@@ -460,19 +474,19 @@ class UnicodeDecodeBaseOp : public OpKernel {
       auto out_offset_values = output_offset_values->vec<SPLITS_TYPE>();
 
       // Load output tensors from intermediate value arrays.
-      for (int i = 0; i < char_values.size(); ++i) {
-        out_char_values(i) = static_cast<int32>(char_values[i]);
+      for (size_t i = 0; i < char_values.size(); ++i) {
+        out_char_values(i) = static_cast<int32_t>(char_values[i]);
         out_offset_values(i) = offset_values[i];
       }
     } else {
-      for (int i = 0; i < char_values.size(); ++i) {
-        out_char_values(i) = static_cast<int32>(char_values[i]);
+      for (size_t i = 0; i < char_values.size(); ++i) {
+        out_char_values(i) = static_cast<int32_t>(char_values[i]);
       }
     }
   }
 
  private:
-  string input_encoding_;
+  std::string input_encoding_;
   ErrorOptions error_options_;
   bool generate_offsets_ = false;
 };
@@ -492,25 +506,25 @@ class UnicodeDecodeWithOffsetsOp : public UnicodeDecodeBaseOp<SPLITS_TYPE> {
 };
 
 REGISTER_KERNEL_BUILDER(
-    Name("UnicodeDecode").Device(DEVICE_CPU).TypeConstraint<int64>("Tsplits"),
-    UnicodeDecodeOp<int64>);
+    Name("UnicodeDecode").Device(DEVICE_CPU).TypeConstraint<int64_t>("Tsplits"),
+    UnicodeDecodeOp<int64_t>);
 REGISTER_KERNEL_BUILDER(Name("UnicodeDecodeWithOffsets")
                             .Device(DEVICE_CPU)
-                            .TypeConstraint<int64>("Tsplits"),
-                        UnicodeDecodeWithOffsetsOp<int64>);
+                            .TypeConstraint<int64_t>("Tsplits"),
+                        UnicodeDecodeWithOffsetsOp<int64_t>);
 REGISTER_KERNEL_BUILDER(
-    Name("UnicodeDecode").Device(DEVICE_CPU).TypeConstraint<int32>("Tsplits"),
-    UnicodeDecodeOp<int32>);
+    Name("UnicodeDecode").Device(DEVICE_CPU).TypeConstraint<int32_t>("Tsplits"),
+    UnicodeDecodeOp<int32_t>);
 REGISTER_KERNEL_BUILDER(Name("UnicodeDecodeWithOffsets")
                             .Device(DEVICE_CPU)
-                            .TypeConstraint<int32>("Tsplits"),
-                        UnicodeDecodeWithOffsetsOp<int32>);
+                            .TypeConstraint<int32_t>("Tsplits"),
+                        UnicodeDecodeWithOffsetsOp<int32_t>);
 
 template <typename SPLITS_TYPE>
 class UnicodeEncodeOp : public OpKernel {
  public:
   explicit UnicodeEncodeOp(OpKernelConstruction* ctx) : OpKernel(ctx) {
-    string encoding_tmp;
+    std::string encoding_tmp;
     OP_REQUIRES_OK(ctx, ctx->GetAttr("output_encoding", &encoding_tmp));
     OP_REQUIRES_OK(ctx, ParseUnicodeEncoding(encoding_tmp, &encoding_));
     OP_REQUIRES_OK(ctx, GetErrorOptions(ctx, &error_options_));
@@ -529,10 +543,29 @@ class UnicodeEncodeOp : public OpKernel {
   void Compute(OpKernelContext* context) override {
     // Get inputs
     const Tensor& input_tensor = context->input(0);
-    const auto input_tensor_flat = input_tensor.flat<int32>();
+    const auto input_tensor_flat = input_tensor.flat<int32_t>();
     const Tensor& input_splits = context->input(1);
     const auto input_splits_flat = input_splits.flat<SPLITS_TYPE>();
 
+    OP_REQUIRES(
+        context, input_tensor.dims() == 1 && input_splits.dims() == 1,
+        absl::InvalidArgumentError(
+            "Both the input_tensor and input_splits should be of rank 1. "));
+    OP_REQUIRES(
+        context, input_splits.NumElements() > 0,
+        absl::InvalidArgumentError("Input_splits should contain elements, but "
+                                   "given input_values has 0 elements"));
+    // Operation will treat first argument in input_splits as if it were zero
+    // regardless of its actual value since splits should begin with zero and
+    // end with the length of the input values vector.
+    OP_REQUIRES(context, input_splits_flat(0) == 0,
+                absl::InvalidArgumentError(
+                    "First value in input_splits must be zero."));
+    OP_REQUIRES(context,
+                input_splits_flat(input_splits_flat.size() - 1) ==
+                    input_tensor_flat.size(),
+                absl::InvalidArgumentError("Last value in input_splits must be "
+                                           "equal to length of input_tensor."));
     // Since we limit to a 2-D input (flat_values of rank 1 and a single splits
     // tensor), our output dimension will be 1 with it's size equal to the
     // number of splits (outer dimension or ragged tensor).
@@ -543,24 +576,37 @@ class UnicodeEncodeOp : public OpKernel {
     auto output_tensor_flat = output_tensor->flat<tstring>();
 
     // Use a single index over the flattened input values tensor.
-    int idx = 0;
+    int64_t idx = 0;
     // Loop through our split dimension to create a new string at each split.
-    for (int i = 1; i < input_splits_flat.size(); ++i) {
+    for (int64_t i = 1; i < input_splits_flat.size(); ++i) {
       icu::UnicodeString unicode_string;
-      icu::UnicodeStringAppendable appendable_unicode_string(unicode_string);
+      OP_REQUIRES(
+          context, input_splits_flat(i - 1) <= input_splits_flat(i),
+          absl::InvalidArgumentError(
+              "Values in input_splits must be equal or in ascending order."));
+      OP_REQUIRES(context, input_splits_flat(i) <= input_tensor_flat.size(),
+                  absl::InvalidArgumentError(
+                      "Values in input_splits must be less than or "
+                      "equal to input_tensor length."));
       for (; idx < input_splits_flat(i); ++idx) {
-        int32 code_point = input_tensor_flat(idx);
-        // Check for invalid code point
-        if (!U_IS_UNICODE_CHAR(code_point)) {
+        const int32_t code_point = input_tensor_flat(idx);
+        // Check for https://www.unicode.org/glossary/#unicode_scalar_value.
+        // TODO(jrosenstock): Use `U_IS_SCALAR_VALUE` when available; proposed
+        // for ICU 78.
+        const bool is_scalar_value = code_point >= UCHAR_MIN_VALUE &&
+                                     code_point <= UCHAR_MAX_VALUE &&
+                                     !U_IS_SURROGATE(code_point);
+        if (is_scalar_value) {
+          unicode_string.append(code_point);
+        } else {
           if (error_options_.error_on_malformatting) {
-            context->CtxFailure(errors::InvalidArgument(
-                "Code point is out of range for Unicode, or a noncharacter."));
+            context->CtxFailure(absl::InvalidArgumentError(
+                "Code point is out of range for Unicode, or is a surrogate."));
             return;
           } else if (!error_options_.elide_replacement) {
-            code_point = error_options_.subst;
+            unicode_string.append(error_options_.subst);
           }
         }
-        appendable_unicode_string.appendCodePoint(code_point);
       }
       // Encode our string and save in the output.
       tstring result;
@@ -575,10 +621,10 @@ class UnicodeEncodeOp : public OpKernel {
 };
 
 REGISTER_KERNEL_BUILDER(
-    Name("UnicodeEncode").Device(DEVICE_CPU).TypeConstraint<int64>("Tsplits"),
-    UnicodeEncodeOp<int64>);
+    Name("UnicodeEncode").Device(DEVICE_CPU).TypeConstraint<int64_t>("Tsplits"),
+    UnicodeEncodeOp<int64_t>);
 REGISTER_KERNEL_BUILDER(
-    Name("UnicodeEncode").Device(DEVICE_CPU).TypeConstraint<int32>("Tsplits"),
-    UnicodeEncodeOp<int32>);
+    Name("UnicodeEncode").Device(DEVICE_CPU).TypeConstraint<int32_t>("Tsplits"),
+    UnicodeEncodeOp<int32_t>);
 
 }  // namespace tensorflow

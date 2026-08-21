@@ -68,11 +68,13 @@ NodeDef MakeMapAndBatchNode(const NodeDef& map_node, const NodeDef& batch_node,
     // and MapAndBatchDataset is different (int32 and int64 respectively)
     // so we cannot reuse the same Const node and thus create a new one.
     NodeDef* v = graph->GetNode(map_node.input(map_node.input_size() - 1));
-    NodeDef* tmp = graph_utils::AddScalarConstNode<int64>(
+    NodeDef* tmp = graph_utils::AddScalarConstNode<int64_t>(
         v->attr().at("value").tensor().int_val(0), graph);
     new_node.add_input(tmp->name());
+  } else if (map_node.op() == kParallelMapV2) {
+    new_node.add_input(map_node.input(map_node.input_size() - 1));
   } else {
-    NodeDef* tmp = graph_utils::AddScalarConstNode<int64>(1, graph);
+    NodeDef* tmp = graph_utils::AddScalarConstNode<int64_t>(1, graph);
     new_node.add_input(tmp->name());
   }
 
@@ -88,9 +90,7 @@ NodeDef MakeMapAndBatchNode(const NodeDef& map_node, const NodeDef& batch_node,
   for (auto key : {"f", "Targuments"}) {
     graph_utils::CopyAttribute(key, map_node, &new_node);
   }
-  for (auto key : {"output_shapes", "output_types"}) {
-    graph_utils::CopyAttribute(key, batch_node, &new_node);
-  }
+  graph_utils::CopyShapesAndTypesAttrs(batch_node, &new_node);
 
   // Optional attributes.
   // TODO(jsimsa): Support `use_inter_op_parallelism` and `sloppy`.
@@ -99,19 +99,18 @@ NodeDef MakeMapAndBatchNode(const NodeDef& map_node, const NodeDef& batch_node,
       graph_utils::CopyAttribute(key, map_node, &new_node);
     }
   }
-
+  graph_utils::MaybeSetFusedMetadata(map_node, batch_node, &new_node);
   return new_node;
 }
 
 }  // namespace
 
-Status MapAndBatchFusion::OptimizeAndCollectStats(Cluster* cluster,
-                                                  const GrapplerItem& item,
-                                                  GraphDef* output,
-                                                  OptimizationStats* stats) {
+absl::Status MapAndBatchFusion::OptimizeAndCollectStats(
+    Cluster* cluster, const GrapplerItem& item, GraphDef* output,
+    OptimizationStats* stats) {
   *output = item.graph;
   MutableGraphView graph(output);
-  absl::flat_hash_set<string> nodes_to_delete;
+  absl::flat_hash_set<std::string> nodes_to_delete;
   for (const NodeDef& node : item.graph.node()) {
     if (node.op() != "BatchDataset" && node.op() != "BatchDatasetV2") {
       continue;
@@ -122,6 +121,11 @@ Status MapAndBatchFusion::OptimizeAndCollectStats(Cluster* cluster,
     NodeDef* node2 = graph_utils::GetInputNode(batch_node, graph);
 
     if (node2->op() != "MapDataset" && !IsParallelMap(*node2)) {
+      continue;
+    }
+    // Do not fuse ParallelMap node that uses the unbounded thread pool.
+    if (node2->attr().find("use_unbounded_threadpool") != node2->attr().end() &&
+        node2->attr().at("use_unbounded_threadpool").b()) {
       continue;
     }
     // Use a more descriptive variable name now that we know the node type.
@@ -139,13 +143,7 @@ Status MapAndBatchFusion::OptimizeAndCollectStats(Cluster* cluster,
   }
 
   TF_RETURN_IF_ERROR(graph.DeleteNodes(nodes_to_delete));
-  return Status::OK();
-}
-
-void MapAndBatchFusion::Feedback(Cluster* cluster, const GrapplerItem& item,
-                                 const GraphDef& optimize_output,
-                                 double result) {
-  // no-op
+  return absl::OkStatus();
 }
 
 REGISTER_GRAPH_OPTIMIZER_AS(MapAndBatchFusion, "map_and_batch_fusion");

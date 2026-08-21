@@ -12,18 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Operations for linear algebra."""
+"""Operations for linear algebra.
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
+API docstring: tensorflow.linalg
+"""
 
 import numpy as np
 
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor as tensor_lib
 from tensorflow.python.ops import array_ops
-from tensorflow.python.ops import control_flow_ops
+from tensorflow.python.ops import cond
+from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gen_linalg_ops
 from tensorflow.python.ops import linalg_ops_impl
 from tensorflow.python.ops import map_fn
@@ -32,6 +33,7 @@ from tensorflow.python.ops import math_ops
 from tensorflow.python.ops.gen_linalg_ops import *
 # pylint: enable=wildcard-import
 from tensorflow.python.util import deprecation
+from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 # Names below are lower_case.
@@ -64,7 +66,7 @@ def _RegularizedGramianCholesky(matrix, l2_regularizer, first_kind):
 
   gramian = math_ops.matmul(
       matrix, matrix, adjoint_a=first_kind, adjoint_b=not first_kind)
-  if isinstance(l2_regularizer, ops.Tensor) or l2_regularizer != 0:
+  if isinstance(l2_regularizer, tensor_lib.Tensor) or l2_regularizer != 0:
     matrix_shape = array_ops.shape(matrix)
     batch_shape = matrix_shape[:-2]
     if first_kind:
@@ -82,6 +84,7 @@ def _RegularizedGramianCholesky(matrix, l2_regularizer, first_kind):
 @tf_export(
     'linalg.triangular_solve',
     v1=['linalg.triangular_solve', 'matrix_triangular_solve'])
+@dispatch.add_dispatch_support
 def matrix_triangular_solve(matrix, rhs, lower=True, adjoint=False, name=None):
   """Solve systems of linear equations with upper or lower triangular matrices.
 
@@ -143,9 +146,13 @@ def matrix_triangular_solve(matrix, rhs, lower=True, adjoint=False, name=None):
 
 @tf_export(
     'linalg.cholesky_solve', v1=['linalg.cholesky_solve', 'cholesky_solve'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints('cholesky_solve')
 def cholesky_solve(chol, rhs, name=None):
   """Solves systems of linear eqns `A X = RHS`, given Cholesky factorizations.
+
+  Specifically, returns `X` from `A X = RHS`, where `A = L L^T`, `L` is the
+  `chol` arg and `RHS` is the `rhs` arg.
 
   ```python
   # Solve 10 separate 2x2 linear systems:
@@ -187,12 +194,15 @@ def cholesky_solve(chol, rhs, name=None):
 
 
 @tf_export('eye', 'linalg.eye')
+@dispatch.add_dispatch_support
 def eye(num_rows,
         num_columns=None,
         batch_shape=None,
         dtype=dtypes.float32,
         name=None):
   """Construct an identity matrix, or a batch of matrices.
+
+  See also `tf.ones`, `tf.zeros`, `tf.fill`, `tf.one_hot`.
 
   ```python
   # Construct one identity matrix.
@@ -232,6 +242,7 @@ def eye(num_rows,
 
 
 @tf_export('linalg.lstsq', v1=['linalg.lstsq', 'matrix_solve_ls'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints('matrix_solve_ls')
 def matrix_solve_ls(matrix, rhs, l2_regularizer=0.0, fast=True, name=None):
   r"""Solves one or more linear least-squares problems.
@@ -349,7 +360,7 @@ def matrix_solve_ls(matrix, rhs, l2_regularizer=0.0, fast=True, name=None):
         # We have to defer determining the shape to runtime and use
         # conditional execution of the appropriate graph.
         matrix_shape = array_ops.shape(matrix)[-2:]
-        return control_flow_ops.cond(
+        return cond.cond(
             matrix_shape[-2] >= matrix_shape[-1],
             lambda: _overdetermined(matrix, rhs, l2_regularizer),
             lambda: _underdetermined(matrix, rhs, l2_regularizer))
@@ -369,6 +380,7 @@ def matrix_solve_ls(matrix, rhs, l2_regularizer=0.0, fast=True, name=None):
 
 
 @tf_export('linalg.eig', 'eig', v1=[])
+@dispatch.add_dispatch_support
 def eig(tensor, name=None):
   """Computes the eigen decomposition of a batch of matrices.
 
@@ -386,7 +398,8 @@ def eig(tensor, name=None):
     name: string, optional name of the operation.
 
   Returns:
-    e: Eigenvalues. Shape is `[..., N]`. Sorted in non-decreasing order.
+    e: Eigenvalues. Shape is `[..., N]`. The eigenvalues are not necessarily
+       ordered.
     v: Eigenvectors. Shape is `[..., N, N]`. The columns of the inner most
       matrices contain eigenvectors of the corresponding matrices in `tensor`
   """
@@ -394,11 +407,17 @@ def eig(tensor, name=None):
     out_dtype = dtypes.complex64
   elif tensor.dtype == dtypes.float64 or tensor.dtype == dtypes.complex128:
     out_dtype = dtypes.complex128
+  else:
+    raise ValueError(
+        "'tensor' must have dtype float32, float64, complex64, or "
+        f'complex128, got {tensor.dtype}'
+    )
   e, v = gen_linalg_ops.eig(tensor, Tout=out_dtype, compute_v=True, name=name)
   return e, v
 
 
 @tf_export('linalg.eigvals', 'eigvals', v1=[])
+@dispatch.add_dispatch_support
 def eigvals(tensor, name=None):
   """Computes the eigenvalues of one or more matrices.
 
@@ -420,11 +439,17 @@ def eigvals(tensor, name=None):
     out_dtype = dtypes.complex64
   elif tensor.dtype == dtypes.float64 or tensor.dtype == dtypes.complex128:
     out_dtype = dtypes.complex128
+  else:
+    raise ValueError(
+        "'tensor' must have dtype float32, float64, complex64, or "
+        f'complex128, got {tensor.dtype}'
+    )
   e, _ = gen_linalg_ops.eig(tensor, Tout=out_dtype, compute_v=False, name=name)
   return e
 
 
 @tf_export('linalg.eigh', v1=['linalg.eigh', 'self_adjoint_eig'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints('self_adjoint_eig')
 def self_adjoint_eig(tensor, name=None):
   """Computes the eigen decomposition of a batch of self-adjoint matrices.
@@ -448,6 +473,7 @@ def self_adjoint_eig(tensor, name=None):
 
 
 @tf_export('linalg.eigvalsh', v1=['linalg.eigvalsh', 'self_adjoint_eigvals'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints('self_adjoint_eigvals')
 def self_adjoint_eigvals(tensor, name=None):
   """Computes the eigenvalues of one or more self-adjoint matrices.
@@ -471,6 +497,7 @@ def self_adjoint_eigvals(tensor, name=None):
 
 
 @tf_export('linalg.svd', v1=['linalg.svd', 'svd'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints('svd')
 def svd(tensor, full_matrices=False, compute_uv=True, name=None):
   r"""Computes the singular value decompositions of one or more matrices.
@@ -542,6 +569,7 @@ def svd(tensor, full_matrices=False, compute_uv=True, name=None):
 
 # pylint: disable=redefined-builtin
 @tf_export('norm', 'linalg.norm', v1=[])
+@dispatch.add_dispatch_support
 def norm_v2(tensor,
             ord='euclidean',
             axis=None,
@@ -613,6 +641,7 @@ def norm_v2(tensor,
 
 # pylint: disable=redefined-builtin
 @tf_export(v1=['norm', 'linalg.norm'])
+@dispatch.add_dispatch_support
 @deprecation.deprecated_args(
     None, 'keep_dims is deprecated, use keepdims instead', 'keep_dims')
 def norm(tensor,
@@ -691,19 +720,21 @@ def norm(tensor,
     if (not isinstance(axis[0], int) or not isinstance(axis[1], int) or
         axis[0] == axis[1]):
       raise ValueError(
-          "'axis' must be None, an integer, or a tuple of 2 unique integers")
+          "'axis' must be None, an integer, or a tuple of 2 "
+          f"unique integers, got {axis}")
     supported_matrix_norms = ['euclidean', 'fro', 1, 2, np.inf]
     if ord not in supported_matrix_norms:
-      raise ValueError("'ord' must be a supported matrix norm in %s, got %s" %
-                       (supported_matrix_norms, ord))
+      raise ValueError(f"'ord' must be a supported matrix norm in "
+                       f"{supported_matrix_norms}, got {ord}")
   else:
     if not (isinstance(axis, int) or axis is None):
       raise ValueError(
-          "'axis' must be None, an integer, or a tuple of 2 unique integers")
+          "'axis' must be None, an integer, or a "
+          f"tuple of 2 unique integers, got {axis}")
 
     supported_vector_norms = ['euclidean', 1, 2, np.inf]
     if (not np.isreal(ord) or ord <= 0) and ord not in supported_vector_norms:
-      raise ValueError("'ord' must be a supported vector norm, got %s" % ord)
+      raise ValueError(f"'ord' must be a supported vector norm, got {ord}")
     if axis is not None:
       axis = (axis,)
 
@@ -714,12 +745,17 @@ def norm(tensor,
       if is_matrix_norm and ord in [2, 2.0]:
         rank = array_ops.rank(tensor)
         positive_axis = map_fn.map_fn(
-            lambda i: control_flow_ops.cond(i >= 0, lambda: i, lambda: i + rank),
+            lambda i: cond.cond(
+                i >= 0,
+                lambda: i,
+                lambda: i + rank),
             ops.convert_to_tensor(axis))
         axes = math_ops.range(rank)
-        perm_before = array_ops.concat(
-            [array_ops.setdiff1d(axes, positive_axis)[0], positive_axis],
-            axis=0)
+        perm_before = array_ops.concat([
+            gen_array_ops.list_diff(axes, positive_axis, dtypes.int32)[0],
+            positive_axis
+        ],
+                                       axis=0)
         perm_after = map_fn.map_fn(
             lambda i: math_ops.cast(
                 array_ops.squeeze(
@@ -734,11 +770,34 @@ def norm(tensor,
             axis=-1)
         result = array_ops.transpose(matrix_2_norm, perm=perm_after)
       else:
-        result = math_ops.sqrt(
-            math_ops.reduce_sum(
-                tensor * math_ops.conj(tensor), axis, keepdims=True))
-        # TODO(rmlarsen): Replace with the following, once gradients are defined
-        # result = math_ops.reduce_euclidean_norm(tensor, axis, keepdims=True)
+        # NOTE: we unfortunately cannot use tf.math.reduce_euclidean_norm, since
+        # this introduces a new op that is not supported in XLA, and breaks
+        # many existing TPU workloads (e.g. ResNet).
+        sum_squares = math_ops.reduce_sum(
+            tensor * math_ops.conj(tensor), axis, keepdims=True
+        )
+        # Use a safe sqrt to avoid NaN/inf gradients when sum_squares is zero.
+        # maximum(sum_squares, tiny) ensures the sqrt gradient denominator is
+        # never zero, and the where mask preserves exact zero forward output.
+        real_dtype = tensor.dtype.real_dtype
+        tiny_dtype = (
+            np.float32
+            if real_dtype == dtypes.bfloat16
+            else (real_dtype.as_numpy_dtype)
+        )
+        tiny = np.finfo(tiny_dtype).tiny
+        if tensor.dtype.is_complex:
+          real_sum = math_ops.real(sum_squares)
+          safe_sum = math_ops.complex(
+              math_ops.maximum(real_sum, tiny), array_ops.zeros_like(real_sum)
+          )
+        else:
+          safe_sum = math_ops.maximum(sum_squares, tiny)
+        result = array_ops.where(
+            math_ops.equal(sum_squares, 0),
+            array_ops.zeros_like(safe_sum),
+            math_ops.sqrt(safe_sum),
+        )
     else:
       result = math_ops.abs(tensor)
       if ord == 1:
